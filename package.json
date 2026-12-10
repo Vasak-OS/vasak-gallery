@@ -1,7 +1,7 @@
 {
   "name": "vasak-gallery",
   "private": true,
-  "version": "0.9.7",
+  "version": "0.9.8",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/api": "~2.12.5",
     "@tauri-apps/plugin-shell": "^2.6.0",
     "@vasakgroup/plugin-config-manager": "^2.13.1",
     "@vasakgroup/plugin-vicons": "^2.2.3",
@@ -31,7 +31,7 @@
     "@biomejs/biome": "^2.6.10",
     "@happy-dom/global-registrator": "^20.14.6",
     "@tailwindcss/postcss": "^4.3.5",
-    "@tauri-apps/cli": "^2.13.0",
+    "@tauri-apps/cli": "~2.12.6",
     "@types/node": "^26.6.11",
     "@vitejs/plugin-vue": "^6.1.1",
     "@vue/test-utils": "^2.6.0",
@@ -49,7 +49,12 @@
       "typescript": "La 7 (el compilador nativo) no expone la API de JavaScript que lee vue-tsc 3: `vue-tsc --noEmit` se cae antes de mirar un archivo. El rango ^5.9.3 no alcanza la 7. Se saca cuando vue-tsc publique soporte para TypeScript 7.",
       "vite": "La 8 cambia rollup por rolldown: es cambiar cómo se empaqueta la ventana y eso no lo verifica ninguna prueba. Va en su propio PR, que abra la galería en una sesión con `--features custom-protocol`. Se saca con ese PR.",
       "image, rusqlite, kamadak-exif, base64, dirs (crates de Rust)": "Son el indexador: leer las fotos de la persona, sacar el EXIF, hacer las miniaturas y guardar el índice (image 0.24 → 0.25, rusqlite 0.31 → 0.40, kamadak-exif 0.5 → 0.6, base64 0.22 → 0.23, dirs 5 → 7). Las cinco son mayores con cambios de API, y lo que hay que verificar —que el índice viejo se siga leyendo y que las miniaturas salgan iguales sobre una carpeta real— no lo mira ninguna prueba. Van en su propio PR, probado contra una copia de una biblioteca de fotos, nunca la de la persona. Se sacan con ese PR.",
-      "gtk (crate de Rust)": "Va atado a la 0.18 que usan tauri y webkit2gtk: una versión distinta metería una segunda copia de los enlaces a GTK. Se saca cuando tauri suba de gtk-rs."
+      "gtk (crate de Rust)": "Va atado a la 0.18 que usan tauri y webkit2gtk: una versión distinta metería una segunda copia de los enlaces a GTK. Se saca cuando tauri suba de gtk-rs.",
+      "@tauri-apps/api": "Va en ~2.12 porque el crate `tauri` no pasa de 2.12.x (los plugins y tauri-build fijan tauri-utils ~2.10), y la prueba tauri-version-alignment y `tauri build` exigen el mismo major.minor entre el crate y el paquete de npm. Se saca cuando salgan los plugins y tauri-build compatibles con tauri 2.13.",
+      "@tauri-apps/cli": "Va junto con @tauri-apps/api y el crate tauri: la 2.13 del CLI corta `tauri build` con tauri 2.12 (found version mismatched tauri packages). Misma condición de salida."
     }
+  },
+  "overrides": {
+    "@tauri-apps/api": "~2.12.5"
   }
 }
