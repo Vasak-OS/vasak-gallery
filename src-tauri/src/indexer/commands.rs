@@ -51,6 +51,13 @@ pub fn search_media(filter: MediaFilter) -> Result<Vec<MediaItem>, String> {
 }
 
 #[tauri::command]
+pub fn list_folders() -> Result<Vec<String>, String> {
+    let db = get_db();
+    db.distinct_folders()
+        .map_err(|e| format!("Database error: {}", e))
+}
+
+#[tauri::command]
 pub fn clear_cache() -> Result<String, String> {
     let db = get_db();
 

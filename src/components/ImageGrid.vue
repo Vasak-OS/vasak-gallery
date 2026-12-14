@@ -53,12 +53,15 @@ const sortOrder = ref<SortOrder>('newest');
 // Lo que la barra de búsqueda filtra sobre el índice. El backend resuelve todo
 // en una consulta (`search_media`); acá sólo se junta lo elegido.
 const searchQuery = ref('');
+const folder = ref('');
 const dateFrom = ref('');
 const dateTo = ref('');
 
 /** Hay algún filtro puesto: la grilla vacía es «no hay coincidencias», no «no hay nada». */
 const hasActiveFilter = computed(
-	() => Boolean(searchQuery.value || dateFrom.value || dateTo.value) || mediaType.value !== 'all'
+	() =>
+		Boolean(searchQuery.value.trim() || folder.value || dateFrom.value || dateTo.value) ||
+		mediaType.value !== 'all'
 );
 const scanProgress = ref<{ processed: number; total: number } | null>(null);
 let scanUnlisteners: Array<() => void> = [];
@@ -114,7 +117,13 @@ function emitTimeline() {
 
 // ─── Data ─────────────────────────────────────────────────────────────────────
 
+// Las búsquedas ahora se pisan (el campo rebota, las fechas cambian): si la
+// respuesta de una vieja llega después de empezar otra, se descarta, para que
+// no pise la grilla ni deje un error de una búsqueda que ya no corre.
+let latestLoadId = 0;
+
 async function loadImages() {
+	const loadId = ++latestLoadId;
 	isLoading.value = true;
 	error.value = null;
 	try {
@@ -122,16 +131,19 @@ async function loadImages() {
 			filter: {
 				query: searchQuery.value || null,
 				mediaType: mediaType.value === 'all' ? null : mediaType.value,
+				folder: folder.value || null,
 				dateFrom: dateFrom.value || null,
 				dateTo: dateTo.value || null,
 			},
 		});
+		if (loadId !== latestLoadId) return;
 		images.value = result.map((i) => ({ ...i, isLoaded: false, isError: false }));
 		emitTimeline();
 	} catch (err) {
+		if (loadId !== latestLoadId) return;
 		error.value = err instanceof Error ? err.message : t('components.imageGrid.loadError');
 	} finally {
-		isLoading.value = false;
+		if (loadId === latestLoadId) isLoading.value = false;
 	}
 }
 
@@ -192,19 +204,24 @@ const itemCountLabel = computed(() =>
 
 function filterByType(type: string) {
 	mediaType.value = type as FilterType;
-	loadImages();
+	void loadImages();
 }
 
 /** La barra de búsqueda ya rebota las teclas; acá se consulta de una. */
 function setSearch(query: string) {
 	searchQuery.value = query;
-	loadImages();
+	void loadImages();
+}
+
+function setFolder(value: string) {
+	folder.value = value;
+	void loadImages();
 }
 
 function setDateRange(from: string, to: string) {
 	dateFrom.value = from;
 	dateTo.value = to;
-	loadImages();
+	void loadImages();
 }
 
 function sortBy(order: SortOrder) {
@@ -262,6 +279,7 @@ defineExpose({
 	scanMedia,
 	filterByType,
 	setSearch,
+	setFolder,
 	setDateRange,
 	sortBy,
 	scrollToMonth,

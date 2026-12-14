@@ -1,3 +1,4 @@
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{
     params, params_from_iter, Connection, OptionalExtension, Result as SqliteResult, Row,
 };
@@ -103,6 +104,16 @@ impl Database {
     fn from_connection(conn: Connection) -> SqliteResult<Self> {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
 
+        // `ulower`: minúsculas con reglas Unicode (las de Rust), que el `lower`
+        // de SQLite sin ICU no hace —sólo ASCII—. Sin esto, una búsqueda por
+        // nombre o carpeta con acentos no matchea, y la galería es en español.
+        conn.create_scalar_function(
+            "ulower",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+        )?;
+
         let db = Database {
             conn: Mutex::new(conn),
         };
@@ -180,13 +191,13 @@ impl Database {
 
         if let Some(name) = non_empty(&filter.query) {
             sql.push_str(&format!(
-                " AND lower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'"
+                " AND ulower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'"
             ));
             args.push(escape_like(&name.to_lowercase()));
         }
         if let Some(folder) = non_empty(&filter.folder) {
             sql.push_str(&format!(
-                " AND lower({SQL_DIR}) LIKE '%' || ? || '%' ESCAPE '\\'"
+                " AND ulower({SQL_DIR}) LIKE '%' || ? || '%' ESCAPE '\\'"
             ));
             args.push(escape_like(&folder.to_lowercase()));
         }
@@ -212,6 +223,21 @@ impl Database {
             .query_map(params_from_iter(args.iter()), row_to_item)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
+    }
+
+    /// Las carpetas de origen distintas del índice (el directorio de cada
+    /// ruta), ordenadas, para ofrecerlas como filtro. Usa la misma expresión
+    /// `SQL_DIR` que la búsqueda por carpeta, así lo que se ofrece y lo que
+    /// filtra son lo mismo.
+    pub fn distinct_folders(&self) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT DISTINCT {SQL_DIR} AS dir FROM media_items WHERE dir <> '' ORDER BY dir"
+        ))?;
+        let folders = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(folders)
     }
 
     pub fn count(&self) -> SqliteResult<i64> {
@@ -553,5 +579,85 @@ mod tests {
             },
         );
         assert!(r.is_empty(), "el porcentaje se tomó como comodín: {r:?}");
+    }
+
+    fn con_acentos() -> Database {
+        let db = Database::in_memory().unwrap();
+        for it in [
+            item("/fotos/ÁRBOL.jpg", "image", "2024-05-01 10:00:00"),
+            item("/Fotografías/sol.jpg", "image", "2024-05-02 10:00:00"),
+            item("/otras/luna.jpg", "image", "2024-05-03 10:00:00"),
+            item("/ÁLBUMES/mar.jpg", "image", "2024-05-04 10:00:00"),
+        ] {
+            db.insert_or_update_media(&it).unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn el_nombre_con_acento_se_encuentra_en_minusculas_y_mayusculas() {
+        let db = con_acentos();
+        for q in ["árbol", "ÁRBOL", "Árbol"] {
+            let r = nombres(
+                &db,
+                MediaFilter {
+                    query: s(q),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(r, ["ÁRBOL.jpg"], "con la búsqueda {q:?}");
+        }
+    }
+
+    #[test]
+    fn la_carpeta_con_acento_se_encuentra_sin_importar_mayusculas() {
+        let db = con_acentos();
+        for q in ["fotografías", "FOTOGRAFÍAS"] {
+            let r = nombres(
+                &db,
+                MediaFilter {
+                    folder: s(q),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(r, ["sol.jpg"], "con la carpeta {q:?}");
+        }
+        let r = nombres(
+            &db,
+            MediaFilter {
+                folder: s("álbumes"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r, ["mar.jpg"], "carpeta en mayúsculas acentuadas");
+    }
+
+    #[test]
+    fn las_carpetas_distintas_salen_ordenadas_sin_repetir_ni_nombre_de_archivo() {
+        let db = Database::in_memory().unwrap();
+        for it in [
+            item("/home/u/Videos/b.mp4", "video", "2024-01-01 00:00:00"),
+            item("/home/u/Fotos/a.jpg", "image", "2024-01-02 00:00:00"),
+            item("/home/u/Fotos/c.jpg", "image", "2024-01-03 00:00:00"),
+            item("/home/u/Fotos/Viajes/d.jpg", "image", "2024-01-04 00:00:00"),
+            item("/home/u/Videos/e.mp4", "video", "2024-01-05 00:00:00"),
+            item("sin-carpeta.jpg", "image", "2024-01-06 00:00:00"),
+        ] {
+            db.insert_or_update_media(&it).unwrap();
+        }
+        let r = db.distinct_folders().unwrap();
+        assert_eq!(
+            r,
+            ["/home/u/Fotos/", "/home/u/Fotos/Viajes/", "/home/u/Videos/"]
+        );
+    }
+
+    #[test]
+    fn sin_ningun_elemento_no_hay_carpetas() {
+        assert!(Database::in_memory()
+            .unwrap()
+            .distinct_folders()
+            .unwrap()
+            .is_empty());
     }
 }

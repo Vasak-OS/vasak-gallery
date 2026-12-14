@@ -20,6 +20,8 @@ views:
     timeline: Timeline
     searchLabel: Search
     searchPlaceholder: Search by name…
+    folderLabel: Folder
+    allFolders: All folders
     dateFrom: From
     dateTo: To
 

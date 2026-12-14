@@ -20,6 +20,8 @@ views:
     timeline: Línea de tiempo
     searchLabel: Buscar
     searchPlaceholder: Buscar por nombre…
+    folderLabel: Carpeta
+    allFolders: Todas las carpetas
     dateFrom: Desde
     dateTo: Hasta
 
