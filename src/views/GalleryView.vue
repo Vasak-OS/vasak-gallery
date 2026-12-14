@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import { ActionButton, PageHeader } from '@vasakgroup/vue-libvasak';
+import { ActionButton, PageHeader, SearchField } from '@vasakgroup/vue-libvasak';
 import { ref } from 'vue';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
@@ -27,6 +27,18 @@ const timelineEntries = ref<TimelineEntry[]>([]);
 const timelineOpen = ref(false);
 const activeTimelineKey = ref<string | null>(null);
 const gridRef = ref();
+
+// ─── Búsqueda ──────────────────────────────────────────────────────────────
+// El texto y el rango de fechas los dibuja esta vista; la grilla los resuelve
+// contra el índice (`ImageGrid.setSearch` / `setDateRange`). El campo rebota
+// las teclas, así que `search` llega ya espaciado.
+const searchText = ref('');
+const dateFrom = ref('');
+const dateTo = ref('');
+
+function applyDates() {
+	gridRef.value?.setDateRange(dateFrom.value, dateTo.value);
+}
 
 function onTimelineUpdated(entries: TimelineEntry[]) {
 	timelineEntries.value = entries;
@@ -69,6 +81,44 @@ function onTimelineJump(key: string) {
         />
       </template>
     </PageHeader>
+
+    <!-- Barra de búsqueda: nombre del archivo y rango de fechas, en vivo sobre
+         la grilla. El tipo sigue en las acciones de la cabecera y se combina
+         con esto. Va fija bajo la cabecera, así no se la lleva el scroll. -->
+    <div class="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3">
+      <SearchField
+        class="min-w-0 flex-1 basis-48"
+        :model-value="searchText"
+        :placeholder="t('views.gallery.searchPlaceholder')"
+        :label="t('views.gallery.searchLabel')"
+        :debounce="250"
+        :busy="Boolean(gridRef?.isLoading)"
+        @update:model-value="searchText = $event"
+        @search="gridRef?.setSearch($event)"
+      />
+      <div class="flex items-center gap-2 text-tx-muted">
+        <label class="flex items-center gap-1 text-label-m">
+          <span>{{ t('views.gallery.dateFrom') }}</span>
+          <input
+            v-model="dateFrom"
+            type="date"
+            class="rounded-corner-s border border-ui-line bg-ui-surface px-2 py-1 text-tx-main"
+            :aria-label="t('views.gallery.dateFrom')"
+            @change="applyDates"
+          />
+        </label>
+        <label class="flex items-center gap-1 text-label-m">
+          <span>{{ t('views.gallery.dateTo') }}</span>
+          <input
+            v-model="dateTo"
+            type="date"
+            class="rounded-corner-s border border-ui-line bg-ui-surface px-2 py-1 text-tx-main"
+            :aria-label="t('views.gallery.dateTo')"
+            @change="applyDates"
+          />
+        </label>
+      </div>
+    </div>
 
     <!-- Cuerpo: área scrolleable + sidebar derecho -->
     <div class="relative flex min-h-0 flex-1">

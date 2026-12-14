@@ -50,6 +50,16 @@ const isScanning = ref(false);
 const error = ref<string | null>(null);
 const mediaType = ref<FilterType>('all');
 const sortOrder = ref<SortOrder>('newest');
+// Lo que la barra de búsqueda filtra sobre el índice. El backend resuelve todo
+// en una consulta (`search_media`); acá sólo se junta lo elegido.
+const searchQuery = ref('');
+const dateFrom = ref('');
+const dateTo = ref('');
+
+/** Hay algún filtro puesto: la grilla vacía es «no hay coincidencias», no «no hay nada». */
+const hasActiveFilter = computed(
+	() => Boolean(searchQuery.value || dateFrom.value || dateTo.value) || mediaType.value !== 'all'
+);
 const scanProgress = ref<{ processed: number; total: number } | null>(null);
 let scanUnlisteners: Array<() => void> = [];
 
@@ -104,12 +114,17 @@ function emitTimeline() {
 
 // ─── Data ─────────────────────────────────────────────────────────────────────
 
-async function loadImages(type: FilterType = mediaType.value) {
+async function loadImages() {
 	isLoading.value = true;
 	error.value = null;
 	try {
-		const result = await invoke<MediaItem[]>('get_all_media', {
-			mediaType: type === 'all' ? null : type,
+		const result = await invoke<MediaItem[]>('search_media', {
+			filter: {
+				query: searchQuery.value || null,
+				mediaType: mediaType.value === 'all' ? null : mediaType.value,
+				dateFrom: dateFrom.value || null,
+				dateTo: dateTo.value || null,
+			},
 		});
 		images.value = result.map((i) => ({ ...i, isLoaded: false, isError: false }));
 		emitTimeline();
@@ -177,7 +192,19 @@ const itemCountLabel = computed(() =>
 
 function filterByType(type: string) {
 	mediaType.value = type as FilterType;
-	loadImages(type as FilterType);
+	loadImages();
+}
+
+/** La barra de búsqueda ya rebota las teclas; acá se consulta de una. */
+function setSearch(query: string) {
+	searchQuery.value = query;
+	loadImages();
+}
+
+function setDateRange(from: string, to: string) {
+	dateFrom.value = from;
+	dateTo.value = to;
+	loadImages();
 }
 
 function sortBy(order: SortOrder) {
@@ -230,7 +257,16 @@ function handleContextMenu(event: MouseEvent) {
 	void showMenu(event, findContextItem(event));
 }
 
-defineExpose({ loadImages, scanMedia, filterByType, sortBy, scrollToMonth });
+defineExpose({
+	loadImages,
+	scanMedia,
+	filterByType,
+	setSearch,
+	setDateRange,
+	sortBy,
+	scrollToMonth,
+	isLoading,
+});
 </script>
 
 <template>
@@ -251,8 +287,18 @@ defineExpose({ loadImages, scanMedia, filterByType, sortBy, scrollToMonth });
 
     <LoadingState v-else-if="isScanning && images.length === 0" :label="scanningMessage" />
 
-    <EmptyState v-else-if="images.length === 0" :title="t('components.imageGrid.empty')" icon="photo">
-      <ActionButton v-if="!isScanning" :label="t('components.imageGrid.scanNow')" @click="scanMedia" />
+    <EmptyState
+      v-else-if="images.length === 0"
+      :title="hasActiveFilter ? t('components.imageGrid.emptyFiltered') : t('components.imageGrid.empty')"
+      icon="photo"
+    >
+      <!-- Con un filtro puesto no hay nada que escanear: lo que falta son
+           coincidencias, no fotos indexadas. -->
+      <ActionButton
+        v-if="!isScanning && !hasActiveFilter"
+        :label="t('components.imageGrid.scanNow')"
+        @click="scanMedia"
+      />
     </EmptyState>
 
     <template v-else>

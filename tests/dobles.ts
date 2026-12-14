@@ -65,7 +65,7 @@ export function convertFileSrc(ruta: string) {
  * Lo que responde cada comando del backend.
  *
  * Sin esto `invoke` devolvía `undefined` para todo, y la grilla terminaba
- * siempre en el estado de error: `get_all_media` devuelve una lista y el
+ * siempre en el estado de error: `search_media` devuelve una lista y el
  * componente la recorre. Con el registro, una prueba puede pedir la grilla
  * vacía, la grilla llena o el error, que son justo los tres estados que ahora
  * dibuja la librería.

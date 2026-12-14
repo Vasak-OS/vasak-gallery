@@ -18,6 +18,10 @@ views:
     filterImages: Images
     filterVideos: Videos
     timeline: Timeline
+    searchLabel: Search
+    searchPlaceholder: Search by name…
+    dateFrom: From
+    dateTo: To
 
 components:
   contextMenu:
@@ -45,6 +49,7 @@ components:
     scanning: Scanning…
     scanningProgress: 'Scanning… {0}/{1}'
     empty: No images or videos available
+    emptyFiltered: Nothing matches your search
     scanNow: Scan now
     itemCount: '{0} items'
   mediaCard:

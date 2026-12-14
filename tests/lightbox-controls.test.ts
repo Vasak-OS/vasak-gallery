@@ -216,7 +216,7 @@ describe('el reproductor de vídeo', () => {
 
 describe('la cabecera de cada mes', () => {
 	test('es el encabezado de sección de la librería, pegado arriba y con el contador', async () => {
-		responderInvoke('get_all_media', [makeItem(1), makeItem(2)]);
+		responderInvoke('search_media', [makeItem(1), makeItem(2)]);
 		const wrapper = mount(ImageGrid, { props: { autoScan: false } });
 		mounted.add(wrapper);
 		await flushPromises();
@@ -230,7 +230,7 @@ describe('la cabecera de cada mes', () => {
 	});
 
 	test('el relleno de la grilla depende del contenedor, no de la pantalla', async () => {
-		responderInvoke('get_all_media', [makeItem(1)]);
+		responderInvoke('search_media', [makeItem(1)]);
 		const wrapper = mount(ImageGrid, { props: { autoScan: false } });
 		mounted.add(wrapper);
 		await flushPromises();

@@ -174,7 +174,7 @@ describe('los tres estados de la grilla', () => {
 		// La respuesta que no llega nunca es lo que deja la grilla parada en ese
 		// estado: con una lista de verdad, el `await` se resuelve en la misma
 		// vuelta de microtareas y lo que se ve ya es el resultado.
-		responderInvoke('get_all_media', new Promise(() => {}));
+		responderInvoke('search_media', new Promise(() => {}));
 		const vista = grilla();
 		await nextTick();
 
@@ -184,7 +184,7 @@ describe('los tres estados de la grilla', () => {
 	});
 
 	test('vacía ofrece escanear, dentro del estado vacío del sistema', async () => {
-		responderInvoke('get_all_media', []);
+		responderInvoke('search_media', []);
 		const vista = grilla();
 		await new Promise((listo) => setTimeout(listo, 0));
 		await nextTick();
@@ -198,7 +198,7 @@ describe('los tres estados de la grilla', () => {
 		// El tono es lo que hace que un error de la galería se vea igual que uno
 		// del gestor de archivos, y lo que le pone `role="alert"`: interrumpe,
 		// en vez de esperar turno como los demás.
-		responderInvoke('get_all_media', new Error('no se pudo leer la carpeta'));
+		responderInvoke('search_media', new Error('no se pudo leer la carpeta'));
 		const vista = grilla();
 		await new Promise((listo) => setTimeout(listo, 0));
 		await nextTick();
