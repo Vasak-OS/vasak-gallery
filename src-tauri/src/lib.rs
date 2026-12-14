@@ -78,7 +78,8 @@ pub fn run() {
         .plugin(tauri_plugin_vsk_contextual_menu::init())
         .invoke_handler(tauri::generate_handler![
             crate::indexer::commands::scan_media,
-            crate::indexer::commands::get_all_media,
+            crate::indexer::commands::search_media,
+            crate::indexer::commands::list_folders,
             crate::indexer::commands::clear_cache,
             crate::clipboard::clipboard_copy_text,
             crate::clipboard::clipboard_copy_image,

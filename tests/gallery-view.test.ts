@@ -44,7 +44,7 @@ async function mountView() {
 	// El escaneo espera eventos del backend que acá no llegan: se lo deja
 	// colgado y la grilla carga lo que hay.
 	responderInvoke('scan_media', new Promise(() => {}));
-	responderInvoke('get_all_media', [anItem]);
+	responderInvoke('search_media', [anItem]);
 	const view = mount(GalleryView);
 	await flushPromises();
 	return view;

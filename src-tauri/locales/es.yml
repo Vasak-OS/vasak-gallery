@@ -18,6 +18,12 @@ views:
     filterImages: Imágenes
     filterVideos: Videos
     timeline: Línea de tiempo
+    searchLabel: Buscar
+    searchPlaceholder: Buscar por nombre…
+    folderLabel: Carpeta
+    allFolders: Todas las carpetas
+    dateFrom: Desde
+    dateTo: Hasta
 
 components:
   contextMenu:
@@ -45,6 +51,7 @@ components:
     scanning: Escaneando…
     scanningProgress: 'Escaneando… {0}/{1}'
     empty: No hay imágenes o videos disponibles
+    emptyFiltered: No hay nada que coincida con la búsqueda
     scanNow: Escanear ahora
     itemCount: '{0} elementos'
   mediaCard:

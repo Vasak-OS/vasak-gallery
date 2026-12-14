@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import { ActionButton, PageHeader } from '@vasakgroup/vue-libvasak';
-import { ref } from 'vue';
+import { ActionButton, PageHeader, SearchField, SelectField } from '@vasakgroup/vue-libvasak';
+import { onMounted, ref } from 'vue';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
@@ -27,6 +28,46 @@ const timelineEntries = ref<TimelineEntry[]>([]);
 const timelineOpen = ref(false);
 const activeTimelineKey = ref<string | null>(null);
 const gridRef = ref();
+
+// ─── Búsqueda ──────────────────────────────────────────────────────────────
+// El texto y el rango de fechas los dibuja esta vista; la grilla los resuelve
+// contra el índice (`ImageGrid.setSearch` / `setDateRange`). El campo rebota
+// las teclas, así que `search` llega ya espaciado.
+const searchText = ref('');
+const dateFrom = ref('');
+const dateTo = ref('');
+
+function applyDates() {
+	gridRef.value?.setDateRange(dateFrom.value, dateTo.value);
+}
+
+// ─── Carpeta de origen ───────────────────────────────────────────────────────
+// Las carpetas que el índice conoce, para elegir una. Se leen al montar y se
+// refrescan cuando un escaneo trae carpetas nuevas. El valor vacío es «todas».
+const selectedFolder = ref('');
+const folderOptions = ref<Array<{ label: string; value: string }>>([]);
+
+async function loadFolders() {
+	try {
+		const folders = await invoke<string[]>('list_folders');
+		folderOptions.value = [
+			{ label: t('views.gallery.allFolders'), value: '' },
+			// La ruta de la carpeta, sin la barra final, como etiqueta y como valor.
+			...folders.map((dir) => ({ label: dir.replace(/\/$/, ''), value: dir })),
+		];
+	} catch {
+		folderOptions.value = [{ label: t('views.gallery.allFolders'), value: '' }];
+	}
+}
+
+function onFolderChange(value: string) {
+	selectedFolder.value = value;
+	gridRef.value?.setFolder(value);
+}
+
+onMounted(() => {
+	void loadFolders();
+});
 
 function onTimelineUpdated(entries: TimelineEntry[]) {
 	timelineEntries.value = entries;
@@ -70,6 +111,51 @@ function onTimelineJump(key: string) {
       </template>
     </PageHeader>
 
+    <!-- Barra de búsqueda: nombre del archivo y rango de fechas, en vivo sobre
+         la grilla. El tipo sigue en las acciones de la cabecera y se combina
+         con esto. Va fija bajo la cabecera, así no se la lleva el scroll. -->
+    <div class="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3">
+      <SearchField
+        class="min-w-0 flex-1 basis-48"
+        :model-value="searchText"
+        :placeholder="t('views.gallery.searchPlaceholder')"
+        :label="t('views.gallery.searchLabel')"
+        :debounce="250"
+        :busy="Boolean(gridRef?.isLoading)"
+        @update:model-value="searchText = $event"
+        @search="gridRef?.setSearch($event)"
+      />
+      <SelectField
+        class="min-w-0 basis-44 text-label-m"
+        :model-value="selectedFolder"
+        :options="folderOptions"
+        :label="t('views.gallery.folderLabel')"
+        @update:model-value="onFolderChange"
+      />
+      <div class="flex items-center gap-2 text-tx-muted">
+        <label class="flex items-center gap-1 text-label-m">
+          <span>{{ t('views.gallery.dateFrom') }}</span>
+          <input
+            v-model="dateFrom"
+            type="date"
+            class="rounded-corner-s border border-ui-line bg-ui-surface px-2 py-1 text-tx-main"
+            :aria-label="t('views.gallery.dateFrom')"
+            @change="applyDates"
+          />
+        </label>
+        <label class="flex items-center gap-1 text-label-m">
+          <span>{{ t('views.gallery.dateTo') }}</span>
+          <input
+            v-model="dateTo"
+            type="date"
+            class="rounded-corner-s border border-ui-line bg-ui-surface px-2 py-1 text-tx-main"
+            :aria-label="t('views.gallery.dateTo')"
+            @change="applyDates"
+          />
+        </label>
+      </div>
+    </div>
+
     <!-- Cuerpo: área scrolleable + sidebar derecho -->
     <div class="relative flex min-h-0 flex-1">
       <!-- Este es el único scroll container -->
@@ -79,6 +165,7 @@ function onTimelineJump(key: string) {
           :auto-scan="true"
           @image-clicked="openLightbox"
           @timeline-updated="onTimelineUpdated"
+          @scan-completed="loadFolders"
         />
       </main>
       <!-- Al lado de la grilla, en el ancho de siempre. -->

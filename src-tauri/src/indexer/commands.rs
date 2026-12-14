@@ -1,7 +1,7 @@
-use crate::indexer::database::Database;
+use crate::indexer::database::{Database, MediaFilter, MediaItem};
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
-use serde::Serialize;
 use once_cell::sync::Lazy;
+use serde::Serialize;
 use tauri::Emitter;
 
 #[derive(Debug, Serialize, Clone)]
@@ -21,9 +21,7 @@ impl From<ScanProgress> for ScanResponse {
     }
 }
 
-static DB: Lazy<Database> = Lazy::new(|| {
-    Database::new().expect("Failed to initialize database")
-});
+static DB: Lazy<Database> = Lazy::new(|| Database::new().expect("Failed to initialize database"));
 
 fn get_db() -> &'static Database {
     &DB
@@ -46,9 +44,16 @@ pub fn scan_media(window: tauri::Window) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_all_media(media_type: Option<String>) -> Result<Vec<crate::indexer::database::MediaItem>, String> {
+pub fn search_media(filter: MediaFilter) -> Result<Vec<MediaItem>, String> {
     let db = get_db();
-    db.get_all(media_type.as_deref())
+    db.search(&filter)
+        .map_err(|e| format!("Database error: {}", e))
+}
+
+#[tauri::command]
+pub fn list_folders() -> Result<Vec<String>, String> {
+    let db = get_db();
+    db.distinct_folders()
         .map_err(|e| format!("Database error: {}", e))
 }
 
