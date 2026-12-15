@@ -274,7 +274,14 @@ function handleContextMenu(event: MouseEvent) {
 	void showMenu(event, findContextItem(event));
 }
 
+/** Refleja en la grilla el puntaje o las etiquetas que se acaban de guardar. */
+function updateItem(updated: MediaItem) {
+	const index = images.value.findIndex((item) => item.id === updated.id);
+	if (index !== -1) images.value[index] = { ...images.value[index], ...updated };
+}
+
 defineExpose({
+	updateItem,
 	loadImages,
 	scanMedia,
 	filterByType,

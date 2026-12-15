@@ -11,6 +11,15 @@ import type { LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 const { t } = useI18n();
 
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
+/** Mantiene en sync la grilla y el visor con el puntaje y las etiquetas guardados. */
+function onMetadataUpdated(updated: MediaItem) {
+	gridRef.value?.updateItem(updated);
+	lightbox.value.items = lightbox.value.items.map((item) =>
+		item.id === updated.id ? { ...item, ...updated } : item
+	);
+	lightbox.value.currentItem = updated;
+}
+
 function openLightbox(payload: { item: MediaItem; items: MediaItem[] }) {
 	lightbox.value = { isOpen: true, currentItem: payload.item, items: payload.items };
 }
@@ -197,6 +206,7 @@ function onTimelineJump(key: string) {
       :items="lightbox.items"
       @close="lightbox.isOpen = false"
       @navigate="lightbox.currentItem = $event"
+      @metadata-updated="onMetadataUpdated"
     />
   </div>
 </template>

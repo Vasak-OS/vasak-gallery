@@ -69,6 +69,13 @@ components:
     unmute: Unmute
     seek: Video position
     volume: Volume
+    rating: Rating
+    stars: '{0} stars'
+    star: 1 star
+    clearRating: Clear rating
+    tagPlaceholder: Add tag
+    tagLabel: Tags
+    removeTag: 'Remove tag {0}'
     videoUnsupported: The WebView cannot play this video
     openWithSystem: Open with the system player
     videoErrors:
@@ -113,6 +120,8 @@ notifications:
   copyError: 'Could not copy: {0}'
   wallpaperError: 'Could not change the desktop background: {0}'
   openError: 'Could not open: {0}'
+  ratingError: 'Could not save the rating: {0}'
+  tagsError: 'Could not save the tags: {0}'
 windowControls:
   minimize: Minimize
   maximize: Maximize

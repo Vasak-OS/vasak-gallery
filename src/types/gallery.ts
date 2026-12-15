@@ -10,6 +10,10 @@ export interface MediaItem {
 	media_type: MediaType;
 	created_at: string;
 	file_size: number;
+	/** 0–5, o `null`/ausente si no tiene puntaje. */
+	rating?: number | null;
+	/** Etiquetas; ausente si el índice recién migrado no las trae. */
+	tags?: string[];
 }
 
 export interface MediaItemWithLoading extends MediaItem {

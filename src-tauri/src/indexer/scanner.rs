@@ -1,5 +1,7 @@
 use crate::indexer::database::{Database, MediaItem};
-use crate::indexer::thumbnail::{generate_image_thumbnail, generate_video_thumbnail, is_image, is_video};
+use crate::indexer::thumbnail::{
+    generate_image_thumbnail, generate_video_thumbnail, is_image, is_video,
+};
 use chrono::Local;
 use log::info;
 use rayon::prelude::*;
@@ -96,7 +98,10 @@ fn capture_datetime(path: &Path, media_type: &str) -> String {
     mtime_datetime(path)
 }
 
-pub async fn scan_media_directories(db: &Database, window: &Window) -> Result<ScanProgress, String> {
+pub async fn scan_media_directories(
+    db: &Database,
+    window: &Window,
+) -> Result<ScanProgress, String> {
     let media_dirs = get_media_directories();
     info!("Scanning media directories: {:?}", media_dirs);
 
@@ -140,6 +145,16 @@ pub async fn scan_media_directories(db: &Database, window: &Window) -> Result<Sc
         match thumbnail_result {
             Ok(thumbnail_path) => {
                 let file_size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+                // El puntaje y los tags viajan en el sidecar XMP junto a la foto;
+                // al indexar una imagen se recuperan de ahí (los videos no llevan).
+                let (rating, tags) = if *media_type == "image" {
+                    match crate::indexer::xmp::read_sidecar(path) {
+                        Some(meta) => (meta.rating, meta.tags),
+                        None => (None, Vec::new()),
+                    }
+                } else {
+                    (None, Vec::new())
+                };
                 let item = MediaItem {
                     id: 0,
                     original_path: path.to_string_lossy().to_string(),
@@ -147,6 +162,8 @@ pub async fn scan_media_directories(db: &Database, window: &Window) -> Result<Sc
                     media_type: media_type.to_string(),
                     created_at: capture_datetime(path, media_type),
                     file_size,
+                    rating,
+                    tags,
                 };
                 if let Err(e) = db.insert_or_update_media(&item) {
                     info!("Error inserting media item: {}", e);

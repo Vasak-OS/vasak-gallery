@@ -25,14 +25,23 @@ import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
 	Badge,
+	Chip,
 	Dialog,
 	DialogContent,
 	EmptyState,
 	SeekBar,
 	Slider,
+	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
+import {
+	addTag,
+	MAX_RATING,
+	nextRating,
+	removeTag,
+	useMediaMetadata,
+} from '@/composables/useMediaMetadata';
 import type { LightboxProps, MediaItem } from '@/types/gallery';
 
 // ─── Props & Emits ────────────────────────────────────────────────────────────
@@ -42,6 +51,8 @@ const props = defineProps<LightboxProps>();
 const emit = defineEmits<{
 	close: [];
 	navigate: [item: MediaItem];
+	/** El puntaje o las etiquetas de la imagen cambiaron y ya están guardados. */
+	'metadata-updated': [item: MediaItem];
 }>();
 
 const { t } = useI18n();
@@ -232,6 +243,55 @@ function resetControlsTimer() {
 	}, 3000);
 }
 
+// ─── Puntaje y etiquetas (solo imágenes) ──────────────────────────────────────
+
+const { saveRating, saveTags } = useMediaMetadata();
+
+const rating = ref<number | null>(null);
+const tags = ref<string[]>([]);
+const newTag = ref('');
+
+function syncMetadata() {
+	rating.value = props.currentItem?.rating ?? null;
+	tags.value = [...(props.currentItem?.tags ?? [])];
+	newTag.value = '';
+}
+
+syncMetadata();
+
+function emitUpdated() {
+	if (!props.currentItem) return;
+	emit('metadata-updated', { ...props.currentItem, rating: rating.value, tags: tags.value });
+}
+
+async function rate(star: number) {
+	if (!props.currentItem) return;
+	const saved = await saveRating(props.currentItem.original_path, nextRating(rating.value, star));
+	if (saved === undefined) return;
+	rating.value = saved;
+	emitUpdated();
+}
+
+async function updateTags(next: string[]) {
+	if (!props.currentItem) return;
+	const saved = await saveTags(props.currentItem.original_path, next);
+	if (saved === undefined) return;
+	tags.value = saved;
+	emitUpdated();
+}
+
+async function submitTag() {
+	const next = addTag(tags.value, newTag.value);
+	newTag.value = '';
+	if (next.length !== tags.value.length) await updateTags(next);
+}
+
+function starLabel(star: number) {
+	return star === 1
+		? t('components.lightbox.star')
+		: t('components.lightbox.stars').replace('{0}', String(star));
+}
+
 // ─── Keyboard & lifecycle ─────────────────────────────────────────────────────
 
 /**
@@ -280,6 +340,7 @@ function handleKeydown(e: KeyboardEvent) {
 watch(
 	() => props.currentItem,
 	() => {
+		syncMetadata();
 		resetZoom();
 		isPlaying.value = false;
 		currentTime.value = 0;
@@ -455,6 +516,50 @@ const mediaSrc = computed(() =>
           >
             {{ t('components.lightbox.zoomHint') }}
           </Badge>
+        </div>
+
+        <!-- ── Puntaje y etiquetas (solo imágenes) ──
+             Abajo a la izquierda, sobre el velo `overlay` como el resto de los
+             controles. La estrella llena toma el acento del sistema. -->
+        <div
+          v-if="currentItem.media_type === 'image'"
+          class="absolute bottom-4 left-4 z-10 flex min-w-0 max-w-sm flex-col gap-2 rounded-corner-m border border-ui-line bg-ui-overlay p-2 shadow-surface-s"
+          data-metadata-panel
+        >
+          <div class="flex items-center gap-1" role="group" :aria-label="t('components.lightbox.rating')">
+            <ActionButton
+              v-for="star in MAX_RATING"
+              :key="star"
+              variant="ghost"
+              size="sm"
+              icon-type="symbol"
+              :icon="star <= (rating ?? 0) ? 'starred' : 'non-starred'"
+              :custom-class="star <= (rating ?? 0) ? 'text-primary' : 'text-tx-muted'"
+              label=""
+              :icon-alt="starLabel(star)"
+              :title="star === rating ? t('components.lightbox.clearRating') : starLabel(star)"
+              :pressed="star <= (rating ?? 0)"
+              @click="rate(star)"
+            />
+          </div>
+          <div class="flex min-w-0 flex-wrap items-center gap-1" :aria-label="t('components.lightbox.tagLabel')">
+            <Chip
+              v-for="tag in tags"
+              :key="tag"
+              :label="tag"
+              icon="window-close"
+              interactive
+              :title="t('components.lightbox.removeTag').replace('{0}', tag)"
+              @click="updateTags(removeTag(tags, tag))"
+            />
+            <TextInput
+              v-model="newTag"
+              class="min-w-32 flex-1"
+              :aria-label="t('components.lightbox.tagLabel')"
+              :placeholder="t('components.lightbox.tagPlaceholder')"
+              @keydown.enter.prevent="submitTag"
+            />
+          </div>
         </div>
 
         <!-- ════════════════════════════════════════════════════════════════════

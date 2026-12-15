@@ -69,6 +69,13 @@ components:
     unmute: Activar sonido
     seek: Posición del video
     volume: Volumen
+    rating: Puntaje
+    stars: '{0} estrellas'
+    star: 1 estrella
+    clearRating: Quitar puntaje
+    tagPlaceholder: Agregar etiqueta
+    tagLabel: Etiquetas
+    removeTag: 'Quitar la etiqueta {0}'
     videoUnsupported: El WebView no puede reproducir este video
     openWithSystem: Abrir con reproductor del sistema
     videoErrors:
@@ -113,6 +120,8 @@ notifications:
   copyError: 'No se pudo copiar: {0}'
   wallpaperError: 'No se pudo cambiar el fondo de escritorio: {0}'
   openError: 'No se pudo abrir: {0}'
+  ratingError: 'No se pudo guardar el puntaje: {0}'
+  tagsError: 'No se pudieron guardar las etiquetas: {0}'
 windowControls:
   minimize: Minimizar
   maximize: Maximizar
