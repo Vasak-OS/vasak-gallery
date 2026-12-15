@@ -1,6 +1,6 @@
 [package]
 name = "vasak-gallery"
-version = "0.9.9"
+version = "0.10.0"
 description = "A Vasak Application (template)"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -31,6 +31,8 @@ webkit2gtk = "2.0"
 # Indexación y miniaturas
 base64 = "0.22"
 rusqlite = { version = "0.31", features = ["functions"] }
+# Sidecars XMP: armar y parsear el documento (ya resuelta 0.42 vía plist).
+quick-xml = "0.42"
 image = "0.24"
 kamadak-exif = "0.5"
 rayon = "1"

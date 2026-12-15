@@ -69,19 +69,27 @@ describe('los botones del visor', () => {
 		const items = [makeItem(1), makeItem(2), makeItem(3)];
 		const wrapper = await openViewer(items[1] as MediaItem, items);
 
+		// Además de cerrar y navegar, el visor de imágenes trae las cinco
+		// estrellas del puntaje: se separan por icono y se comprueba cada grupo.
 		const buttons = wrapper.findAllComponents(ActionButton);
-		expect(buttons.map((b) => b.props('icon'))).toEqual(['window-close', 'go-previous', 'go-next']);
-		expect(buttons.every((b) => b.props('variant') === 'overlay')).toBe(true);
+		const icons = buttons.map((b) => b.props('icon'));
+		const isStar = (icon: string) => icon === 'starred' || icon === 'non-starred';
+		const navigation = buttons.filter((b) => !isStar(b.props('icon')));
+		expect(navigation.map((b) => b.props('icon'))).toEqual(['window-close', 'go-previous', 'go-next']);
+		expect(navigation.every((b) => b.props('variant') === 'overlay')).toBe(true);
+		expect(icons.filter(isStar)).toHaveLength(5);
 	});
 
 	test('cada uno tiene nombre, aunque sólo muestre el icono', async () => {
 		const items = [makeItem(1), makeItem(2), makeItem(3)];
 		await openViewer(items[1] as MediaItem, items);
 
-		const names = [...(panel()?.querySelectorAll('button[aria-label]') ?? [])].map((b) =>
-			b.getAttribute('aria-label')
-		);
-		expect(names).toEqual([
+		const buttons = [...(panel()?.querySelectorAll('button') ?? [])];
+		const names = buttons.map((b) => b.getAttribute('aria-label'));
+		// Ni un botón sin nombre, sean los de navegación o las estrellas...
+		expect(names.every((name) => typeof name === 'string' && name !== '')).toBe(true);
+		// ...y los de cerrar y navegar siguen llamándose como siempre.
+		expect(names.slice(0, 3)).toEqual([
 			'components.lightbox.close',
 			'components.lightbox.prev',
 			'components.lightbox.next',

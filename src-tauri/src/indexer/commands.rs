@@ -1,7 +1,9 @@
 use crate::indexer::database::{Database, MediaFilter, MediaItem};
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
+use crate::indexer::xmp::{self, normalize_tags};
 use once_cell::sync::Lazy;
 use serde::Serialize;
+use std::path::Path;
 use tauri::Emitter;
 
 #[derive(Debug, Serialize, Clone)]
@@ -55,6 +57,55 @@ pub fn list_folders() -> Result<Vec<String>, String> {
     let db = get_db();
     db.distinct_folders()
         .map_err(|e| format!("Database error: {}", e))
+}
+
+/// Fija el puntaje (0–5) de una imagen. Escribe el sidecar XMP mergeando con
+/// los tags que ya tuviera el archivo —para que poner estrellas no borre las
+/// etiquetas existentes— y refleja el puntaje en la cache del índice.
+#[tauri::command]
+pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
+    if let Some(value) = rating {
+        if value > 5 {
+            return Err(format!("El puntaje debe estar entre 0 y 5, llegó {value}"));
+        }
+    }
+
+    let image_path = Path::new(&path);
+    // Un sidecar ilegible no se pisa: se distingue de «no hay sidecar», que sí
+    // arranca de un documento vacío.
+    let mut meta = xmp::read_sidecar_result(image_path)
+        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?
+        .unwrap_or_default();
+    meta.rating = rating;
+    xmp::write_sidecar(image_path, &meta)
+        .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
+
+    get_db()
+        .set_rating(&path, rating)
+        .map_err(|e| format!("Database error: {e}"))?;
+    Ok(())
+}
+
+/// Fija las etiquetas de una imagen. Normaliza (recorta, descarta vacíos, quita
+/// duplicados), escribe el sidecar XMP mergeando con el puntaje que ya tuviera
+/// el archivo —para que etiquetar no borre las estrellas— y actualiza la cache.
+#[tauri::command]
+pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
+    let tags = normalize_tags(tags);
+
+    let image_path = Path::new(&path);
+    // Un sidecar ilegible no se pisa (ver set_rating).
+    let mut meta = xmp::read_sidecar_result(image_path)
+        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?
+        .unwrap_or_default();
+    meta.tags = tags.clone();
+    xmp::write_sidecar(image_path, &meta)
+        .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
+
+    get_db()
+        .set_tags(&path, &tags)
+        .map_err(|e| format!("Database error: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]

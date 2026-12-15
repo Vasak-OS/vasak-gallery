@@ -25,14 +25,23 @@ import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
 	Badge,
+	Chip,
 	Dialog,
 	DialogContent,
 	EmptyState,
 	SeekBar,
 	Slider,
+	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
+import {
+	addTag,
+	MAX_RATING,
+	nextRating,
+	removeTag,
+	useMediaMetadata,
+} from '@/composables/useMediaMetadata';
 import type { LightboxProps, MediaItem } from '@/types/gallery';
 
 // ─── Props & Emits ────────────────────────────────────────────────────────────
@@ -42,6 +51,8 @@ const props = defineProps<LightboxProps>();
 const emit = defineEmits<{
 	close: [];
 	navigate: [item: MediaItem];
+	/** El puntaje o las etiquetas de la imagen cambiaron y ya están guardados. */
+	'metadata-updated': [item: MediaItem];
 }>();
 
 const { t } = useI18n();
@@ -232,7 +243,109 @@ function resetControlsTimer() {
 	}, 3000);
 }
 
+// ─── Puntaje y etiquetas (solo imágenes) ──────────────────────────────────────
+
+const { saveRating, saveTags } = useMediaMetadata();
+
+const rating = ref<number | null>(null);
+const tags = ref<string[]>([]);
+const newTag = ref('');
+
+/**
+ * Sincroniza el estado local con `currentItem`. Con la misma foto y guardados
+ * de etiquetas en vuelo (`keepPendingTags`) no se pisa `tags`: la metadata que
+ * llega es el eco de un guardado anterior y va atrasada respecto de las
+ * ediciones optimistas pendientes; pisarla perdería una edición. Al cambiar de
+ * foto siempre se sincroniza todo (los pendientes de la anterior se descartan).
+ */
+function syncMetadata(keepPendingTags = false) {
+	rating.value = props.currentItem?.rating ?? null;
+	if (keepPendingTags && pendingTagSaves > 0) return;
+	tags.value = [...(props.currentItem?.tags ?? [])];
+}
+
+syncMetadata();
+
+/** Misma foto: la identidad es el id y la ruta, no la referencia del objeto. */
+function isSamePhoto(a: MediaItem | null | undefined, b: MediaItem | null | undefined) {
+	return !!a && !!b && a.id === b.id && a.original_path === b.original_path;
+}
+
+/**
+ * Avisa del guardado para la foto que se guardó, no para la que se mira ahora:
+ * si se navegó mientras volvía la respuesta, la grilla igual actualiza la
+ * correcta por id. Parte de la versión más nueva que tenga el padre, para no
+ * pisar con un puntaje o etiquetas viejos lo que se guardó mientras tanto.
+ */
+function emitUpdated(saved: MediaItem, patch: Partial<MediaItem>) {
+	const base = props.items.find((i) => i.id === saved.id) ?? saved;
+	emit('metadata-updated', { ...base, ...patch });
+}
+
+async function rate(star: number) {
+	const target = props.currentItem;
+	if (!target) return;
+	const saved = await saveRating(target.original_path, nextRating(rating.value, star));
+	if (saved === undefined) return;
+	// Si ya se cambió de foto, el estado local es de otra: no se toca.
+	if (isSamePhoto(props.currentItem, target)) rating.value = saved;
+	emitUpdated(target, { rating: saved });
+}
+
+/**
+ * Las ediciones de etiquetas se serializan: se muestran de forma optimista
+ * (así la próxima edición parte de la lista nueva y no de una vieja) y los
+ * guardados se encadenan en una cola para que lleguen al disco en orden. Cada
+ * pedido lleva la lista acumulada, así `A` y después `B` guardan `[A]` y
+ * `[A, B]`, no `[A]` y `[B]`. Con ediciones en vuelo no se pisa la lista local
+ * con la respuesta de una anterior; si falla, se vuelve a lo último confirmado.
+ */
+let tagsQueue: Promise<unknown> = Promise.resolve();
+let pendingTagSaves = 0;
+
+async function updateTags(next: string[]) {
+	const target = props.currentItem;
+	if (!target) return;
+	tags.value = next;
+	pendingTagSaves++;
+	const request = tagsQueue.then(() => saveTags(target.original_path, next));
+	tagsQueue = request.catch(() => undefined);
+	let saved: string[] | undefined;
+	try {
+		saved = await request;
+	} finally {
+		pendingTagSaves--;
+	}
+	const sameNow = isSamePhoto(props.currentItem, target);
+	if (saved === undefined) {
+		// Falló: sin más guardados en vuelo, se vuelve a lo confirmado por el padre.
+		if (sameNow && pendingTagSaves === 0) {
+			tags.value = [...(props.items.find((i) => i.id === target.id)?.tags ?? target.tags ?? [])];
+		}
+		return;
+	}
+	if (sameNow && pendingTagSaves === 0) tags.value = saved;
+	emitUpdated(target, { tags: saved });
+}
+
+async function submitTag() {
+	const next = addTag(tags.value, newTag.value);
+	newTag.value = '';
+	if (next.length !== tags.value.length) await updateTags(next);
+}
+
+function starLabel(star: number) {
+	return star === 1
+		? t('components.lightbox.star')
+		: t('components.lightbox.stars').replace('{0}', String(star));
+}
+
 // ─── Keyboard & lifecycle ─────────────────────────────────────────────────────
+
+function isEditableTarget(target: EventTarget | null) {
+	if (!(target instanceof HTMLElement)) return false;
+	return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+}
 
 /**
  * Las teclas que son del visor y no del diálogo.
@@ -243,6 +356,9 @@ function resetControlsTimer() {
  */
 function handleKeydown(e: KeyboardEvent) {
 	if (!props.isOpen) return;
+	// Escribiendo en un campo (las etiquetas) las teclas son del campo: el
+	// espacio, las flechas y los signos no navegan, no hacen zoom ni play.
+	if (isEditableTarget(e.target)) return;
 	switch (e.key) {
 		case 'ArrowLeft':
 			navigatePrev();
@@ -279,7 +395,11 @@ function handleKeydown(e: KeyboardEvent) {
 // Reset state when item changes
 watch(
 	() => props.currentItem,
-	() => {
+	(item, previous) => {
+		syncMetadata(isSamePhoto(item, previous));
+		// El borrador de etiqueta se descarta sólo al cambiar de foto, no cuando
+		// llega metadata nueva de la misma.
+		if (!isSamePhoto(item, previous)) newTag.value = '';
 		resetZoom();
 		isPlaying.value = false;
 		currentTime.value = 0;
@@ -455,6 +575,50 @@ const mediaSrc = computed(() =>
           >
             {{ t('components.lightbox.zoomHint') }}
           </Badge>
+        </div>
+
+        <!-- ── Puntaje y etiquetas (solo imágenes) ──
+             Abajo a la izquierda, sobre el velo `overlay` como el resto de los
+             controles. La estrella llena toma el acento del sistema. -->
+        <div
+          v-if="currentItem.media_type === 'image'"
+          class="absolute bottom-4 left-4 z-10 flex min-w-0 max-w-sm flex-col gap-2 rounded-corner-m border border-ui-line bg-ui-overlay p-2 shadow-surface-s"
+          data-metadata-panel
+        >
+          <div class="flex items-center gap-1" role="group" :aria-label="t('components.lightbox.rating')">
+            <ActionButton
+              v-for="star in MAX_RATING"
+              :key="star"
+              variant="ghost"
+              size="sm"
+              icon-type="symbol"
+              :icon="star <= (rating ?? 0) ? 'starred' : 'non-starred'"
+              :custom-class="star <= (rating ?? 0) ? 'text-primary' : 'text-tx-muted'"
+              label=""
+              :icon-alt="starLabel(star)"
+              :title="star === rating ? t('components.lightbox.clearRating') : starLabel(star)"
+              :pressed="star <= (rating ?? 0)"
+              @click="rate(star)"
+            />
+          </div>
+          <div class="flex min-w-0 flex-wrap items-center gap-1" :aria-label="t('components.lightbox.tagLabel')">
+            <Chip
+              v-for="tag in tags"
+              :key="tag"
+              :label="tag"
+              icon="window-close"
+              interactive
+              :title="t('components.lightbox.removeTag').replace('{0}', tag)"
+              @click="updateTags(removeTag(tags, tag))"
+            />
+            <TextInput
+              v-model="newTag"
+              class="min-w-32 flex-1"
+              :aria-label="t('components.lightbox.tagLabel')"
+              :placeholder="t('components.lightbox.tagPlaceholder')"
+              @keydown.enter.prevent="submitTag"
+            />
+          </div>
         </div>
 
         <!-- ════════════════════════════════════════════════════════════════════

@@ -1,4 +1,5 @@
+pub mod commands;
 pub mod database;
 pub mod scanner;
 pub mod thumbnail;
-pub mod commands;
+pub mod xmp;

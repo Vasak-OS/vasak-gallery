@@ -125,14 +125,20 @@ describe('el visor es un diálogo', () => {
 		await nextTick();
 		await nextTick();
 
-		const botones = elPanel()?.querySelectorAll<HTMLElement>('button') ?? [];
-		expect(botones.length).toBeGreaterThan(1);
+		// Ya no todo lo enfocable es un botón: el panel de etiquetas termina en
+		// un campo de texto. La trampa tiene que dar la vuelta desde el último
+		// enfocable, sea cual sea.
+		const enfocables =
+			elPanel()?.querySelectorAll<HTMLElement>(
+				'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+			) ?? [];
+		expect(enfocables.length).toBeGreaterThan(1);
 
-		botones[botones.length - 1].focus();
+		enfocables[enfocables.length - 1].focus();
 		teclearDentro('Tab');
 		await nextTick();
 
-		expect(document.activeElement).toBe(botones[0]);
+		expect(document.activeElement).toBe(enfocables[0]);
 	});
 
 	test('Escape lo cierra, y lo pide una sola vez', async () => {

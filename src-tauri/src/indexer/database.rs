@@ -13,6 +13,14 @@ pub struct MediaItem {
     pub media_type: String,
     pub created_at: String,
     pub file_size: i64,
+    /// Puntaje 0–5 del sidecar XMP; `None` si la imagen no tiene puntaje. Los
+    /// `#[serde(default)]` permiten deserializar un `MediaItem` viejo sin estos
+    /// campos sin que falle.
+    #[serde(default)]
+    pub rating: Option<u8>,
+    /// Etiquetas planas del sidecar XMP.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Lo que la barra de búsqueda pide filtrar sobre el índice, todo opcional: un
@@ -41,6 +49,17 @@ const SQL_DIR: &str = "rtrim(original_path, replace(original_path, '/', ''))";
 const SQL_BASENAME: &str =
     "replace(original_path, rtrim(original_path, replace(original_path, '/', '')), '')";
 
+/// Serializa los tags a JSON para guardarlos en la columna `tags`. Una lista
+/// vacía se guarda como `NULL` (no como `[]`): así, en el `COALESCE` del upsert,
+/// un reindexado sin tags conserva los que ya estaban en vez de borrarlos.
+fn tags_to_json(tags: &[String]) -> Option<String> {
+    if tags.is_empty() {
+        None
+    } else {
+        serde_json::to_string(tags).ok()
+    }
+}
+
 /// Un campo del filtro, ya recortado y sólo si trae algo: un espacio en blanco
 /// no es un filtro.
 fn non_empty(value: &Option<String>) -> Option<&str> {
@@ -58,7 +77,19 @@ fn escape_like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Las columnas, en el orden que esperan `row_to_item` y todas las consultas.
+/// Centralizarlo evita que un `SELECT` quede desalineado con el mapeo de filas.
+const MEDIA_COLUMNS: &str =
+    "id, original_path, thumbnail_path, media_type, created_at, file_size, rating, tags";
+
 fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
+    // `rating` se guarda como INTEGER: se lee tolerante y sólo se acepta 0–5.
+    let rating: Option<i64> = row.get(6)?;
+    // `tags` se guarda como JSON (texto); `NULL` o JSON inválido es «sin tags».
+    let tags_json: Option<String> = row.get(7)?;
+    let tags = tags_json
+        .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
+        .unwrap_or_default();
     Ok(MediaItem {
         id: row.get(0)?,
         original_path: row.get(1)?,
@@ -66,6 +97,10 @@ fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
         media_type: row.get(3)?,
         created_at: row.get(4)?,
         file_size: row.get(5)?,
+        rating: rating
+            .and_then(|r| u8::try_from(r).ok())
+            .filter(|r| *r <= 5),
+        tags,
     })
 }
 
@@ -122,7 +157,8 @@ impl Database {
     }
 
     fn init_tables(&self) -> SqliteResult<()> {
-        self.conn.lock().unwrap().execute_batch(
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS media_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 original_path TEXT NOT NULL UNIQUE,
@@ -137,20 +173,56 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_created_at ON media_items(created_at);
             CREATE INDEX IF NOT EXISTS idx_original_path ON media_items(original_path);",
         )?;
+        // Migración idempotente de las columnas del sidecar XMP, para que una
+        // base vieja ya poblada se siga abriendo sin perder sus filas.
+        Self::ensure_metadata_columns(&conn)?;
         Ok(())
     }
 
+    /// Agrega `rating` y `tags` si todavía no están. SQLite no tiene
+    /// `ADD COLUMN IF NOT EXISTS`, así que primero se mira `PRAGMA table_info`
+    /// y sólo se agrega lo que falta. Correrla de nuevo no hace nada.
+    fn ensure_metadata_columns(conn: &Connection) -> SqliteResult<()> {
+        let existing: std::collections::HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media_items)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            names.collect::<Result<_, _>>()?
+        };
+        if !existing.contains("rating") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN rating INTEGER", [])?;
+        }
+        if !existing.contains("tags") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN tags TEXT", [])?;
+        }
+        Ok(())
+    }
+
+    /// Alta o actualización por ruta. Se hace con `ON CONFLICT ... DO UPDATE`
+    /// en vez de `INSERT OR REPLACE`: el REPLACE borra la fila y la recrea, lo
+    /// que perdería el puntaje y los tags (y el `id`) de una imagen ya indexada.
+    /// Acá, al reindexar, el puntaje y los tags que ya estaban se conservan si el
+    /// `MediaItem` entrante no los trae: `rating`/`tags` se pasan como `NULL`
+    /// cuando vienen vacíos y el `COALESCE` deja lo que había.
     pub fn insert_or_update_media(&self, item: &MediaItem) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size, rating, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(original_path) DO UPDATE SET
+                thumbnail_path = excluded.thumbnail_path,
+                media_type = excluded.media_type,
+                created_at = excluded.created_at,
+                file_size = excluded.file_size,
+                rating = COALESCE(excluded.rating, media_items.rating),
+                tags = COALESCE(excluded.tags, media_items.tags)",
             params![
                 &item.original_path,
                 &item.thumbnail_path,
                 &item.media_type,
                 &item.created_at,
                 &item.file_size,
+                item.rating,
+                tags_to_json(&item.tags),
             ],
         )?;
         Ok(())
@@ -159,21 +231,33 @@ impl Database {
     pub fn get_by_path(&self, path: &str) -> SqliteResult<Option<MediaItem>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, original_path, thumbnail_path, media_type, created_at, file_size
-             FROM media_items WHERE original_path = ?1",
+            &format!("SELECT {MEDIA_COLUMNS} FROM media_items WHERE original_path = ?1"),
             params![path],
-            |row| {
-                Ok(MediaItem {
-                    id: row.get(0)?,
-                    original_path: row.get(1)?,
-                    thumbnail_path: row.get(2)?,
-                    media_type: row.get(3)?,
-                    created_at: row.get(4)?,
-                    file_size: row.get(5)?,
-                })
-            },
+            row_to_item,
         )
         .optional()
+    }
+
+    /// Fija el puntaje de una imagen ya indexada, sin tocar sus tags. No hace
+    /// nada si la ruta no está en el índice.
+    pub fn set_rating(&self, path: &str, rating: Option<u8>) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET rating = ?1 WHERE original_path = ?2",
+            params![rating, path],
+        )?;
+        Ok(())
+    }
+
+    /// Fija las etiquetas de una imagen ya indexada, sin tocar su puntaje. Una
+    /// lista vacía deja la columna en `NULL` (sin tags).
+    pub fn set_tags(&self, path: &str, tags: &[String]) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET tags = ?1 WHERE original_path = ?2",
+            params![tags_to_json(tags), path],
+        )?;
+        Ok(())
     }
 
     /// Busca sobre el índice con los filtros que traiga `filter`; sin ninguno,
@@ -182,10 +266,7 @@ impl Database {
     pub fn search(&self, filter: &MediaFilter) -> SqliteResult<Vec<MediaItem>> {
         let conn = self.conn.lock().unwrap();
 
-        let mut sql = String::from(
-            "SELECT id, original_path, thumbnail_path, media_type, created_at, file_size \
-             FROM media_items WHERE 1 = 1",
-        );
+        let mut sql = format!("SELECT {MEDIA_COLUMNS} FROM media_items WHERE 1 = 1");
         // Todos los parámetros son texto; se ligan en orden a los `?` anónimos.
         let mut args: Vec<String> = Vec::new();
 
@@ -264,6 +345,8 @@ mod tests {
             media_type: media_type.to_string(),
             created_at: created_at.to_string(),
             file_size: 1,
+            rating: None,
+            tags: Vec::new(),
         }
     }
 
@@ -659,5 +742,229 @@ mod tests {
             .distinct_folders()
             .unwrap()
             .is_empty());
+    }
+
+    // ── Puntaje y etiquetas (sidecar XMP, #60) ────────────────────────────────
+
+    const RUTA: &str = "/home/u/Fotos/playa.jpg";
+
+    fn con_metadata(rating: Option<u8>, tags: &[&str]) -> MediaItem {
+        MediaItem {
+            rating,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..item(RUTA, "image", "2024-03-15 10:00:00")
+        }
+    }
+
+    fn una_imagen() -> Database {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(RUTA, "image", "2024-03-15 10:00:00"))
+            .unwrap();
+        db
+    }
+
+    fn tags(v: &[&str]) -> Vec<String> {
+        v.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn una_imagen_nueva_sin_sidecar_no_tiene_puntaje_ni_tags() {
+        let it = una_imagen().get_by_path(RUTA).unwrap().unwrap();
+        assert_eq!(it.rating, None);
+        assert!(it.tags.is_empty());
+    }
+
+    #[test]
+    fn el_puntaje_y_los_tags_del_alta_se_leen_de_vuelta() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_metadata(Some(4), &["Playa", "Familia"]))
+            .unwrap();
+        let it = db.get_by_path(RUTA).unwrap().unwrap();
+        assert_eq!(it.rating, Some(4));
+        assert_eq!(it.tags, tags(&["Playa", "Familia"]));
+    }
+
+    #[test]
+    fn crear_las_tablas_dos_veces_no_rompe_ni_pierde_filas() {
+        let db = una_imagen();
+        db.set_rating(RUTA, Some(3)).unwrap();
+        db.init_tables().unwrap();
+        db.init_tables().unwrap();
+        assert_eq!(db.count().unwrap(), 1);
+        assert_eq!(db.get_by_path(RUTA).unwrap().unwrap().rating, Some(3));
+    }
+
+    #[test]
+    fn una_base_vieja_sin_las_columnas_se_migra_y_conserva_sus_filas() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja.jpg', '/vieja.thumb', 'image', '2023-01-01 00:00:00', 7);",
+        )
+        .unwrap();
+
+        let db = Database::from_connection(conn).unwrap();
+
+        let vieja = db.get_by_path("/vieja.jpg").unwrap().unwrap();
+        assert_eq!(vieja.file_size, 7);
+        assert_eq!(vieja.rating, None);
+        assert!(vieja.tags.is_empty());
+        // Y ya se puede puntuar y etiquetar.
+        db.set_rating("/vieja.jpg", Some(5)).unwrap();
+        db.set_tags("/vieja.jpg", &tags(&["viejo"])).unwrap();
+        let vieja = db.get_by_path("/vieja.jpg").unwrap().unwrap();
+        assert_eq!(vieja.rating, Some(5));
+        assert_eq!(vieja.tags, tags(&["viejo"]));
+    }
+
+    #[test]
+    fn reindexar_sin_sidecar_no_pisa_el_puntaje_ni_los_tags() {
+        let db = una_imagen();
+        db.set_rating(RUTA, Some(4)).unwrap();
+        db.set_tags(RUTA, &tags(&["Playa", "Familia"])).unwrap();
+
+        // Lo que hace el scanner cuando la imagen no tiene sidecar.
+        db.insert_or_update_media(&item(RUTA, "image", "2024-03-15 10:00:00"))
+            .unwrap();
+
+        let it = db.get_by_path(RUTA).unwrap().unwrap();
+        assert_eq!(it.rating, Some(4));
+        assert_eq!(it.tags, tags(&["Playa", "Familia"]));
+    }
+
+    #[test]
+    fn reindexar_conserva_el_id_y_no_duplica_la_fila() {
+        let db = una_imagen();
+        let antes = db.get_by_path(RUTA).unwrap().unwrap().id;
+        db.insert_or_update_media(&item(RUTA, "image", "2024-03-15 10:00:00"))
+            .unwrap();
+        assert_eq!(db.count().unwrap(), 1);
+        assert_eq!(db.get_by_path(RUTA).unwrap().unwrap().id, antes);
+    }
+
+    #[test]
+    fn reindexar_actualiza_el_resto_de_los_campos() {
+        let db = una_imagen();
+        let mut nuevo = item(RUTA, "image", "2025-01-01 00:00:00");
+        nuevo.thumbnail_path = "/otra.thumb".into();
+        nuevo.file_size = 99;
+        db.insert_or_update_media(&nuevo).unwrap();
+
+        let it = db.get_by_path(RUTA).unwrap().unwrap();
+        assert_eq!(it.created_at, "2025-01-01 00:00:00");
+        assert_eq!(it.thumbnail_path, "/otra.thumb");
+        assert_eq!(it.file_size, 99);
+    }
+
+    #[test]
+    fn reindexar_con_sidecar_actualiza_el_puntaje_y_los_tags() {
+        let db = una_imagen();
+        db.set_rating(RUTA, Some(1)).unwrap();
+        db.set_tags(RUTA, &tags(&["viejo"])).unwrap();
+
+        db.insert_or_update_media(&con_metadata(Some(5), &["nuevo"]))
+            .unwrap();
+
+        let it = db.get_by_path(RUTA).unwrap().unwrap();
+        assert_eq!(it.rating, Some(5));
+        assert_eq!(it.tags, tags(&["nuevo"]));
+    }
+
+    #[test]
+    fn set_rating_none_limpia_el_puntaje() {
+        let db = una_imagen();
+        db.set_rating(RUTA, Some(3)).unwrap();
+        db.set_rating(RUTA, None).unwrap();
+        assert_eq!(db.get_by_path(RUTA).unwrap().unwrap().rating, None);
+    }
+
+    #[test]
+    fn un_puntaje_cero_explicito_no_es_sin_puntaje() {
+        let db = una_imagen();
+        db.set_rating(RUTA, Some(0)).unwrap();
+        assert_eq!(db.get_by_path(RUTA).unwrap().unwrap().rating, Some(0));
+    }
+
+    #[test]
+    fn set_tags_vacio_limpia_los_tags() {
+        let db = una_imagen();
+        db.set_tags(RUTA, &tags(&["a", "b"])).unwrap();
+        db.set_tags(RUTA, &[]).unwrap();
+        assert!(db.get_by_path(RUTA).unwrap().unwrap().tags.is_empty());
+    }
+
+    #[test]
+    fn fijar_el_puntaje_no_borra_los_tags_y_al_reves() {
+        let db = una_imagen();
+        db.set_tags(RUTA, &tags(&["Playa"])).unwrap();
+        db.set_rating(RUTA, Some(2)).unwrap();
+        let it = db.get_by_path(RUTA).unwrap().unwrap();
+        assert_eq!((it.rating, it.tags), (Some(2), tags(&["Playa"])));
+
+        db.set_tags(RUTA, &tags(&["Familia"])).unwrap();
+        let it = db.get_by_path(RUTA).unwrap().unwrap();
+        assert_eq!((it.rating, it.tags), (Some(2), tags(&["Familia"])));
+    }
+
+    #[test]
+    fn set_rating_y_set_tags_sobre_una_ruta_desconocida_no_hacen_nada() {
+        let db = una_imagen();
+        db.set_rating("/no-esta.jpg", Some(5)).unwrap();
+        db.set_tags("/no-esta.jpg", &tags(&["x"])).unwrap();
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.get_by_path("/no-esta.jpg").unwrap().is_none());
+    }
+
+    #[test]
+    fn los_tags_con_acentos_comillas_y_simbolos_sobreviven_a_la_columna_json() {
+        let db = una_imagen();
+        let raros = tags(&["Cumpleaños", "dijo \"hola\"", "a&b <c>", "uno,dos", "日本"]);
+        db.set_tags(RUTA, &raros).unwrap();
+        assert_eq!(db.get_by_path(RUTA).unwrap().unwrap().tags, raros);
+    }
+
+    #[test]
+    fn la_busqueda_devuelve_el_puntaje_y_los_tags() {
+        let db = sembrada();
+        db.set_rating("/home/u/Fotos/Vacaciones/playa.jpg", Some(5))
+            .unwrap();
+        db.set_tags("/home/u/Fotos/Vacaciones/playa.jpg", &tags(&["Verano"]))
+            .unwrap();
+
+        let todos = db.search(&MediaFilter::default()).unwrap();
+        let playa = todos
+            .iter()
+            .find(|i| i.original_path == "/home/u/Fotos/Vacaciones/playa.jpg")
+            .unwrap();
+        assert_eq!(playa.rating, Some(5));
+        assert_eq!(playa.tags, tags(&["Verano"]));
+        // Las demás siguen sin nada.
+        let sin = todos.iter().filter(|i| i.rating.is_none()).count();
+        assert_eq!(sin, todos.len() - 1);
+    }
+
+    #[test]
+    fn un_json_de_tags_corrupto_o_un_puntaje_fuera_de_rango_se_leen_como_vacios() {
+        let db = una_imagen();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE media_items SET tags = 'no es json', rating = 9 WHERE original_path = ?1",
+                params![RUTA],
+            )
+            .unwrap();
+        let it = db.get_by_path(RUTA).unwrap().unwrap();
+        assert!(it.tags.is_empty());
+        assert_eq!(it.rating, None);
     }
 }
