@@ -18,7 +18,7 @@ import {
 	removeTag,
 	useMediaMetadata,
 } from '@/composables/useMediaMetadata';
-import { olvidarTodo, responderInvoke } from './dobles';
+import { argumentosDe, invocaciones, olvidarTodo, responderInvoke } from './dobles';
 
 afterEach(() => {
 	olvidarTodo();
@@ -156,6 +156,13 @@ describe('useMediaMetadata', () => {
 
 		expect(await saveRating('/a.jpg', 9)).toBe(5);
 		expect(await saveRating('/a.jpg', 3)).toBe(3);
+
+		// Al backend llega el valor ya recortado, no el que se pidió.
+		expect(invocaciones.map((i) => i.comando)).toEqual(['set_rating', 'set_rating']);
+		expect(argumentosDe('set_rating')).toEqual([
+			{ path: '/a.jpg', rating: 5 },
+			{ path: '/a.jpg', rating: 3 },
+		]);
 	});
 
 	test('guardar un puntaje null lo quita', async () => {
@@ -163,6 +170,7 @@ describe('useMediaMetadata', () => {
 		const { saveRating } = useMediaMetadata();
 
 		expect(await saveRating('/a.jpg', null)).toBeNull();
+		expect(argumentosDe('set_rating')).toEqual([{ path: '/a.jpg', rating: null }]);
 	});
 
 	test('si el backend falla al puntuar devuelve undefined en vez de romper', async () => {
@@ -180,6 +188,9 @@ describe('useMediaMetadata', () => {
 			'playa',
 			'familia',
 		]);
+		// Y al backend, la lista ya normalizada y no la cruda.
+		expect(invocaciones.map((i) => i.comando)).toEqual(['set_tags']);
+		expect(argumentosDe('set_tags')).toEqual([{ path: '/a.jpg', tags: ['playa', 'familia'] }]);
 	});
 
 	test('si el backend falla al etiquetar devuelve undefined en vez de romper', async () => {

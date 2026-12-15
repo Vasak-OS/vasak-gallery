@@ -72,12 +72,52 @@ export function convertFileSrc(ruta: string) {
  */
 const respuestas = new Map<string, unknown>();
 
+/** Cada llamada a `invoke`, en orden: el comando y los argumentos que recibió. */
+export const invocaciones: { comando: string; args: unknown }[] = [];
+
+/** Los argumentos de cada llamada a un comando, en el orden en que llegaron. */
+export function argumentosDe(comando: string): unknown[] {
+	return invocaciones.filter((i) => i.comando === comando).map((i) => i.args);
+}
+
 export function responderInvoke(comando: string, valor: unknown) {
 	respuestas.set(comando, valor);
 }
 
-export async function invoke(comando: string) {
-	const respuesta = respuestas.get(comando);
+/**
+ * Un comando cuya respuesta se resuelve a demanda, no al llamarlo.
+ *
+ * Cada llamada queda pendiente hasta que la prueba la resuelve o la rechaza
+ * (por posición, en el orden en que se llamó): es lo que permite armar
+ * «llegó la respuesta de A cuando ya se había navegado a B» sin dormir.
+ */
+export function diferirInvoke(comando: string) {
+	const pendientes: { resolver: (v: unknown) => void; rechazar: (e: unknown) => void }[] = [];
+	respuestas.set(comando, () => {
+		return new Promise((resolver, rechazar) => {
+			pendientes.push({ resolver, rechazar });
+		});
+	});
+	return {
+		/** Cuántas llamadas se hicieron. */
+		get llamadas() {
+			return pendientes.length;
+		},
+		resolver(indice: number, valor?: unknown) {
+			pendientes[indice]?.resolver(valor);
+		},
+		rechazar(indice: number, error: unknown = new Error('falló')) {
+			pendientes[indice]?.rechazar(error);
+		},
+	};
+}
+
+export async function invoke(comando: string, args?: unknown) {
+	invocaciones.push({ comando, args });
+	let respuesta = respuestas.get(comando);
+	// Una función se llama con los argumentos: así se arma una respuesta que
+	// depende de lo pedido o que queda pendiente (`diferirInvoke`).
+	if (typeof respuesta === 'function') respuesta = respuesta(args);
 	if (respuesta instanceof Error) throw respuesta;
 	// Una promesa registrada se devuelve tal cual: registrar una que no se
 	// resuelve nunca es cómo una prueba deja la vista parada en «cargando».
@@ -139,6 +179,7 @@ export function olvidarTodo() {
 	laVentanaRecibio.length = 0;
 	configuracion = {};
 	respuestas.clear();
+	invocaciones.length = 0;
 	traducciones.clear();
 	listeners.clear();
 	themeIcons.clear();

@@ -122,7 +122,22 @@ pub async fn scan_media_directories(
             } else {
                 continue;
             };
-            if matches!(db.get_by_path(path.to_str().unwrap_or("")), Ok(Some(_))) {
+            // Ya indexada: no se rehace la miniatura (lo caro), pero sí se
+            // refresca el puntaje y los tags desde el sidecar, que es la fuente
+            // de verdad. Así se reflejan las ediciones hechas desde otra app y
+            // se pueblan las bases anteriores a esta función. Sin sidecar (o si
+            // no se lee) se conserva lo que haya en la cache; un sidecar legible
+            // vacío sí limpia. Sólo se escribe si algo cambió.
+            if let Ok(Some(existing)) = db.get_by_path(path.to_str().unwrap_or("")) {
+                if media_type == "image" {
+                    if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
+                        if meta.rating != existing.rating || meta.tags != existing.tags {
+                            let key = path.to_str().unwrap_or("");
+                            let _ = db.set_rating(key, meta.rating);
+                            let _ = db.set_tags(key, &meta.tags);
+                        }
+                    }
+                }
                 continue;
             }
             candidates.push((path.to_path_buf(), media_type));

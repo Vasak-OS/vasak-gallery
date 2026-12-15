@@ -254,30 +254,70 @@ const newTag = ref('');
 function syncMetadata() {
 	rating.value = props.currentItem?.rating ?? null;
 	tags.value = [...(props.currentItem?.tags ?? [])];
-	newTag.value = '';
 }
 
 syncMetadata();
 
-function emitUpdated() {
-	if (!props.currentItem) return;
-	emit('metadata-updated', { ...props.currentItem, rating: rating.value, tags: tags.value });
+/** Misma foto: la identidad es el id y la ruta, no la referencia del objeto. */
+function isSamePhoto(a: MediaItem | null | undefined, b: MediaItem | null | undefined) {
+	return !!a && !!b && a.id === b.id && a.original_path === b.original_path;
+}
+
+/**
+ * Avisa del guardado para la foto que se guardó, no para la que se mira ahora:
+ * si se navegó mientras volvía la respuesta, la grilla igual actualiza la
+ * correcta por id. Parte de la versión más nueva que tenga el padre, para no
+ * pisar con un puntaje o etiquetas viejos lo que se guardó mientras tanto.
+ */
+function emitUpdated(saved: MediaItem, patch: Partial<MediaItem>) {
+	const base = props.items.find((i) => i.id === saved.id) ?? saved;
+	emit('metadata-updated', { ...base, ...patch });
 }
 
 async function rate(star: number) {
-	if (!props.currentItem) return;
-	const saved = await saveRating(props.currentItem.original_path, nextRating(rating.value, star));
+	const target = props.currentItem;
+	if (!target) return;
+	const saved = await saveRating(target.original_path, nextRating(rating.value, star));
 	if (saved === undefined) return;
-	rating.value = saved;
-	emitUpdated();
+	// Si ya se cambió de foto, el estado local es de otra: no se toca.
+	if (isSamePhoto(props.currentItem, target)) rating.value = saved;
+	emitUpdated(target, { rating: saved });
 }
 
+/**
+ * Las ediciones de etiquetas se serializan: se muestran de forma optimista
+ * (así la próxima edición parte de la lista nueva y no de una vieja) y los
+ * guardados se encadenan en una cola para que lleguen al disco en orden. Cada
+ * pedido lleva la lista acumulada, así `A` y después `B` guardan `[A]` y
+ * `[A, B]`, no `[A]` y `[B]`. Con ediciones en vuelo no se pisa la lista local
+ * con la respuesta de una anterior; si falla, se vuelve a lo último confirmado.
+ */
+let tagsQueue: Promise<unknown> = Promise.resolve();
+let pendingTagSaves = 0;
+
 async function updateTags(next: string[]) {
-	if (!props.currentItem) return;
-	const saved = await saveTags(props.currentItem.original_path, next);
-	if (saved === undefined) return;
-	tags.value = saved;
-	emitUpdated();
+	const target = props.currentItem;
+	if (!target) return;
+	tags.value = next;
+	pendingTagSaves++;
+	const request = tagsQueue.then(() => saveTags(target.original_path, next));
+	tagsQueue = request.catch(() => undefined);
+	let saved: string[] | undefined;
+	try {
+		saved = await request;
+	} finally {
+		pendingTagSaves--;
+	}
+	const sameNow = isSamePhoto(props.currentItem, target);
+	if (saved === undefined) {
+		// Falló: sin más guardados en vuelo, se vuelve a lo confirmado por el padre.
+		if (sameNow && pendingTagSaves === 0) {
+			tags.value = [...(props.items.find((i) => i.id === target.id)?.tags ?? target.tags ?? [])];
+		}
+		return;
+	}
+	if (sameNow && pendingTagSaves === 0) tags.value = saved;
+	emitUpdated(target, { tags: saved });
 }
 
 async function submitTag() {
@@ -294,6 +334,11 @@ function starLabel(star: number) {
 
 // ─── Keyboard & lifecycle ─────────────────────────────────────────────────────
 
+function isEditableTarget(target: EventTarget | null) {
+	if (!(target instanceof HTMLElement)) return false;
+	return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+}
+
 /**
  * Las teclas que son del visor y no del diálogo.
  *
@@ -303,6 +348,9 @@ function starLabel(star: number) {
  */
 function handleKeydown(e: KeyboardEvent) {
 	if (!props.isOpen) return;
+	// Escribiendo en un campo (las etiquetas) las teclas son del campo: el
+	// espacio, las flechas y los signos no navegan, no hacen zoom ni play.
+	if (isEditableTarget(e.target)) return;
 	switch (e.key) {
 		case 'ArrowLeft':
 			navigatePrev();
@@ -339,8 +387,11 @@ function handleKeydown(e: KeyboardEvent) {
 // Reset state when item changes
 watch(
 	() => props.currentItem,
-	() => {
+	(item, previous) => {
 		syncMetadata();
+		// El borrador de etiqueta se descarta sólo al cambiar de foto, no cuando
+		// llega metadata nueva de la misma.
+		if (!isSamePhoto(item, previous)) newTag.value = '';
 		resetZoom();
 		isPlaying.value = false;
 		currentTime.value = 0;

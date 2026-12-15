@@ -71,7 +71,11 @@ pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
     }
 
     let image_path = Path::new(&path);
-    let mut meta = xmp::read_sidecar(image_path).unwrap_or_default();
+    // Un sidecar ilegible no se pisa: se distingue de «no hay sidecar», que sí
+    // arranca de un documento vacío.
+    let mut meta = xmp::read_sidecar_result(image_path)
+        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?
+        .unwrap_or_default();
     meta.rating = rating;
     xmp::write_sidecar(image_path, &meta)
         .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
@@ -90,7 +94,10 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
     let tags = normalize_tags(tags);
 
     let image_path = Path::new(&path);
-    let mut meta = xmp::read_sidecar(image_path).unwrap_or_default();
+    // Un sidecar ilegible no se pisa (ver set_rating).
+    let mut meta = xmp::read_sidecar_result(image_path)
+        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?
+        .unwrap_or_default();
     meta.tags = tags.clone();
     xmp::write_sidecar(image_path, &meta)
         .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;

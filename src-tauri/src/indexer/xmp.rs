@@ -86,11 +86,25 @@ fn parse_rating(value: &str) -> Option<u8> {
     }
 }
 
-/// Deja los tags en forma canónica: recortados, sin vacíos y sin duplicados,
-/// conservando el orden de la primera aparición.
+/// ¿El carácter está permitido en XML 1.0? Son los de la producción `Char`:
+/// tab, salto de línea y retorno, y el resto de los puntos de código salvo los
+/// de control y los que XML nunca admite. Un tag con uno de los excluidos
+/// produciría un XMP que un lector conforme rechaza, así que se descartan.
+fn is_xml_char(c: char) -> bool {
+    matches!(c,
+        '\u{09}' | '\u{0A}' | '\u{0D}'
+        | '\u{20}'..='\u{D7FF}'
+        | '\u{E000}'..='\u{FFFD}'
+        | '\u{10000}'..='\u{10FFFF}')
+}
+
+/// Deja los tags en forma canónica: sin caracteres que XML no admite, luego
+/// recortados, sin vacíos y sin duplicados, conservando el orden de la primera
+/// aparición.
 pub fn normalize_tags(tags: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     tags.into_iter()
+        .map(|t| t.chars().filter(|c| is_xml_char(*c)).collect::<String>())
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .filter(|t| seen.insert(t.clone()))
@@ -223,6 +237,14 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     }
                 }
             }
+            // Un tag puede venir en una sección CDATA (`<![CDATA[Playa & mar]]>`):
+            // su contenido es literal (no se desescapa) y se suma al texto del
+            // `li`. Sin esto se perdía el tag entero.
+            Ok(Event::CData(e)) => {
+                if in_li {
+                    li_text.push_str(&e);
+                }
+            }
             Ok(Event::End(e)) => match local_name(e.name()).as_str() {
                 "subject" => in_subject = false,
                 "hierarchicalSubject" => in_hierarchical = false,
@@ -242,7 +264,7 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            // Comentarios, PIs, CDATA, declaración y demás: se ignoran.
+            // Comentarios, PIs, declaración y demás: se ignoran.
             Ok(_) => {}
             // Ante un XML mal formado se devuelve lo rescatado hasta acá.
             Err(_) => break,
@@ -266,11 +288,26 @@ pub fn sidecar_path(image_path: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Lee el sidecar de una imagen si existe. Devuelve `None` si no hay sidecar o
-/// no se puede leer; un XMP ilegible se parsea tolerante (puede volver vacío).
+/// Lee el sidecar distinguiendo «no hay sidecar» de «hay pero no se pudo leer».
+/// Devuelve `Ok(None)` **sólo** cuando el archivo no existe; ante cualquier otro
+/// error de lectura devuelve `Err`. Esa distinción importa para quien va a
+/// reescribir el sidecar (`set_rating`/`set_tags`): sin ella, un sidecar
+/// ilegible se tomaría como vacío y se lo pisaría, borrando lo que tenía.
+pub fn read_sidecar_result(image_path: &Path) -> io::Result<Option<XmpMetadata>> {
+    match std::fs::read_to_string(sidecar_path(image_path)) {
+        Ok(xml) => Ok(Some(parse_xmp(&xml))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Lee el sidecar de una imagen si se puede. Devuelve `None` si no hay sidecar
+/// o no se puede leer; un XMP ilegible se parsea tolerante (puede volver vacío).
+/// Para el (re)indexado, donde un error de lectura sólo significa «sin
+/// metadata», no distinguir no borra nada. Quien reescribe el sidecar usa
+/// [`read_sidecar_result`], que sí distingue.
 pub fn read_sidecar(image_path: &Path) -> Option<XmpMetadata> {
-    let xml = std::fs::read_to_string(sidecar_path(image_path)).ok()?;
-    Some(parse_xmp(&xml))
+    read_sidecar_result(image_path).ok().flatten()
 }
 
 /// Escribe el sidecar de una imagen de forma atómica: primero a un temporal en
@@ -297,10 +334,18 @@ pub fn write_sidecar(image_path: &Path, meta: &XmpMetadata) -> io::Result<()> {
         .unwrap_or(0);
     let tmp = dir.join(format!(".vasak-gallery-{pid}-{nanos}.xmp.tmp"));
 
-    {
+    // Cualquier fallo después de crear el temporal (crear, escribir o `sync`)
+    // lo borra antes de salir: si no, un disco lleno iría dejando un
+    // `.vasak-gallery-*.xmp.tmp` por cada intento fallido junto a la foto.
+    let written = (|| -> io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(xml.as_bytes())?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
 
     match std::fs::rename(&tmp, &dest) {
@@ -712,5 +757,119 @@ mod tests {
         let dir = Temporal::nuevo("inexistente");
         let img = dir.imagen("no-hay-carpeta/a.jpg");
         assert!(write_sidecar(&img, &meta(Some(1), &[])).is_err());
+    }
+
+    // ── read_sidecar_result ───────────────────────────────────────────────────
+
+    #[test]
+    fn sin_sidecar_el_resultado_es_ok_none() {
+        let dir = Temporal::nuevo("resultado-ausente");
+        let r = read_sidecar_result(&dir.imagen("no-existe.jpg"));
+        assert!(matches!(r, Ok(None)), "se esperaba Ok(None), vino {r:?}");
+    }
+
+    #[test]
+    fn un_sidecar_legible_da_ok_some_con_su_contenido() {
+        let dir = Temporal::nuevo("resultado-legible");
+        let img = dir.imagen("a.jpg");
+        write_sidecar(&img, &meta(Some(4), &["playa", "familia"])).unwrap();
+        assert_eq!(
+            read_sidecar_result(&img).unwrap(),
+            Some(meta(Some(4), &["playa", "familia"]))
+        );
+    }
+
+    #[test]
+    fn un_error_de_lectura_que_no_es_not_found_da_err_y_no_none() {
+        // Un directorio llamado `<img>.xmp`: leerlo falla, pero no con NotFound.
+        // Tomarlo por «sin sidecar» haría que set_rating/set_tags lo pisaran.
+        let dir = Temporal::nuevo("resultado-ilegible");
+        let img = dir.imagen("a.jpg");
+        std::fs::create_dir(sidecar_path(&img)).unwrap();
+        let err = read_sidecar_result(&img).expect_err("debía ser Err");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn read_sidecar_trata_un_error_de_lectura_como_sin_metadata() {
+        let dir = Temporal::nuevo("resultado-ilegible-tolerante");
+        let img = dir.imagen("a.jpg");
+        std::fs::create_dir(sidecar_path(&img)).unwrap();
+        assert_eq!(read_sidecar(&img), None);
+    }
+
+    // ── normalize_tags: caracteres que XML 1.0 no admite ──────────────────────
+
+    #[test]
+    fn normalizar_quita_los_caracteres_de_control_que_xml_no_admite() {
+        assert_eq!(normalize_tags(tags(&["a\u{0001}b"])), tags(&["ab"]));
+        assert_eq!(normalize_tags(tags(&["x\u{0}y\u{1F}z"])), tags(&["xyz"]));
+        assert_eq!(normalize_tags(tags(&["p\u{FFFE}q\u{FFFF}"])), tags(&["pq"]));
+    }
+
+    #[test]
+    fn normalizar_descarta_el_tag_que_queda_vacio_tras_quitar_los_invalidos() {
+        assert_eq!(
+            normalize_tags(tags(&["\u{0001}\u{0002}", "ok", " \u{0003} "])),
+            tags(&["ok"])
+        );
+    }
+
+    #[test]
+    fn normalizar_deduplica_despues_de_quitar_los_invalidos() {
+        assert_eq!(normalize_tags(tags(&["a\u{0001}", "a"])), tags(&["a"]));
+    }
+
+    #[test]
+    fn normalizar_conserva_acentos_puntuacion_y_emojis_validos() {
+        assert_eq!(
+            normalize_tags(tags(&["Cumpleaños", "mar & sol, 2026!", "🌴"])),
+            tags(&["Cumpleaños", "mar & sol, 2026!", "🌴"])
+        );
+    }
+
+    #[test]
+    fn un_tag_sanitizado_produce_un_xmp_que_se_lee_de_vuelta() {
+        let limpio = normalize_tags(tags(&["a\u{0001}b"]));
+        let xml = build_xmp(&XmpMetadata {
+            rating: None,
+            tags: limpio,
+        });
+        assert_eq!(parse_xmp(&xml).tags, tags(&["ab"]));
+    }
+
+    // ── parse_xmp: CDATA dentro de rdf:li ─────────────────────────────────────
+
+    const CDATA_XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:dc="http://purl.org/dc/elements/1.1/">
+<rdf:Description>
+<dc:subject><rdf:Bag>
+<rdf:li><![CDATA[Playa & mar]]></rdf:li>
+<rdf:li>Familia</rdf:li>
+</rdf:Bag></dc:subject>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+
+    #[test]
+    fn un_tag_en_cdata_se_lee_entero() {
+        assert_eq!(parse_xmp(CDATA_XMP).tags, tags(&["Playa & mar", "Familia"]));
+    }
+
+    #[test]
+    fn el_cdata_es_literal_y_no_se_desescapa() {
+        let xml = CDATA_XMP.replace("Playa & mar", "&lt;tal cual&gt;");
+        assert_eq!(parse_xmp(&xml).tags[0], "&lt;tal cual&gt;");
+    }
+
+    #[test]
+    fn el_texto_y_el_cdata_de_un_mismo_li_se_concatenan() {
+        let xml = CDATA_XMP.replace("<![CDATA[Playa & mar]]>", "Playa <![CDATA[& ]]>mar");
+        assert_eq!(parse_xmp(&xml).tags[0], "Playa & mar");
+    }
+
+    #[test]
+    fn un_cdata_fuera_de_una_bolsa_de_tags_se_ignora() {
+        let xml = CDATA_XMP.replace("<rdf:Description>", "<rdf:Description><![CDATA[suelto]]>");
+        assert_eq!(parse_xmp(&xml).tags, tags(&["Playa & mar", "Familia"]));
     }
 }

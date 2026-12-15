@@ -17,7 +17,8 @@ function onMetadataUpdated(updated: MediaItem) {
 	lightbox.value.items = lightbox.value.items.map((item) =>
 		item.id === updated.id ? { ...item, ...updated } : item
 	);
-	lightbox.value.currentItem = updated;
+	// Un guardado tardío puede ser de una foto que ya no es la abierta.
+	if (lightbox.value.currentItem?.id === updated.id) lightbox.value.currentItem = updated;
 }
 
 function openLightbox(payload: { item: MediaItem; items: MediaItem[] }) {
