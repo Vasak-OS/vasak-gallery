@@ -10,7 +10,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { ActionButton, Chip } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
-import { nextTick } from 'vue';
+import { defineComponent, h, nextTick, ref } from 'vue';
 import Lightbox from '@/components/Lightbox.vue';
 import MediaCard from '@/components/ui/MediaCard.vue';
 import ImageGrid from '@/components/ImageGrid.vue';
@@ -379,5 +379,58 @@ describe('la vista de la galería con un guardado tardío', () => {
 		const listed = lightbox.props('items') as MediaItem[];
 		expect(listed.find((i) => i.id === 1)?.rating).toBe(4);
 		expect(listed.find((i) => i.id === 2)?.rating ?? null).toBeNull();
+	});
+});
+
+describe('el padre que reemplaza currentItem con el eco de cada guardado', () => {
+	/** Como `GalleryView`: al recibir `metadata-updated` cambia `currentItem` por un objeto nuevo. */
+	function mountConnected(photo: MediaItem) {
+		const current = ref<MediaItem>(photo);
+		const Parent = defineComponent({
+			setup: () => () =>
+				h(Lightbox, {
+					isOpen: true,
+					currentItem: current.value,
+					items: [current.value],
+					onMetadataUpdated: (item: MediaItem) => {
+						current.value = item;
+					},
+				}),
+		});
+		const wrapper = mount(Parent, { attachTo: document.body });
+		mounted.add(wrapper);
+		return wrapper;
+	}
+
+	test('el eco atrasado del guardado de A no pierde B, que sigue en vuelo', async () => {
+		const photo = makeItem(1);
+		const set = diferirInvoke('set_tags');
+		const wrapper = mountConnected(photo);
+		await nextTick();
+
+		await submitTag('A');
+		await submitTag('B');
+		expect(chipLabels(wrapper)).toEqual(['A', 'B']);
+
+		// Termina el guardado de A: el padre recibe [A] y reemplaza currentItem.
+		set.resolver(0);
+		await flushPromises();
+		expect(chipLabels(wrapper)).toEqual(['A', 'B']);
+
+		// Se agrega C antes de que termine el guardado de B.
+		await submitTag('C');
+		expect(chipLabels(wrapper)).toEqual(['A', 'B', 'C']);
+
+		set.resolver(1);
+		await flushPromises();
+		set.resolver(2);
+		await flushPromises();
+
+		expect(argumentosDe('set_tags')).toEqual([
+			{ path: photo.original_path, tags: ['A'] },
+			{ path: photo.original_path, tags: ['A', 'B'] },
+			{ path: photo.original_path, tags: ['A', 'B', 'C'] },
+		]);
+		expect(chipLabels(wrapper)).toEqual(['A', 'B', 'C']);
 	});
 });

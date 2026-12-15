@@ -251,8 +251,16 @@ const rating = ref<number | null>(null);
 const tags = ref<string[]>([]);
 const newTag = ref('');
 
-function syncMetadata() {
+/**
+ * Sincroniza el estado local con `currentItem`. Con la misma foto y guardados
+ * de etiquetas en vuelo (`keepPendingTags`) no se pisa `tags`: la metadata que
+ * llega es el eco de un guardado anterior y va atrasada respecto de las
+ * ediciones optimistas pendientes; pisarla perdería una edición. Al cambiar de
+ * foto siempre se sincroniza todo (los pendientes de la anterior se descartan).
+ */
+function syncMetadata(keepPendingTags = false) {
 	rating.value = props.currentItem?.rating ?? null;
+	if (keepPendingTags && pendingTagSaves > 0) return;
 	tags.value = [...(props.currentItem?.tags ?? [])];
 }
 
@@ -388,7 +396,7 @@ function handleKeydown(e: KeyboardEvent) {
 watch(
 	() => props.currentItem,
 	(item, previous) => {
-		syncMetadata();
+		syncMetadata(isSamePhoto(item, previous));
 		// El borrador de etiqueta se descarta sólo al cambiar de foto, no cuando
 		// llega metadata nueva de la misma.
 		if (!isSamePhoto(item, previous)) newTag.value = '';
