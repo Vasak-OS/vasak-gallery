@@ -1,6 +1,6 @@
 [package]
 name = "vasak-gallery"
-version = "0.10.0"
+version = "0.11.0"
 description = "A Vasak Application (template)"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -38,6 +38,9 @@ kamadak-exif = "0.5"
 rayon = "1"
 ffmpeg-sidecar = "2.5"
 walkdir = "2"
+# Borrado seguro: mandar a la papelera del sistema en vez de borrar directo.
+# Es el mismo crate (y el mismo patrón) que usa vasak-file-manager.
+trash = "5"
 dirs = "5"
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["full"] }

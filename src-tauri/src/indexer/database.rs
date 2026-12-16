@@ -1,3 +1,4 @@
+use crate::indexer::phash;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{
     params, params_from_iter, Connection, OptionalExtension, Result as SqliteResult, Row,
@@ -179,7 +180,7 @@ impl Database {
         Ok(())
     }
 
-    /// Agrega `rating` y `tags` si todavía no están. SQLite no tiene
+    /// Agrega `rating`, `tags` y `phash` si todavía no están. SQLite no tiene
     /// `ADD COLUMN IF NOT EXISTS`, así que primero se mira `PRAGMA table_info`
     /// y sólo se agrega lo que falta. Correrla de nuevo no hace nada.
     fn ensure_metadata_columns(conn: &Connection) -> SqliteResult<()> {
@@ -193,6 +194,13 @@ impl Database {
         }
         if !existing.contains("tags") {
             conn.execute("ALTER TABLE media_items ADD COLUMN tags TEXT", [])?;
+        }
+        // Hash perceptual de la imagen, para agrupar duplicados. Se guarda como
+        // INTEGER (los 64 bits del hash, reinterpretados como i64: SQLite no
+        // tiene enteros sin signo). `NULL` en los videos y en las filas que se
+        // indexaron antes de esta columna, hasta que se vuelvan a escanear.
+        if !existing.contains("phash") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN phash INTEGER", [])?;
         }
         Ok(())
     }
@@ -258,6 +266,76 @@ impl Database {
             params![tags_to_json(tags), path],
         )?;
         Ok(())
+    }
+
+    /// Guarda el hash perceptual de una imagen ya indexada. El `u64` se
+    /// reinterpreta como `i64` para la columna INTEGER (misma representación de
+    /// bits); al leerlo se hace el camino inverso. No hace nada si la ruta no
+    /// está en el índice.
+    pub fn set_phash(&self, path: &str, phash: u64) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET phash = ?1 WHERE original_path = ?2",
+            params![phash as i64, path],
+        )?;
+        Ok(())
+    }
+
+    /// Quita una fila del índice por su ruta. Se usa al mandar un archivo a la
+    /// papelera: la foto ya no está donde la apunta el índice, así que su
+    /// entrada se va con ella. No toca el archivo en disco (de eso se encarga
+    /// quien llama) ni la miniatura en la cache.
+    pub fn remove_by_path(&self, path: &str) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM media_items WHERE original_path = ?1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
+    /// Los grupos de candidatos a duplicado del índice.
+    ///
+    /// Toma todas las imágenes que tienen hash perceptual, las agrupa por
+    /// cercanía (distancia de Hamming ≤ `threshold`) y devuelve un `MediaItem`
+    /// completo por cada una, agrupados. Sólo aparecen los grupos de dos o más;
+    /// una imagen sin pareja no es duplicado de nada. Dentro de cada grupo los
+    /// elementos salen de la más nueva a la más vieja, para que la UI muestre
+    /// primero la copia reciente.
+    pub fn duplicate_groups(&self, threshold: u32) -> SqliteResult<Vec<Vec<MediaItem>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEDIA_COLUMNS}, phash FROM media_items WHERE phash IS NOT NULL"
+        ))?;
+        // `row_to_item` lee las columnas 0..=7; el `phash` es la 8.
+        let rows = stmt
+            .query_map([], |row| {
+                let item = row_to_item(row)?;
+                let stored: i64 = row.get(8)?;
+                Ok((item, stored as u64))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let hashes: Vec<(i64, u64)> = rows.iter().map(|(item, h)| (item.id, *h)).collect();
+        let groups = phash::group_duplicates(&hashes, threshold);
+
+        let by_id: std::collections::HashMap<i64, MediaItem> =
+            rows.into_iter().map(|(item, _)| (item.id, item)).collect();
+
+        // `group_duplicates` ordena los ids por valor; acá se reordena cada
+        // grupo por fecha de captura descendente, que es lo que la vista espera.
+        let result = groups
+            .into_iter()
+            .map(|ids| {
+                let mut items: Vec<MediaItem> = ids
+                    .into_iter()
+                    .filter_map(|id| by_id.get(&id).cloned())
+                    .collect();
+                items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                items
+            })
+            .collect();
+        Ok(result)
     }
 
     /// Busca sobre el índice con los filtros que traiga `filter`; sin ninguno,

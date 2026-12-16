@@ -1,4 +1,5 @@
 use crate::indexer::database::{Database, MediaFilter, MediaItem};
+use crate::indexer::phash;
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::xmp::{self, normalize_tags};
 use once_cell::sync::Lazy;
@@ -104,6 +105,29 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
 
     get_db()
         .set_tags(&path, &tags)
+        .map_err(|e| format!("Database error: {e}"))?;
+    Ok(())
+}
+
+/// Los grupos de candidatos a duplicado del índice: imágenes con hash
+/// perceptual parecido, agrupadas. Cada grupo trae dos o más fotos; la vista de
+/// duplicados las muestra para que la persona elija cuáles descartar.
+#[tauri::command]
+pub fn find_duplicate_groups() -> Result<Vec<Vec<MediaItem>>, String> {
+    let db = get_db();
+    db.duplicate_groups(phash::DEFAULT_THRESHOLD)
+        .map_err(|e| format!("Database error: {e}"))
+}
+
+/// Manda un archivo a la papelera del sistema —borrado seguro y recuperable, no
+/// borrado directo— y lo saca del índice. Reutiliza el crate `trash`, el mismo
+/// patrón de borrado seguro que usa el gestor de archivos. La confirmación la
+/// pide la interfaz antes de llamar acá.
+#[tauri::command]
+pub fn delete_to_trash(path: String) -> Result<(), String> {
+    trash::delete(&path).map_err(|e| format!("No se pudo mover a la papelera: {e}"))?;
+    get_db()
+        .remove_by_path(&path)
         .map_err(|e| format!("Database error: {e}"))?;
     Ok(())
 }

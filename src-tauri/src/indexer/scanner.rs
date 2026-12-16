@@ -151,14 +151,17 @@ pub async fn scan_media_directories(
     // Generate thumbnails in parallel (CPU/IO bound). DB writes serialise on the
     // connection mutex; progress is emitted throttled to the UI.
     candidates.par_iter().for_each(|(path, media_type)| {
-        let thumbnail_result = match *media_type {
-            "image" => generate_image_thumbnail(path),
-            "video" => generate_video_thumbnail(path),
+        // Las imágenes traen además su hash perceptual (para agrupar
+        // duplicados), calculado de la misma decodificación que la miniatura;
+        // los videos no llevan hash.
+        let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match *media_type {
+            "image" => generate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
+            "video" => generate_video_thumbnail(path).map(|p| (p, None)),
             _ => return,
         };
 
         match thumbnail_result {
-            Ok(thumbnail_path) => {
+            Ok((thumbnail_path, phash)) => {
                 let file_size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
                 // El puntaje y los tags viajan en el sidecar XMP junto a la foto;
                 // al indexar una imagen se recuperan de ahí (los videos no llevan).
@@ -183,6 +186,15 @@ pub async fn scan_media_directories(
                 if let Err(e) = db.insert_or_update_media(&item) {
                     info!("Error inserting media item: {}", e);
                     errors.fetch_add(1, Ordering::Relaxed);
+                } else if let Some(ph) = phash {
+                    // El hash va en un UPDATE aparte, después del alta: la fila
+                    // ya existe por la ruta y así no hay que meterlo en el upsert
+                    // (que concilia puntaje y tags del sidecar). Un fallo acá
+                    // sólo deja la imagen sin agrupar por duplicados, no rompe el
+                    // escaneo.
+                    if let Err(e) = db.set_phash(&item.original_path, ph) {
+                        info!("Error saving perceptual hash: {}", e);
+                    }
                 }
             }
             Err(e) => {

@@ -1,26 +1,50 @@
+use crate::indexer::phash;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const THUMBNAIL_SIZE: u32 = 200;
 
+/// Lo que deja indexar una imagen: la ruta de su miniatura y su hash
+/// perceptual, el que agrupa duplicados. El hash se calcula de la misma
+/// decodificación que la miniatura, no se abre la imagen dos veces.
+pub struct ImageFingerprint {
+    pub thumbnail_path: PathBuf,
+    pub phash: u64,
+}
+
 pub fn get_thumbnails_dir() -> Result<PathBuf, String> {
     dirs::cache_dir()
         .ok_or_else(|| "Cannot determine cache directory".to_string())
-        .map(|cache_dir| {
-            cache_dir.join("vasak-gallery").join("thumbnails")
-        })
+        .map(|cache_dir| cache_dir.join("vasak-gallery").join("thumbnails"))
 }
 
-pub fn generate_image_thumbnail(image_path: &Path) -> Result<PathBuf, String> {
+pub fn generate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
     let thumbnails_dir = get_thumbnails_dir()?;
     std::fs::create_dir_all(&thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!("{:x}", fxhash::hash64(image_path.to_string_lossy().as_ref()));
+    let hash = format!(
+        "{:x}",
+        fxhash::hash64(image_path.to_string_lossy().as_ref())
+    );
     let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
 
+    // Si la miniatura ya está en disco no se rehace (es lo caro), pero igual se
+    // necesita el hash perceptual: se calcula desde la miniatura ya guardada,
+    // que es chica y barata de abrir, en vez de volver a decodificar el
+    // original. Así el hash sale siempre de la miniatura, de forma consistente.
     if thumbnail_path.exists() {
-        return Ok(thumbnail_path);
+        let thumbnail = image::open(&thumbnail_path).map_err(|e| {
+            format!(
+                "Error reading thumbnail '{}': {}",
+                thumbnail_path.display(),
+                e
+            )
+        })?;
+        return Ok(ImageFingerprint {
+            phash: phash::dhash(&thumbnail),
+            thumbnail_path,
+        });
     }
 
     let img = image::open(image_path)
@@ -37,12 +61,25 @@ pub fn generate_image_thumbnail(image_path: &Path) -> Result<PathBuf, String> {
         ((THUMBNAIL_SIZE as f32 / ratio) as u32, THUMBNAIL_SIZE)
     };
 
-    let thumbnail = image::imageops::resize(&img, new_width, new_height, image::imageops::FilterType::Lanczos3);
+    let thumbnail = image::imageops::resize(
+        &img,
+        new_width,
+        new_height,
+        image::imageops::FilterType::Lanczos3,
+    );
 
-    thumbnail.save_with_format(&thumbnail_path, image::ImageFormat::Jpeg)
+    thumbnail
+        .save_with_format(&thumbnail_path, image::ImageFormat::Jpeg)
         .map_err(|e| format!("Error saving thumbnail: {}", e))?;
 
-    Ok(thumbnail_path)
+    // El hash sale de la miniatura recién generada, la misma imagen que se
+    // guardó, sin reabrir nada.
+    let phash = phash::dhash(&image::DynamicImage::ImageRgb8(thumbnail));
+
+    Ok(ImageFingerprint {
+        thumbnail_path,
+        phash,
+    })
 }
 
 pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
@@ -50,7 +87,10 @@ pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!("{:x}", fxhash::hash64(video_path.to_string_lossy().as_ref()));
+    let hash = format!(
+        "{:x}",
+        fxhash::hash64(video_path.to_string_lossy().as_ref())
+    );
     let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
 
     if thumbnail_path.exists() {
@@ -59,12 +99,21 @@ pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
 
     let output = Command::new("ffmpeg")
         .arg("-hide_banner")
-        .arg("-loglevel").arg("error")
-        .arg("-ss").arg("00:00:00.500")
-        .arg("-i").arg(video_path.to_string_lossy().as_ref())
-        .arg("-vf").arg(format!("scale={}:{}:force_original_aspect_ratio=decrease", THUMBNAIL_SIZE, THUMBNAIL_SIZE))
-        .arg("-vframes").arg("1")
-        .arg("-q:v").arg("5")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-ss")
+        .arg("00:00:00.500")
+        .arg("-i")
+        .arg(video_path.to_string_lossy().as_ref())
+        .arg("-vf")
+        .arg(format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease",
+            THUMBNAIL_SIZE, THUMBNAIL_SIZE
+        ))
+        .arg("-vframes")
+        .arg("1")
+        .arg("-q:v")
+        .arg("5")
         .arg(thumbnail_path.to_string_lossy().to_string())
         .output()
         .map_err(|e| format!("Error executing ffmpeg: {}", e))?;

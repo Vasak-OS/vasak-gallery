@@ -3,12 +3,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { ActionButton, PageHeader, SearchField, SelectField } from '@vasakgroup/vue-libvasak';
 import { onMounted, ref } from 'vue';
+import { useRouter } from 'vue-router';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 
 const { t } = useI18n();
+const router = useRouter();
 
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
 /** Mantiene en sync la grilla y el visor con el puntaje y las etiquetas guardados. */
@@ -110,6 +112,7 @@ function onTimelineJump(key: string) {
         <ActionButton variant="secondary" icon="view-grid" :label="t('views.gallery.filterAll')" @click="gridRef?.filterByType('all')" />
         <ActionButton variant="secondary" icon="image-x-generic" :label="t('views.gallery.filterImages')" @click="gridRef?.filterByType('image')" />
         <ActionButton variant="secondary" icon="video-x-generic" :label="t('views.gallery.filterVideos')" @click="gridRef?.filterByType('video')" />
+        <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
         <ActionButton
           class="@min-[30rem]/window:hidden"
           variant="secondary"
