@@ -35,15 +35,26 @@ const error = ref('');
 const pendingDelete = ref<MediaItem | null>(null);
 const isDeleting = ref(false);
 
+// Cada carga lleva un número; sólo la última manda. Sin esto, si se recarga
+// mientras una carga anterior sigue en vuelo, el resultado o el error tardío de
+// la vieja pisarían a los de la nueva.
+let latestRequest = 0;
+
 async function load() {
+	const request = ++latestRequest;
 	isLoading.value = true;
 	error.value = '';
 	try {
-		groups.value = await invoke<MediaItem[][]>('find_duplicate_groups');
+		const result = await invoke<MediaItem[][]>('find_duplicate_groups');
+		if (request === latestRequest) groups.value = result;
 	} catch (e) {
-		error.value = t('views.duplicates.loadError').replace('{0}', String(e));
+		// El callback de `replace` inserta el texto literal: un nombre o un error
+		// con `$&`, `$1`, etc. no se interpreta como patrón de reemplazo.
+		if (request === latestRequest) {
+			error.value = t('views.duplicates.loadError').replace('{0}', () => String(e));
+		}
 	} finally {
-		isLoading.value = false;
+		if (request === latestRequest) isLoading.value = false;
 	}
 }
 
@@ -75,15 +86,19 @@ async function confirmDelete() {
 	isDeleting.value = true;
 	try {
 		await invoke('delete_to_trash', { path: item.original_path });
-		// Se saca la foto de su grupo; un grupo que queda con una sola foto deja
-		// de ser un duplicado y se va de la lista.
-		groups.value = groups.value
-			.map((group) => group.filter((it) => it.id !== item.id))
-			.filter((group) => group.length >= 2);
 		notify(t('views.duplicates.deleted'));
 		pendingDelete.value = null;
+		// Se vuelven a pedir los grupos al backend en vez de sacar la foto de la
+		// lista a mano: los grupos son transitivos (A–B y B–C juntan A–C), así
+		// que borrar el del medio puede deshacer el grupo entero, y eso sólo lo
+		// sabe el backend. Recalcular evita dejar en pantalla un «grupo» que ya
+		// no lo es.
+		await load();
 	} catch (e) {
-		notify(t('views.duplicates.deleteError').replace('{0}', String(e)), 'error');
+		notify(
+			t('views.duplicates.deleteError').replace('{0}', () => String(e)),
+			'error'
+		);
 	} finally {
 		isDeleting.value = false;
 	}
@@ -182,7 +197,7 @@ onMounted(load);
         <DialogHeader>
           <DialogTitle>{{ t('views.duplicates.confirmTitle') }}</DialogTitle>
           <DialogDescription>
-            {{ t('views.duplicates.confirmBody').replace('{0}', pendingDelete ? fileName(pendingDelete) : '') }}
+            {{ t('views.duplicates.confirmBody').replace('{0}', () => (pendingDelete ? fileName(pendingDelete) : '')) }}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

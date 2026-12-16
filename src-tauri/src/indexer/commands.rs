@@ -112,9 +112,15 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
 /// Los grupos de candidatos a duplicado del índice: imágenes con hash
 /// perceptual parecido, agrupadas. Cada grupo trae dos o más fotos; la vista de
 /// duplicados las muestra para que la persona elija cuáles descartar.
+///
+/// El agrupamiento es O(n²) (compara todos los hashes contra todos): con una
+/// biblioteca grande puede tardar, así que corre en un hilo aparte con
+/// `spawn_blocking` y no deja clavada la interfaz mientras tanto.
 #[tauri::command]
-pub fn find_duplicate_groups() -> Result<Vec<Vec<MediaItem>>, String> {
-    find_duplicate_groups_impl(get_db())
+pub async fn find_duplicate_groups() -> Result<Vec<Vec<MediaItem>>, String> {
+    tauri::async_runtime::spawn_blocking(|| find_duplicate_groups_impl(get_db()))
+        .await
+        .map_err(|e| format!("Error en el hilo de duplicados: {e}"))?
 }
 
 /// La lógica de `find_duplicate_groups`, con la base como parámetro para poder
@@ -142,8 +148,10 @@ pub fn delete_to_trash(path: String) -> Result<(), String> {
 ///
 /// Si el archivo ya no está en disco (lo borraron por fuera), no hay nada que
 /// mandar a la papelera: sólo se saca el fantasma del índice para que deje de
-/// aparecer en la vista. Si el archivo está y la papelera falla, se devuelve el
-/// error y la fila se conserva.
+/// aparecer en la vista. Si no se puede saber si el archivo existe (por ejemplo,
+/// la carpeta perdió el permiso de búsqueda), se conserva la fila y se devuelve
+/// error: no se borra del índice un archivo que quizás sigue ahí. Si el archivo
+/// está y la papelera falla, también se devuelve error y la fila se conserva.
 pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
     let indexed = db
         .get_by_path(path)
@@ -153,7 +161,15 @@ pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
         return Err(format!("La ruta no está en el índice: {path}"));
     }
 
-    if Path::new(path).exists() {
+    // `try_exists` distingue «no está» (Ok(false)) de «no se pudo averiguar»
+    // (Err): `exists()` devuelve `false` también cuando falla el acceso, y eso
+    // borraría del índice un archivo que en realidad sigue existiendo. El `?`
+    // propaga ese error sin tocar la fila. Con ausencia confirmada (`false`) no
+    // hay nada que mandar a la papelera: se sigue y sólo se limpia el fantasma.
+    if Path::new(path)
+        .try_exists()
+        .map_err(|e| format!("No se pudo verificar si el archivo existe: {e}"))?
+    {
         trash::delete(path).map_err(|e| format!("No se pudo mover a la papelera: {e}"))?;
     }
     db.remove_by_path(path)
@@ -272,6 +288,29 @@ mod tests {
         assert!(res.is_ok());
         assert!(db.get_by_path(fantasma).unwrap().is_none());
         assert!(db.get_by_path("/otra.jpg").unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn si_no_se_puede_verificar_el_archivo_se_conserva_la_fila_y_hay_error() {
+        let base =
+            std::env::temp_dir().join(format!("vasak-gallery-noverif-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Un archivo común hace de «carpeta»: pedir los metadatos de algo adentro
+        // da ENOTDIR, que no es «no existe» sino «no se pudo averiguar».
+        let archivo = base.join("no-es-carpeta");
+        std::fs::write(&archivo, b"x").unwrap();
+        let inverificable = archivo.join("foto.jpg").to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, &inverificable, "2024-01-01 10:00:00", 0);
+
+        let res = delete_to_trash_impl(&db, &inverificable);
+
+        let fila_sigue = db.get_by_path(&inverificable).unwrap().is_some();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(res.is_err(), "debía devolver error");
+        assert!(fila_sigue, "borró del índice un archivo que quizás existe");
     }
 
     #[test]

@@ -1,8 +1,15 @@
 use crate::indexer::phash;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const THUMBNAIL_SIZE: u32 = 200;
+
+/// Contador para que el temporal del guardado atómico sea único por invocación.
+/// Si la misma ruta cae dos veces en un escaneo —por ejemplo, Imágenes dentro
+/// de Descargas— el escáner paralelo la procesa dos veces, y con un nombre de
+/// temporal igual una de las dos pisaría a la otra o fallaría el `rename`.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Lo que deja indexar una imagen: la ruta de su miniatura y su hash
 /// perceptual, el que agrupa duplicados. El hash se calcula de la misma
@@ -80,8 +87,14 @@ pub fn generate_image_thumbnail_in(
     // Guardado atómico: se escribe en un temporal y se renombra. El escáner
     // corre en paralelo (rayon), y un `rename` dentro del mismo directorio es
     // atómico: nunca queda una miniatura a medio escribir que otra pasada lea
-    // como corrupta. El temporal lleva el pid para no pisar el de otra corrida.
-    let tmp_path = thumbnails_dir.join(format!("{}.{}.tmp", hash, std::process::id()));
+    // como corrupta. El temporal es único por invocación (pid + contador) para
+    // que dos hilos sobre la misma ruta no compartan el mismo temporal.
+    let tmp_path = thumbnails_dir.join(format!(
+        "{}.{}.{}.tmp",
+        hash,
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     thumbnail
         .save_with_format(&tmp_path, image::ImageFormat::Jpeg)
         .map_err(|e| format!("Error saving thumbnail: {}", e))?;

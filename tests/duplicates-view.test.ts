@@ -12,7 +12,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import type { MediaItem } from '@/types/gallery';
 import DuplicatesView from '@/views/DuplicatesView.vue';
-import { argumentosDe, olvidarTodo, responderInvoke } from './dobles';
+import { argumentosDe, olvidarTodo, ponerTraduccion, responderInvoke } from './dobles';
 
 let wrapper: VueWrapper | null = null;
 
@@ -50,8 +50,17 @@ function makeRouter() {
 	});
 }
 
-async function mountView(groups: MediaItem[][] | Error) {
-	responderInvoke('find_duplicate_groups', groups);
+/**
+ * `groups` es lo que devuelve la primera carga; `afterDelete`, lo que devuelve
+ * el backend al recargar tras borrar (sin él, repite los mismos grupos).
+ */
+async function mountView(groups: MediaItem[][] | Error, afterDelete?: MediaItem[][]) {
+	if (afterDelete) {
+		let calls = 0;
+		responderInvoke('find_duplicate_groups', () => (++calls === 1 ? groups : afterDelete));
+	} else {
+		responderInvoke('find_duplicate_groups', groups);
+	}
 	responderInvoke('delete_to_trash', undefined);
 	const router = makeRouter();
 	await router.push({ name: 'duplicates' });
@@ -125,8 +134,9 @@ describe('borrar un duplicado', () => {
 		expect(argumentosDe('delete_to_trash')).toHaveLength(0);
 	});
 
-	test('confirmar manda a la papelera la ruta de esa foto', async () => {
-		({ view: wrapper } = await mountView([groupA, groupB]));
+	test('confirmar manda a la papelera la ruta de esa foto y muestra lo que devuelve el backend', async () => {
+		const groupBAfter = [groupB[1] as MediaItem, groupB[2] as MediaItem];
+		({ view: wrapper } = await mountView([groupA, groupB], [groupA, groupBAfter]));
 
 		await deleteButtons(wrapper)[2]?.trigger('click'); // la primera del grupo B
 		await flushPromises();
@@ -134,14 +144,15 @@ describe('borrar un duplicado', () => {
 		await flushPromises();
 
 		expect(argumentosDe('delete_to_trash')).toEqual([{ path: '/home/pato/Imágenes/torta.jpg' }]);
-		// El grupo B pasa de 3 a 2 fotos y sigue siendo duplicado.
+		// Tras borrar se vuelven a pedir los grupos al backend.
+		expect(argumentosDe('find_duplicate_groups')).toHaveLength(2);
 		expect(wrapper.findAll('section')).toHaveLength(2);
 		expect(wrapper.text()).not.toContain('torta.jpg');
 		expect(wrapper.text()).toContain('torta-2.jpg');
 	});
 
-	test('un grupo que queda con una sola foto desaparece de la lista', async () => {
-		({ view: wrapper } = await mountView([groupA, groupB]));
+	test('un grupo que el backend ya no devuelve desaparece de la lista', async () => {
+		({ view: wrapper } = await mountView([groupA, groupB], [groupB]));
 
 		await deleteButtons(wrapper)[0]?.trigger('click');
 		await flushPromises();
@@ -151,6 +162,33 @@ describe('borrar un duplicado', () => {
 		expect(argumentosDe('delete_to_trash')).toEqual([{ path: '/home/pato/Imágenes/playa.jpg' }]);
 		expect(wrapper.findAll('section')).toHaveLength(1);
 		expect(wrapper.text()).not.toContain('playa-copia.jpg');
+	});
+
+	test('borrar el del medio de un grupo transitivo deshace el grupo entero', async () => {
+		// A–B y B–C juntan [A, B, C]; al borrar B, A y C ya no se parecen entre sí
+		// y el backend no devuelve grupo. Filtrar en memoria dejaría [A, C].
+		const transitive = [makeItem(10, 'A.jpg'), makeItem(11, 'B.jpg'), makeItem(12, 'C.jpg')];
+		({ view: wrapper } = await mountView([transitive], []));
+
+		await deleteButtons(wrapper)[1]?.trigger('click'); // B
+		await flushPromises();
+		clickConfirm();
+		await flushPromises();
+
+		expect(argumentosDe('delete_to_trash')).toEqual([{ path: '/home/pato/Imágenes/B.jpg' }]);
+		expect(wrapper.findAll('section')).toHaveLength(0);
+		expect(wrapper.findAll('li')).toHaveLength(0);
+		expect(wrapper.text()).not.toContain('A.jpg');
+	});
+
+	test('el nombre con $& se muestra literal en la confirmación', async () => {
+		ponerTraduccion('views.duplicates.confirmBody', 'Borrar {0} para siempre');
+		({ view: wrapper } = await mountView([[makeItem(20, 'foto$&.jpg'), makeItem(21, 'otra.jpg')]]));
+
+		await deleteButtons(wrapper)[0]?.trigger('click');
+		await flushPromises();
+
+		expect(dialogText()).toContain('Borrar foto$&.jpg para siempre');
 	});
 
 	test('si la papelera falla la foto se queda en su grupo', async () => {
