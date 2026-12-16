@@ -1,7 +1,7 @@
 {
   "name": "vasak-gallery",
   "private": true,
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -40,7 +40,7 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
-    "vue-tsc": "^3.4.1"
+    "vue-tsc": "^3.4.2"
   },
   "vasak": {
     "bibliotecasAtrasadas": {

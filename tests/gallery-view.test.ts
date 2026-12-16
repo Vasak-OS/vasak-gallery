@@ -18,6 +18,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { ActionButton, PageHeader } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { createMemoryHistory, createRouter } from 'vue-router';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
@@ -40,12 +41,29 @@ const anItem: MediaItem = {
 	file_size: 1024,
 };
 
+/** El enrutador de la aplicación, con rutas vacías: alcanza para ver adónde va. */
+function makeRouter() {
+	const empty = { render: () => null };
+	return createRouter({
+		history: createMemoryHistory(),
+		routes: [
+			{ path: '/', name: 'gallery', component: empty },
+			{ path: '/duplicates', name: 'duplicates', component: empty },
+		],
+	});
+}
+
+let router = makeRouter();
+
 async function mountView() {
+	router = makeRouter();
+	await router.push({ name: 'gallery' });
+	await router.isReady();
 	// El escaneo espera eventos del backend que acá no llegan: se lo deja
 	// colgado y la grilla carga lo que hay.
 	responderInvoke('scan_media', new Promise(() => {}));
 	responderInvoke('search_media', [anItem]);
-	const view = mount(GalleryView);
+	const view = mount(GalleryView, { global: { plugins: [router] } });
 	await flushPromises();
 	return view;
 }
@@ -70,8 +88,28 @@ describe('la cabecera', () => {
 			.findComponent(PageHeader)
 			.findAllComponents(ActionButton)
 			.map((b) => b.props('icon'));
-		expect(icons).toEqual(['view-refresh', 'view-grid', 'image-x-generic', 'video-x-generic', 'x-office-calendar']);
+		expect(icons).toEqual([
+			'view-refresh',
+			'view-grid',
+			'image-x-generic',
+			'video-x-generic',
+			'edit-copy',
+			'x-office-calendar',
+		]);
 		expect(wrapper.findComponent(PageHeader).text()).not.toMatch(/[🔄📋🖼🎬]/u);
+	});
+
+	test('el botón de duplicados lleva a la vista de duplicados', async () => {
+		wrapper = await mountView();
+
+		const button = wrapper.findAllComponents(ActionButton).find((b) => b.props('icon') === 'edit-copy');
+		expect(button?.props('label')).toBe('views.gallery.duplicates');
+		expect(router.currentRoute.value.name).toBe('gallery');
+
+		await button?.trigger('click');
+		await flushPromises();
+
+		expect(router.currentRoute.value.name).toBe('duplicates');
 	});
 });
 

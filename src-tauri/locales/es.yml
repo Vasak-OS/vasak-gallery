@@ -24,6 +24,23 @@ views:
     allFolders: Todas las carpetas
     dateFrom: Desde
     dateTo: Hasta
+    duplicates: Duplicados
+  duplicates:
+    section: Vasak Gallery
+    title: Duplicados
+    back: Volver a la galería
+    reload: Actualizar
+    loading: Buscando duplicados…
+    loadError: 'No se pudieron buscar los duplicados: {0}'
+    empty: No se encontraron fotos duplicadas
+    summary: '{0} grupos de fotos parecidas'
+    groupCount: '{0} copias'
+    delete: Mandar a la papelera
+    deleted: La foto se mandó a la papelera
+    deleteError: 'No se pudo mandar a la papelera: {0}'
+    confirmTitle: ¿Mandar a la papelera?
+    confirmBody: '«{0}» se va a mandar a la papelera. Vas a poder recuperarla desde ahí.'
+    cancel: Cancelar
 
 components:
   contextMenu:

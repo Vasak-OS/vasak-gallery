@@ -1,3 +1,4 @@
+use crate::indexer::phash;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{
     params, params_from_iter, Connection, OptionalExtension, Result as SqliteResult, Row,
@@ -179,7 +180,7 @@ impl Database {
         Ok(())
     }
 
-    /// Agrega `rating` y `tags` si todavía no están. SQLite no tiene
+    /// Agrega `rating`, `tags` y `phash` si todavía no están. SQLite no tiene
     /// `ADD COLUMN IF NOT EXISTS`, así que primero se mira `PRAGMA table_info`
     /// y sólo se agrega lo que falta. Correrla de nuevo no hace nada.
     fn ensure_metadata_columns(conn: &Connection) -> SqliteResult<()> {
@@ -193,6 +194,13 @@ impl Database {
         }
         if !existing.contains("tags") {
             conn.execute("ALTER TABLE media_items ADD COLUMN tags TEXT", [])?;
+        }
+        // Hash perceptual de la imagen, para agrupar duplicados. Se guarda como
+        // INTEGER (los 64 bits del hash, reinterpretados como i64: SQLite no
+        // tiene enteros sin signo). `NULL` en los videos y en las filas que se
+        // indexaron antes de esta columna, hasta que se vuelvan a escanear.
+        if !existing.contains("phash") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN phash INTEGER", [])?;
         }
         Ok(())
     }
@@ -258,6 +266,100 @@ impl Database {
             params![tags_to_json(tags), path],
         )?;
         Ok(())
+    }
+
+    /// Guarda el hash perceptual de una imagen ya indexada. El `u64` se
+    /// reinterpreta como `i64` para la columna INTEGER (misma representación de
+    /// bits); al leerlo se hace el camino inverso. No hace nada si la ruta no
+    /// está en el índice.
+    pub fn set_phash(&self, path: &str, phash: u64) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET phash = ?1 WHERE original_path = ?2",
+            params![phash as i64, path],
+        )?;
+        Ok(())
+    }
+
+    /// Quita una fila del índice por su ruta. Se usa al mandar un archivo a la
+    /// papelera: la foto ya no está donde la apunta el índice, así que su
+    /// entrada se va con ella. No toca el archivo en disco (de eso se encarga
+    /// quien llama) ni la miniatura en la cache.
+    pub fn remove_by_path(&self, path: &str) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM media_items WHERE original_path = ?1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
+    /// Las rutas de las imágenes indexadas que todavía no tienen hash
+    /// perceptual. Son las que se indexaron antes de que existiera la columna
+    /// (o las que el escáner saltó por estar ya en el índice): el escáner les
+    /// calcula el hash una sola vez con esto, para que la detección de
+    /// duplicados funcione también sobre una biblioteca ya armada y no sólo
+    /// sobre lo que se indexe de cero. Los videos no llevan hash y no entran.
+    pub fn images_missing_phash(&self) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT original_path FROM media_items \
+             WHERE media_type = 'image' AND phash IS NULL",
+        )?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
+    /// Los grupos de candidatos a duplicado del índice.
+    ///
+    /// Toma todas las imágenes que tienen hash perceptual, las agrupa por
+    /// cercanía (distancia de Hamming ≤ `threshold`) y devuelve un `MediaItem`
+    /// completo por cada una, agrupados. Sólo aparecen los grupos de dos o más;
+    /// una imagen sin pareja no es duplicado de nada. Dentro de cada grupo los
+    /// elementos salen de la más nueva a la más vieja, para que la UI muestre
+    /// primero la copia reciente.
+    pub fn duplicate_groups(&self, threshold: u32) -> SqliteResult<Vec<Vec<MediaItem>>> {
+        // El guard de la conexión se suelta apenas se leyeron las filas: el
+        // agrupamiento es O(n²) (compara todos los hashes contra todos) y
+        // mantenerlo tomado dejaría esperando al escáner, a los filtros y al
+        // visor, que comparten esta misma conexión.
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEDIA_COLUMNS}, phash FROM media_items WHERE phash IS NOT NULL"
+        ))?;
+        // `row_to_item` lee las columnas 0..=7; el `phash` es la 8.
+        let rows: Vec<(MediaItem, u64)> = stmt
+            .query_map([], |row| {
+                let item = row_to_item(row)?;
+                let stored: i64 = row.get(8)?;
+                Ok((item, stored as u64))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+
+        let hashes: Vec<(i64, u64)> = rows.iter().map(|(item, h)| (item.id, *h)).collect();
+        let groups = phash::group_duplicates(&hashes, threshold);
+
+        let by_id: std::collections::HashMap<i64, MediaItem> =
+            rows.into_iter().map(|(item, _)| (item.id, item)).collect();
+
+        // `group_duplicates` ordena los ids por valor; acá se reordena cada
+        // grupo por fecha de captura descendente, que es lo que la vista espera.
+        let result = groups
+            .into_iter()
+            .map(|ids| {
+                let mut items: Vec<MediaItem> = ids
+                    .into_iter()
+                    .filter_map(|id| by_id.get(&id).cloned())
+                    .collect();
+                items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                items
+            })
+            .collect();
+        Ok(result)
     }
 
     /// Busca sobre el índice con los filtros que traiga `filter`; sin ninguno,
@@ -966,5 +1068,259 @@ mod tests {
         let it = db.get_by_path(RUTA).unwrap().unwrap();
         assert!(it.tags.is_empty());
         assert_eq!(it.rating, None);
+    }
+
+    // ── Duplicados (hash perceptual, #63) ─────────────────────────────────────
+
+    /// Inserta una imagen y le fija el hash; devuelve su id.
+    fn con_hash(db: &Database, path: &str, created_at: &str, hash: u64) -> i64 {
+        db.insert_or_update_media(&item(path, "image", created_at))
+            .unwrap();
+        db.set_phash(path, hash).unwrap();
+        db.get_by_path(path).unwrap().unwrap().id
+    }
+
+    fn rutas(grupos: &[Vec<MediaItem>]) -> Vec<Vec<String>> {
+        grupos
+            .iter()
+            .map(|g| g.iter().map(|i| i.original_path.clone()).collect())
+            .collect()
+    }
+
+    const LEJOS: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+    #[test]
+    fn las_fotos_con_hash_cercano_forman_un_grupo_y_la_lejana_queda_afuera() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0b11);
+        con_hash(&db, "/c.jpg", "2024-01-03 10:00:00", LEJOS);
+
+        let grupos = db.duplicate_groups(phash::DEFAULT_THRESHOLD).unwrap();
+
+        assert_eq!(grupos.len(), 1);
+        let mut en_grupo = rutas(&grupos).remove(0);
+        en_grupo.sort();
+        assert_eq!(en_grupo, vec!["/a.jpg", "/b.jpg"]);
+    }
+
+    #[test]
+    fn un_hash_con_el_bit_alto_prendido_sobrevive_al_guardado() {
+        // `u64` se guarda como `i64`: un hash por encima de i64::MAX tiene que
+        // volver igual y agruparse con su gemelo.
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", LEJOS);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", LEJOS - 1);
+
+        let grupos = db.duplicate_groups(1).unwrap();
+
+        assert_eq!(grupos.len(), 1);
+        assert_eq!(grupos[0].len(), 2);
+    }
+
+    #[test]
+    fn las_filas_sin_hash_no_entran_en_ningun_grupo() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        // Misma "foto" pero sin hash calculado (NULL): no se puede comparar.
+        db.insert_or_update_media(&item("/sin-hash.jpg", "image", "2024-01-02 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/sin-hash-2.jpg", "image", "2024-01-03 10:00:00"))
+            .unwrap();
+
+        assert!(db
+            .duplicate_groups(phash::DEFAULT_THRESHOLD)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn sin_parejas_no_hay_grupos() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", LEJOS);
+        assert!(db
+            .duplicate_groups(phash::DEFAULT_THRESHOLD)
+            .unwrap()
+            .is_empty());
+        assert!(Database::in_memory()
+            .unwrap()
+            .duplicate_groups(phash::DEFAULT_THRESHOLD)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn dentro_de_un_grupo_la_mas_nueva_va_primero() {
+        let db = Database::in_memory().unwrap();
+        // Ids crecientes en el orden de alta, fechas desordenadas a propósito.
+        con_hash(&db, "/media.jpg", "2024-03-01 10:00:00", 0);
+        con_hash(&db, "/vieja.jpg", "2023-01-01 10:00:00", 1);
+        con_hash(&db, "/nueva.jpg", "2025-06-01 10:00:00", 2);
+
+        let grupos = db.duplicate_groups(phash::DEFAULT_THRESHOLD).unwrap();
+
+        assert_eq!(
+            rutas(&grupos),
+            vec![vec!["/nueva.jpg", "/media.jpg", "/vieja.jpg"]]
+        );
+    }
+
+    #[test]
+    fn los_grupos_devuelven_la_fila_completa() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+        db.set_rating("/a.jpg", Some(4)).unwrap();
+
+        let grupos = db.duplicate_groups(0).unwrap();
+        let a = grupos[0]
+            .iter()
+            .find(|i| i.original_path == "/a.jpg")
+            .unwrap();
+
+        assert_eq!(a.rating, Some(4));
+        assert_eq!(a.thumbnail_path, "/a.jpg.thumb");
+        assert_eq!(a.media_type, "image");
+    }
+
+    #[test]
+    fn el_umbral_decide_quien_se_agrupa() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0b1111); // 4 bits
+
+        assert_eq!(db.duplicate_groups(4).unwrap().len(), 1);
+        assert!(db.duplicate_groups(3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dos_grupos_separados_salen_como_dos() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a1.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/a2.jpg", "2024-01-02 10:00:00", 1);
+        con_hash(&db, "/b1.jpg", "2024-01-03 10:00:00", LEJOS);
+        con_hash(&db, "/b2.jpg", "2024-01-04 10:00:00", LEJOS - 1);
+
+        assert_eq!(
+            db.duplicate_groups(phash::DEFAULT_THRESHOLD).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn fijar_el_hash_de_una_ruta_desconocida_no_rompe_ni_crea_filas() {
+        let db = Database::in_memory().unwrap();
+        db.set_phash("/no-esta.jpg", 42).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn quitar_por_ruta_borra_esa_fila_y_deja_las_demas() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+        con_hash(&db, "/c.jpg", "2024-01-03 10:00:00", 0);
+
+        db.remove_by_path("/b.jpg").unwrap();
+
+        assert_eq!(db.count().unwrap(), 2);
+        assert!(db.get_by_path("/b.jpg").unwrap().is_none());
+        assert!(db.get_by_path("/a.jpg").unwrap().is_some());
+        assert!(db.get_by_path("/c.jpg").unwrap().is_some());
+    }
+
+    #[test]
+    fn quitar_una_ruta_inexistente_no_rompe_ni_toca_nada() {
+        let db = una_imagen();
+        db.remove_by_path("/no-esta.jpg").unwrap();
+        assert_eq!(db.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn al_quitar_una_foto_su_grupo_deja_de_serlo() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+
+        db.remove_by_path("/a.jpg").unwrap();
+
+        assert!(db.duplicate_groups(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn una_base_vieja_sin_la_columna_phash_se_migra_y_conserva_sus_filas() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja.jpg', '/vieja.thumb', 'image', '2023-01-01 00:00:00', 7);
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja-2.jpg', '/vieja-2.thumb', 'image', '2023-01-02 00:00:00', 8);",
+        )
+        .unwrap();
+
+        let db = Database::from_connection(conn).unwrap();
+
+        // Las filas viejas siguen y no tienen hash: no forman grupo todavía.
+        assert_eq!(db.count().unwrap(), 2);
+        assert_eq!(db.get_by_path("/vieja.jpg").unwrap().unwrap().file_size, 7);
+        assert!(db.duplicate_groups(0).unwrap().is_empty());
+
+        // Y la columna nueva ya se puede usar.
+        db.set_phash("/vieja.jpg", 5).unwrap();
+        db.set_phash("/vieja-2.jpg", 5).unwrap();
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrar_dos_veces_la_columna_phash_no_rompe_ni_borra_el_hash() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 9);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 9);
+        db.init_tables().unwrap();
+        db.init_tables().unwrap();
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reindexar_una_foto_no_pierde_su_hash() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn las_imagenes_sin_hash_se_listan_y_los_videos_y_las_hasheadas_no() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/con-hash.jpg", "2024-01-01 10:00:00", 5);
+        db.insert_or_update_media(&item("/sin-hash.jpg", "image", "2024-01-02 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/video.mp4", "video", "2024-01-03 10:00:00"))
+            .unwrap();
+
+        assert_eq!(db.images_missing_phash().unwrap(), vec!["/sin-hash.jpg"]);
+    }
+
+    #[test]
+    fn una_base_sin_imagenes_pendientes_devuelve_vacio() {
+        let db = Database::in_memory().unwrap();
+        assert!(db.images_missing_phash().unwrap().is_empty());
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 5);
+        assert!(db.images_missing_phash().unwrap().is_empty());
     }
 }

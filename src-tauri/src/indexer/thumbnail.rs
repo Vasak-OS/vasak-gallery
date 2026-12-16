@@ -1,26 +1,67 @@
+use crate::indexer::phash;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const THUMBNAIL_SIZE: u32 = 200;
+
+/// Contador para que el temporal del guardado atómico sea único por invocación.
+/// Si la misma ruta cae dos veces en un escaneo —por ejemplo, Imágenes dentro
+/// de Descargas— el escáner paralelo la procesa dos veces, y con un nombre de
+/// temporal igual una de las dos pisaría a la otra o fallaría el `rename`.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Lo que deja indexar una imagen: la ruta de su miniatura y su hash
+/// perceptual, el que agrupa duplicados. El hash se calcula de la misma
+/// decodificación que la miniatura, no se abre la imagen dos veces.
+pub struct ImageFingerprint {
+    pub thumbnail_path: PathBuf,
+    pub phash: u64,
+}
 
 pub fn get_thumbnails_dir() -> Result<PathBuf, String> {
     dirs::cache_dir()
         .ok_or_else(|| "Cannot determine cache directory".to_string())
-        .map(|cache_dir| {
-            cache_dir.join("vasak-gallery").join("thumbnails")
-        })
+        .map(|cache_dir| cache_dir.join("vasak-gallery").join("thumbnails"))
 }
 
-pub fn generate_image_thumbnail(image_path: &Path) -> Result<PathBuf, String> {
+pub fn generate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
     let thumbnails_dir = get_thumbnails_dir()?;
-    std::fs::create_dir_all(&thumbnails_dir)
+    generate_image_thumbnail_in(image_path, &thumbnails_dir)
+}
+
+/// Genera la miniatura de una imagen dentro de `thumbnails_dir` y devuelve su
+/// ruta y su hash perceptual. La carpeta se recibe como parámetro —en vez de
+/// resolverla contra la cache del sistema— para poder probar todo el camino
+/// (redimensionado, guardado, hash y el reuso de una miniatura ya hecha) sobre
+/// una carpeta temporal, sin tocar la cache real.
+pub fn generate_image_thumbnail_in(
+    image_path: &Path,
+    thumbnails_dir: &Path,
+) -> Result<ImageFingerprint, String> {
+    std::fs::create_dir_all(thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!("{:x}", fxhash::hash64(image_path.to_string_lossy().as_ref()));
+    let hash = format!(
+        "{:x}",
+        fxhash::hash64(image_path.to_string_lossy().as_ref())
+    );
     let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
 
+    // Si la miniatura ya está en disco no se rehace (es lo caro), pero igual se
+    // necesita el hash perceptual: se calcula desde la miniatura ya guardada,
+    // que es chica y barata de abrir, en vez de volver a decodificar el
+    // original. Si la miniatura en cache está corrupta —un `.jpg` truncado por
+    // un corte o por un escaneo anterior cortado— no se propaga el error: se
+    // cae al camino normal y se regenera desde el original.
     if thumbnail_path.exists() {
-        return Ok(thumbnail_path);
+        if let Ok(thumbnail) = image::open(&thumbnail_path) {
+            return Ok(ImageFingerprint {
+                phash: phash::dhash(&thumbnail),
+                thumbnail_path,
+            });
+        }
     }
 
     let img = image::open(image_path)
@@ -37,12 +78,65 @@ pub fn generate_image_thumbnail(image_path: &Path) -> Result<PathBuf, String> {
         ((THUMBNAIL_SIZE as f32 / ratio) as u32, THUMBNAIL_SIZE)
     };
 
-    let thumbnail = image::imageops::resize(&img, new_width, new_height, image::imageops::FilterType::Lanczos3);
+    let thumbnail = image::imageops::resize(
+        &img,
+        new_width,
+        new_height,
+        image::imageops::FilterType::Lanczos3,
+    );
 
-    thumbnail.save_with_format(&thumbnail_path, image::ImageFormat::Jpeg)
-        .map_err(|e| format!("Error saving thumbnail: {}", e))?;
+    let thumbnail = image::DynamicImage::ImageRgb8(thumbnail);
 
-    Ok(thumbnail_path)
+    // Guardado atómico: se escribe en un temporal y se renombra. El escáner
+    // corre en paralelo (rayon), y un `rename` dentro del mismo directorio es
+    // atómico: nunca queda una miniatura a medio escribir que otra pasada lea
+    // como corrupta. El temporal se crea con `create_new` —falla si ya existe—
+    // y, si el nombre está tomado, se prueba el siguiente: así ni dos hilos
+    // comparten el archivo, ni se reusa un `.tmp` que dejó una corrida anterior
+    // (por ejemplo, con el PID reciclado). El nombre une el pid y un contador.
+    let mut tmp_path;
+    let file = loop {
+        tmp_path = thumbnails_dir.join(format!(
+            "{}.{}.{}.tmp",
+            hash,
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Error saving thumbnail: {}", e)),
+        }
+    };
+    // El writer se cierra al terminar el bloque, antes del `rename`.
+    {
+        let mut writer = std::io::BufWriter::new(file);
+        thumbnail
+            .write_to(&mut writer, image::ImageFormat::Jpeg)
+            .map_err(|e| format!("Error saving thumbnail: {}", e))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Error saving thumbnail: {}", e))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &thumbnail_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Error saving thumbnail: {}", e));
+    }
+
+    // El hash sale del buffer recién redimensionado, sin reabrir nada. En una
+    // pasada posterior saldrá del JPEG ya en cache (camino de arriba): la
+    // compresión cambia uno o dos bits, muy por debajo del umbral, así que la
+    // imagen se sigue agrupando igual.
+    let phash = phash::dhash(&thumbnail);
+
+    Ok(ImageFingerprint {
+        thumbnail_path,
+        phash,
+    })
 }
 
 pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
@@ -50,7 +144,10 @@ pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!("{:x}", fxhash::hash64(video_path.to_string_lossy().as_ref()));
+    let hash = format!(
+        "{:x}",
+        fxhash::hash64(video_path.to_string_lossy().as_ref())
+    );
     let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
 
     if thumbnail_path.exists() {
@@ -59,12 +156,21 @@ pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
 
     let output = Command::new("ffmpeg")
         .arg("-hide_banner")
-        .arg("-loglevel").arg("error")
-        .arg("-ss").arg("00:00:00.500")
-        .arg("-i").arg(video_path.to_string_lossy().as_ref())
-        .arg("-vf").arg(format!("scale={}:{}:force_original_aspect_ratio=decrease", THUMBNAIL_SIZE, THUMBNAIL_SIZE))
-        .arg("-vframes").arg("1")
-        .arg("-q:v").arg("5")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-ss")
+        .arg("00:00:00.500")
+        .arg("-i")
+        .arg(video_path.to_string_lossy().as_ref())
+        .arg("-vf")
+        .arg(format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease",
+            THUMBNAIL_SIZE, THUMBNAIL_SIZE
+        ))
+        .arg("-vframes")
+        .arg("1")
+        .arg("-q:v")
+        .arg("5")
         .arg(thumbnail_path.to_string_lossy().to_string())
         .output()
         .map_err(|e| format!("Error executing ffmpeg: {}", e))?;
@@ -95,4 +201,166 @@ pub fn is_video(path: &Path) -> bool {
             .map(|s| s.to_lowercase()),
         Some(ext) if matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "3gp" | "ogv")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageBuffer, Rgb};
+
+    /// Carpeta temporal única por prueba; se borra al soltarla.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-thumb-{}-{}-{}",
+                name,
+                std::process::id(),
+                fxhash::hash64(name)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Guarda un PNG con un gradiente horizontal que oscurece hacia la derecha
+    /// (`invertido` lo da vuelta: aclara hacia la derecha).
+    fn guardar(dir: &Path, name: &str, w: u32, h: u32, invertido: bool) -> PathBuf {
+        let img = ImageBuffer::from_fn(w, h, |x, y| {
+            let fx = if invertido { x } else { w - 1 - x } as f32 / w as f32;
+            let v = (30.0 + 190.0 * fx + (y % 7) as f32) as u8;
+            Rgb([v, v, v])
+        });
+        let path = dir.join(name);
+        DynamicImage::ImageRgb8(img).save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn genera_la_miniatura_en_disco_y_un_hash_no_nulo() {
+        let tmp = Temp::new("genera");
+        let original = guardar(&tmp.0, "a.png", 400, 300, false);
+        let thumbs = tmp.0.join("cache").join("thumbnails");
+
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        assert!(huella.thumbnail_path.exists());
+        assert!(huella.thumbnail_path.starts_with(&thumbs));
+        assert_ne!(huella.phash, 0);
+        let miniatura = image::open(&huella.thumbnail_path).unwrap();
+        assert_eq!(miniatura.width(), THUMBNAIL_SIZE);
+        assert_eq!(miniatura.height(), 150);
+    }
+
+    #[test]
+    fn una_imagen_vertical_se_achica_por_el_lado_largo() {
+        let tmp = Temp::new("vertical");
+        let original = guardar(&tmp.0, "v.png", 300, 600, false);
+
+        let huella = generate_image_thumbnail_in(&original, &tmp.0.join("t")).unwrap();
+
+        let miniatura = image::open(&huella.thumbnail_path).unwrap();
+        assert_eq!(miniatura.height(), THUMBNAIL_SIZE);
+        assert_eq!(miniatura.width(), 100);
+    }
+
+    #[test]
+    fn con_la_miniatura_ya_hecha_se_reusa_y_da_el_mismo_hash() {
+        let tmp = Temp::new("reuso");
+        let original = guardar(&tmp.0, "a.png", 400, 300, false);
+        let thumbs = tmp.0.join("t");
+
+        let primera = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+        // Si se reusa la miniatura, el original ya no hace falta.
+        std::fs::remove_file(&original).unwrap();
+        let segunda = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        assert_eq!(primera.thumbnail_path, segunda.thumbnail_path);
+        assert_eq!(primera.phash, segunda.phash);
+    }
+
+    #[test]
+    fn imagenes_distintas_dan_miniaturas_y_hashes_distintos() {
+        let tmp = Temp::new("distintas");
+        let a = guardar(&tmp.0, "a.png", 400, 300, false);
+        let b = guardar(&tmp.0, "b.png", 400, 300, true);
+        let thumbs = tmp.0.join("t");
+
+        let ha = generate_image_thumbnail_in(&a, &thumbs).unwrap();
+        let hb = generate_image_thumbnail_in(&b, &thumbs).unwrap();
+
+        assert_ne!(ha.thumbnail_path, hb.thumbnail_path);
+        assert_ne!(ha.phash, hb.phash);
+    }
+
+    #[test]
+    fn una_imagen_ilegible_da_error_y_no_deja_miniatura() {
+        let tmp = Temp::new("ilegible");
+        let rota = tmp.0.join("rota.png");
+        std::fs::write(&rota, b"no soy una imagen").unwrap();
+        let thumbs = tmp.0.join("t");
+
+        assert!(generate_image_thumbnail_in(&rota, &thumbs).is_err());
+        assert!(generate_image_thumbnail_in(&tmp.0.join("falta.png"), &thumbs).is_err());
+        assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn una_miniatura_corrupta_en_cache_se_regenera_desde_el_original() {
+        let tmp = Temp::new("corrupta");
+        let original = guardar(&tmp.0, "a.png", 100, 100, false);
+        let thumbs = tmp.0.join("t");
+        let buena = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+        std::fs::write(&buena.thumbnail_path, b"basura").unwrap();
+
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        assert_eq!(huella.thumbnail_path, buena.thumbnail_path);
+        assert_ne!(huella.phash, 0);
+        assert_eq!(huella.phash, buena.phash);
+        // Y la miniatura en disco volvió a ser una imagen legible.
+        assert!(image::open(&huella.thumbnail_path).is_ok());
+    }
+
+    #[test]
+    fn miniatura_corrupta_y_original_ausente_da_error() {
+        let tmp = Temp::new("corrupta-sin-original");
+        let original = guardar(&tmp.0, "a.png", 100, 100, false);
+        let thumbs = tmp.0.join("t");
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+        std::fs::write(&huella.thumbnail_path, b"basura").unwrap();
+        std::fs::remove_file(&original).unwrap();
+
+        assert!(generate_image_thumbnail_in(&original, &thumbs).is_err());
+    }
+
+    #[test]
+    fn el_guardado_no_deja_temporales_en_la_carpeta() {
+        let tmp = Temp::new("atomico");
+        let original = guardar(&tmp.0, "a.png", 100, 100, false);
+        let thumbs = tmp.0.join("t");
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        let nombres: Vec<_> = std::fs::read_dir(&thumbs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(nombres, vec![huella.thumbnail_path]);
+    }
+
+    #[test]
+    fn reconoce_imagenes_y_videos_por_extension() {
+        assert!(is_image(Path::new("/x/a.JPG")));
+        assert!(!is_image(Path::new("/x/a.mp4")));
+        assert!(is_video(Path::new("/x/a.MKV")));
+        assert!(!is_video(Path::new("/x/a.png")));
+    }
 }

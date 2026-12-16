@@ -12,6 +12,11 @@ export const router = createRouter({
 					name: 'gallery',
 					component: () => import('@/views/GalleryView.vue'),
 				},
+				{
+					path: 'duplicates',
+					name: 'duplicates',
+					component: () => import('@/views/DuplicatesView.vue'),
+				},
 			],
 		},
 		{

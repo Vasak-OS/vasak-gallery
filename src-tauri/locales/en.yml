@@ -24,6 +24,23 @@ views:
     allFolders: All folders
     dateFrom: From
     dateTo: To
+    duplicates: Duplicates
+  duplicates:
+    section: Vasak Gallery
+    title: Duplicates
+    back: Back to the gallery
+    reload: Refresh
+    loading: Looking for duplicates…
+    loadError: 'Could not look for duplicates: {0}'
+    empty: No duplicate photos found
+    summary: '{0} groups of similar photos'
+    groupCount: '{0} copies'
+    delete: Move to trash
+    deleted: The photo was moved to the trash
+    deleteError: 'Could not move to the trash: {0}'
+    confirmTitle: Move to trash?
+    confirmBody: '“{0}” will be moved to the trash. You will be able to restore it from there.'
+    cancel: Cancel
 
 components:
   contextMenu:
