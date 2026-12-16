@@ -1,4 +1,5 @@
 use crate::indexer::phash;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,20 +85,43 @@ pub fn generate_image_thumbnail_in(
         image::imageops::FilterType::Lanczos3,
     );
 
+    let thumbnail = image::DynamicImage::ImageRgb8(thumbnail);
+
     // Guardado atómico: se escribe en un temporal y se renombra. El escáner
     // corre en paralelo (rayon), y un `rename` dentro del mismo directorio es
     // atómico: nunca queda una miniatura a medio escribir que otra pasada lea
-    // como corrupta. El temporal es único por invocación (pid + contador) para
-    // que dos hilos sobre la misma ruta no compartan el mismo temporal.
-    let tmp_path = thumbnails_dir.join(format!(
-        "{}.{}.{}.tmp",
-        hash,
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    thumbnail
-        .save_with_format(&tmp_path, image::ImageFormat::Jpeg)
-        .map_err(|e| format!("Error saving thumbnail: {}", e))?;
+    // como corrupta. El temporal se crea con `create_new` —falla si ya existe—
+    // y, si el nombre está tomado, se prueba el siguiente: así ni dos hilos
+    // comparten el archivo, ni se reusa un `.tmp` que dejó una corrida anterior
+    // (por ejemplo, con el PID reciclado). El nombre une el pid y un contador.
+    let mut tmp_path;
+    let file = loop {
+        tmp_path = thumbnails_dir.join(format!(
+            "{}.{}.{}.tmp",
+            hash,
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Error saving thumbnail: {}", e)),
+        }
+    };
+    // El writer se cierra al terminar el bloque, antes del `rename`.
+    {
+        let mut writer = std::io::BufWriter::new(file);
+        thumbnail
+            .write_to(&mut writer, image::ImageFormat::Jpeg)
+            .map_err(|e| format!("Error saving thumbnail: {}", e))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Error saving thumbnail: {}", e))?;
+    }
     if let Err(e) = std::fs::rename(&tmp_path, &thumbnail_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Error saving thumbnail: {}", e));
@@ -107,7 +131,7 @@ pub fn generate_image_thumbnail_in(
     // pasada posterior saldrá del JPEG ya en cache (camino de arriba): la
     // compresión cambia uno o dos bits, muy por debajo del umbral, así que la
     // imagen se sigue agrupando igual.
-    let phash = phash::dhash(&image::DynamicImage::ImageRgb8(thumbnail));
+    let phash = phash::dhash(&thumbnail);
 
     Ok(ImageFingerprint {
         thumbnail_path,
