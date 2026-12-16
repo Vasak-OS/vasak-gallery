@@ -294,6 +294,24 @@ impl Database {
         Ok(())
     }
 
+    /// Las rutas de las imágenes indexadas que todavía no tienen hash
+    /// perceptual. Son las que se indexaron antes de que existiera la columna
+    /// (o las que el escáner saltó por estar ya en el índice): el escáner les
+    /// calcula el hash una sola vez con esto, para que la detección de
+    /// duplicados funcione también sobre una biblioteca ya armada y no sólo
+    /// sobre lo que se indexe de cero. Los videos no llevan hash y no entran.
+    pub fn images_missing_phash(&self) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT original_path FROM media_items \
+             WHERE media_type = 'image' AND phash IS NULL",
+        )?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     /// Los grupos de candidatos a duplicado del índice.
     ///
     /// Toma todas las imágenes que tienen hash perceptual, las agrupa por
@@ -303,18 +321,24 @@ impl Database {
     /// elementos salen de la más nueva a la más vieja, para que la UI muestre
     /// primero la copia reciente.
     pub fn duplicate_groups(&self, threshold: u32) -> SqliteResult<Vec<Vec<MediaItem>>> {
+        // El guard de la conexión se suelta apenas se leyeron las filas: el
+        // agrupamiento es O(n²) (compara todos los hashes contra todos) y
+        // mantenerlo tomado dejaría esperando al escáner, a los filtros y al
+        // visor, que comparten esta misma conexión.
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEDIA_COLUMNS}, phash FROM media_items WHERE phash IS NOT NULL"
         ))?;
         // `row_to_item` lee las columnas 0..=7; el `phash` es la 8.
-        let rows = stmt
+        let rows: Vec<(MediaItem, u64)> = stmt
             .query_map([], |row| {
                 let item = row_to_item(row)?;
                 let stored: i64 = row.get(8)?;
                 Ok((item, stored as u64))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
 
         let hashes: Vec<(i64, u64)> = rows.iter().map(|(item, h)| (item.id, *h)).collect();
         let groups = phash::group_duplicates(&hashes, threshold);
@@ -1278,5 +1302,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn las_imagenes_sin_hash_se_listan_y_los_videos_y_las_hasheadas_no() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/con-hash.jpg", "2024-01-01 10:00:00", 5);
+        db.insert_or_update_media(&item("/sin-hash.jpg", "image", "2024-01-02 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/video.mp4", "video", "2024-01-03 10:00:00"))
+            .unwrap();
+
+        assert_eq!(db.images_missing_phash().unwrap(), vec!["/sin-hash.jpg"]);
+    }
+
+    #[test]
+    fn una_base_sin_imagenes_pendientes_devuelve_vacio() {
+        let db = Database::in_memory().unwrap();
+        assert!(db.images_missing_phash().unwrap().is_empty());
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 5);
+        assert!(db.images_missing_phash().unwrap().is_empty());
     }
 }

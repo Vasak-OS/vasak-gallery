@@ -133,11 +133,29 @@ pub fn delete_to_trash(path: String) -> Result<(), String> {
     delete_to_trash_impl(get_db(), &path)
 }
 
-/// La lógica de `delete_to_trash`, con la base como parámetro: manda la ruta a
-/// la papelera y, sólo si eso salió bien, la saca del índice. Separada del
+/// La lógica de `delete_to_trash`, con la base como parámetro, separada del
 /// comando para probarla sobre una base en memoria y un archivo temporal.
+///
+/// Sólo se puede mandar a la papelera un archivo que está en el índice: el
+/// comando llega del frontend y no debe poder tocar cualquier archivo que el
+/// proceso pueda leer. Si la ruta no está indexada, se rechaza.
+///
+/// Si el archivo ya no está en disco (lo borraron por fuera), no hay nada que
+/// mandar a la papelera: sólo se saca el fantasma del índice para que deje de
+/// aparecer en la vista. Si el archivo está y la papelera falla, se devuelve el
+/// error y la fila se conserva.
 pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
-    trash::delete(path).map_err(|e| format!("No se pudo mover a la papelera: {e}"))?;
+    let indexed = db
+        .get_by_path(path)
+        .map_err(|e| format!("Database error: {e}"))?
+        .is_some();
+    if !indexed {
+        return Err(format!("La ruta no está en el índice: {path}"));
+    }
+
+    if Path::new(path).exists() {
+        trash::delete(path).map_err(|e| format!("No se pudo mover a la papelera: {e}"))?;
+    }
     db.remove_by_path(path)
         .map_err(|e| format!("Database error: {e}"))?;
     Ok(())
@@ -243,14 +261,35 @@ mod tests {
     }
 
     #[test]
-    fn si_la_papelera_falla_la_fila_se_conserva() {
+    fn una_ruta_indexada_sin_archivo_se_limpia_del_indice() {
         let db = Database::in_memory().unwrap();
         let fantasma = "/no/existe/vasak-gallery-fantasma.jpg";
         sembrar(&db, fantasma, "2024-01-01 10:00:00", 0);
+        sembrar(&db, "/otra.jpg", "2024-01-02 10:00:00", 0);
 
         let res = delete_to_trash_impl(&db, fantasma);
 
+        assert!(res.is_ok());
+        assert!(db.get_by_path(fantasma).unwrap().is_none());
+        assert!(db.get_by_path("/otra.jpg").unwrap().is_some());
+    }
+
+    #[test]
+    fn una_ruta_fuera_del_indice_se_rechaza_y_no_toca_el_archivo() {
+        let base = std::env::temp_dir().join(format!("vasak-gallery-fuera-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ajeno = base.join("ajeno.txt");
+        std::fs::write(&ajeno, b"no es de la galeria").unwrap();
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, "/indexada.jpg", "2024-01-01 10:00:00", 0);
+
+        let res = delete_to_trash_impl(&db, &ajeno.to_string_lossy());
+
+        let sigue = ajeno.exists();
+        let _ = std::fs::remove_dir_all(&base);
         assert!(res.is_err());
-        assert!(db.get_by_path(fantasma).unwrap().is_some());
+        assert!(sigue, "borró un archivo que no está en el índice");
+        assert_eq!(db.count().unwrap(), 1);
     }
 }

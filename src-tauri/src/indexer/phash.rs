@@ -65,6 +65,24 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
+/// Mínimo y máximo de bits prendidos para que un hash cuente como fiable. Fuera
+/// de este rango la imagen es casi plana (ver [`is_reliable`]).
+const MIN_RELIABLE_BITS: u32 = 4;
+const MAX_RELIABLE_BITS: u32 = 60;
+
+/// Si un hash sirve para agrupar o es demasiado pobre para confiar en él.
+///
+/// Una imagen casi uniforme —un fondo liso, una captura toda negra o toda
+/// blanca, una miniatura de color sólido— da un dHash de casi todos ceros (o
+/// casi todos unos). Dos imágenes planas sin relación caerían a distancia cero
+/// y se agruparían como si fueran la misma, y con un botón de papelera al lado
+/// eso es peligroso. Un hash con muy pocos bits prendidos o apagados no se
+/// guarda: es preferible no agrupar un par real de imágenes planas antes que
+/// agrupar dos que no tienen nada que ver.
+pub fn is_reliable(hash: u64) -> bool {
+    (MIN_RELIABLE_BITS..=MAX_RELIABLE_BITS).contains(&hash.count_ones())
+}
+
 /// Agrupa los ids cuyos hashes están a distancia de Hamming ≤ `threshold`.
 ///
 /// Dos imágenes quedan en el mismo grupo cuando están lo bastante cerca, y la
@@ -103,9 +121,9 @@ pub fn group_duplicates(items: &[(i64, u64)], threshold: u32) -> Vec<Vec<i64>> {
 
     // Juntar los ids por raíz.
     let mut groups: std::collections::HashMap<usize, Vec<i64>> = std::collections::HashMap::new();
-    for i in 0..n {
+    for (i, item) in items.iter().enumerate() {
         let root = find(&mut parent, i);
-        groups.entry(root).or_default().push(items[i].0);
+        groups.entry(root).or_default().push(item.0);
     }
 
     let mut result: Vec<Vec<i64>> = groups.into_values().filter(|g| g.len() >= 2).collect();
@@ -282,5 +300,47 @@ mod tests {
         items.reverse();
         assert_eq!(group_duplicates(&items, 2), esperado);
         assert_eq!(esperado, vec![vec![1, 2], vec![3, 4]]);
+    }
+
+    #[test]
+    fn un_hash_normal_es_fiable_y_los_extremos_no() {
+        assert!(is_reliable(0x0F0F_F0F0_1234_5678));
+        assert!(is_reliable(0b1111)); // 4 bits: el mínimo
+        assert!(!is_reliable(0b111)); // 3 bits
+        assert!(!is_reliable(0));
+        assert!(!is_reliable(u64::MAX));
+        assert!(is_reliable(u64::MAX >> 4)); // 60 bits: el máximo
+        assert!(!is_reliable(u64::MAX >> 3)); // 61 bits
+        assert!(!is_reliable(1 << 63));
+    }
+
+    #[test]
+    fn una_imagen_plana_da_un_hash_poco_fiable() {
+        for color in [0u8, 128, 255] {
+            let plana = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(300, 200, Rgb([color; 3])));
+            assert!(
+                !is_reliable(dhash(&plana)),
+                "el color {color} dio un hash fiable"
+            );
+        }
+        // Una con estructura sí lo es.
+        assert!(is_reliable(dhash(&paisaje(400, 240))));
+    }
+
+    #[test]
+    fn dos_imagenes_planas_distintas_no_se_agrupan_si_se_filtran_por_fiabilidad() {
+        let negra = dhash(&DynamicImage::ImageRgb8(ImageBuffer::from_pixel(
+            100,
+            100,
+            Rgb([0; 3]),
+        )));
+        let blanca = dhash(&DynamicImage::ImageRgb8(ImageBuffer::from_pixel(
+            100,
+            100,
+            Rgb([255; 3]),
+        )));
+        // Sin el filtro caerían en el mismo grupo: ése es el falso positivo.
+        assert_eq!(hamming_distance(negra, blanca), 0);
+        assert!(!is_reliable(negra) && !is_reliable(blanca));
     }
 }

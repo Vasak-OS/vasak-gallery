@@ -44,19 +44,16 @@ pub fn generate_image_thumbnail_in(
     // Si la miniatura ya está en disco no se rehace (es lo caro), pero igual se
     // necesita el hash perceptual: se calcula desde la miniatura ya guardada,
     // que es chica y barata de abrir, en vez de volver a decodificar el
-    // original. Así el hash sale siempre de la miniatura, de forma consistente.
+    // original. Si la miniatura en cache está corrupta —un `.jpg` truncado por
+    // un corte o por un escaneo anterior cortado— no se propaga el error: se
+    // cae al camino normal y se regenera desde el original.
     if thumbnail_path.exists() {
-        let thumbnail = image::open(&thumbnail_path).map_err(|e| {
-            format!(
-                "Error reading thumbnail '{}': {}",
-                thumbnail_path.display(),
-                e
-            )
-        })?;
-        return Ok(ImageFingerprint {
-            phash: phash::dhash(&thumbnail),
-            thumbnail_path,
-        });
+        if let Ok(thumbnail) = image::open(&thumbnail_path) {
+            return Ok(ImageFingerprint {
+                phash: phash::dhash(&thumbnail),
+                thumbnail_path,
+            });
+        }
     }
 
     let img = image::open(image_path)
@@ -80,12 +77,23 @@ pub fn generate_image_thumbnail_in(
         image::imageops::FilterType::Lanczos3,
     );
 
+    // Guardado atómico: se escribe en un temporal y se renombra. El escáner
+    // corre en paralelo (rayon), y un `rename` dentro del mismo directorio es
+    // atómico: nunca queda una miniatura a medio escribir que otra pasada lea
+    // como corrupta. El temporal lleva el pid para no pisar el de otra corrida.
+    let tmp_path = thumbnails_dir.join(format!("{}.{}.tmp", hash, std::process::id()));
     thumbnail
-        .save_with_format(&thumbnail_path, image::ImageFormat::Jpeg)
+        .save_with_format(&tmp_path, image::ImageFormat::Jpeg)
         .map_err(|e| format!("Error saving thumbnail: {}", e))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &thumbnail_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Error saving thumbnail: {}", e));
+    }
 
-    // El hash sale de la miniatura recién generada, la misma imagen que se
-    // guardó, sin reabrir nada.
+    // El hash sale del buffer recién redimensionado, sin reabrir nada. En una
+    // pasada posterior saldrá del JPEG ya en cache (camino de arriba): la
+    // compresión cambia uno o dos bits, muy por debajo del umbral, así que la
+    // imagen se sigue agrupando igual.
     let phash = phash::dhash(&image::DynamicImage::ImageRgb8(thumbnail));
 
     Ok(ImageFingerprint {
@@ -269,14 +277,46 @@ mod tests {
     }
 
     #[test]
-    fn una_miniatura_corrupta_ya_en_cache_da_error() {
+    fn una_miniatura_corrupta_en_cache_se_regenera_desde_el_original() {
         let tmp = Temp::new("corrupta");
+        let original = guardar(&tmp.0, "a.png", 100, 100, false);
+        let thumbs = tmp.0.join("t");
+        let buena = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+        std::fs::write(&buena.thumbnail_path, b"basura").unwrap();
+
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        assert_eq!(huella.thumbnail_path, buena.thumbnail_path);
+        assert_ne!(huella.phash, 0);
+        assert_eq!(huella.phash, buena.phash);
+        // Y la miniatura en disco volvió a ser una imagen legible.
+        assert!(image::open(&huella.thumbnail_path).is_ok());
+    }
+
+    #[test]
+    fn miniatura_corrupta_y_original_ausente_da_error() {
+        let tmp = Temp::new("corrupta-sin-original");
         let original = guardar(&tmp.0, "a.png", 100, 100, false);
         let thumbs = tmp.0.join("t");
         let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
         std::fs::write(&huella.thumbnail_path, b"basura").unwrap();
+        std::fs::remove_file(&original).unwrap();
 
         assert!(generate_image_thumbnail_in(&original, &thumbs).is_err());
+    }
+
+    #[test]
+    fn el_guardado_no_deja_temporales_en_la_carpeta() {
+        let tmp = Temp::new("atomico");
+        let original = guardar(&tmp.0, "a.png", 100, 100, false);
+        let thumbs = tmp.0.join("t");
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        let nombres: Vec<_> = std::fs::read_dir(&thumbs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(nombres, vec![huella.thumbnail_path]);
     }
 
     #[test]

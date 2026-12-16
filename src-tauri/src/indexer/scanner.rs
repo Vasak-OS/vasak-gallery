@@ -1,6 +1,8 @@
 use crate::indexer::database::{Database, MediaItem};
+use crate::indexer::phash::is_reliable;
 use crate::indexer::thumbnail::{
-    generate_image_thumbnail, generate_video_thumbnail, is_image, is_video,
+    generate_image_thumbnail, generate_image_thumbnail_in, generate_video_thumbnail, is_image,
+    is_video,
 };
 use chrono::Local;
 use log::info;
@@ -191,9 +193,12 @@ pub async fn scan_media_directories(
                     // ya existe por la ruta y así no hay que meterlo en el upsert
                     // (que concilia puntaje y tags del sidecar). Un fallo acá
                     // sólo deja la imagen sin agrupar por duplicados, no rompe el
-                    // escaneo.
-                    if let Err(e) = db.set_phash(&item.original_path, ph) {
-                        info!("Error saving perceptual hash: {}", e);
+                    // escaneo. No se guarda el hash de una imagen casi plana: no
+                    // sirve para agrupar y junta cosas que no tienen relación.
+                    if is_reliable(ph) {
+                        if let Err(e) = db.set_phash(&item.original_path, ph) {
+                            info!("Error saving perceptual hash: {}", e);
+                        }
                     }
                 }
             }
@@ -216,9 +221,203 @@ pub async fn scan_media_directories(
         }
     });
 
+    // Las imágenes que ya estaban en el índice se saltearon arriba (el
+    // `continue`), así que las anteriores a esta versión no pasaron por el
+    // cálculo del hash. Se les completa ahora, una vez, para que la detección de
+    // duplicados valga también sobre una biblioteca ya armada.
+    if let Ok(thumbnails_dir) = crate::indexer::thumbnail::get_thumbnails_dir() {
+        backfill_missing_phash(db, &thumbnails_dir);
+    }
+
     Ok(ScanProgress {
         total_found: total,
         processed: processed.load(Ordering::Relaxed),
         errors: errors.load(Ordering::Relaxed),
     })
+}
+
+/// Les calcula el hash perceptual a las imágenes indexadas que todavía no lo
+/// tienen (bibliotecas anteriores a la columna `phash`, o rutas que el escáner
+/// salteó por estar ya indexadas). Se hace una sola vez: después quedan con
+/// hash y no vuelven a entrar. La miniatura ya existe en cache, así que
+/// calcularlo es barato. Una imagen cuyo original ya no está se saltea, y una
+/// con hash poco fiable (casi plana) no se guarda. `thumbnails_dir` se recibe
+/// como parámetro para poder probar la función sobre una carpeta temporal.
+pub fn backfill_missing_phash(db: &Database, thumbnails_dir: &Path) {
+    let missing = match db.images_missing_phash() {
+        Ok(paths) => paths,
+        Err(e) => {
+            info!("No se pudieron leer las imágenes sin hash: {}", e);
+            return;
+        }
+    };
+    for path in missing {
+        if !Path::new(&path).exists() {
+            continue;
+        }
+        if let Ok(fp) = generate_image_thumbnail_in(Path::new(&path), thumbnails_dir) {
+            if is_reliable(fp.phash) {
+                let _ = db.set_phash(&path, fp.phash);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageBuffer, Rgb};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-scan-{}-{}",
+                name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Imagen con bandas de brillo (hash fiable); `fase` la desplaza para
+    /// tener una distinta.
+    fn guardar(dir: &Path, name: &str, plana: bool, fase: f32) -> PathBuf {
+        let img = ImageBuffer::from_fn(320, 240, |x, y| {
+            let v = if plana {
+                90
+            } else {
+                let t = x as f32 / 320.0 * 9.0 + fase + (y as f32 / 240.0) * 2.0;
+                (128.0 + 100.0 * t.sin()) as u8
+            };
+            Rgb([v, v, v])
+        });
+        let path = dir.join(name);
+        DynamicImage::ImageRgb8(img).save(&path).unwrap();
+        path
+    }
+
+    fn alta(db: &Database, path: &Path, media_type: &str) {
+        let ruta = path.to_string_lossy().to_string();
+        db.insert_or_update_media(&MediaItem {
+            id: 0,
+            original_path: ruta.clone(),
+            thumbnail_path: format!("{ruta}.thumb"),
+            media_type: media_type.to_string(),
+            created_at: "2024-01-01 10:00:00".to_string(),
+            file_size: 1,
+            rating: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn el_relleno_calcula_el_hash_de_las_imagenes_ya_indexadas() {
+        let tmp = Temp::new("relleno");
+        let a = guardar(&tmp.0, "a.png", false, 0.0);
+        let copia = tmp.0.join("copia.png");
+        std::fs::copy(&a, &copia).unwrap();
+        let db = Database::in_memory().unwrap();
+        alta(&db, &a, "image");
+        alta(&db, &copia, "image");
+        assert_eq!(db.images_missing_phash().unwrap().len(), 2);
+
+        backfill_missing_phash(&db, &tmp.0.join("t"));
+
+        assert!(db.images_missing_phash().unwrap().is_empty());
+        let grupos = db
+            .duplicate_groups(crate::indexer::phash::DEFAULT_THRESHOLD)
+            .unwrap();
+        assert_eq!(grupos.len(), 1);
+        assert_eq!(grupos[0].len(), 2);
+    }
+
+    #[test]
+    fn el_relleno_saltea_la_ruta_cuyo_archivo_no_existe() {
+        let tmp = Temp::new("fantasma");
+        let real = guardar(&tmp.0, "real.png", false, 0.0);
+        let fantasma = tmp.0.join("fantasma.png");
+        let db = Database::in_memory().unwrap();
+        alta(&db, &real, "image");
+        alta(&db, &fantasma, "image");
+
+        backfill_missing_phash(&db, &tmp.0.join("t"));
+
+        assert_eq!(
+            db.images_missing_phash().unwrap(),
+            vec![fantasma.to_string_lossy().to_string()]
+        );
+    }
+
+    #[test]
+    fn el_relleno_no_guarda_el_hash_de_una_imagen_plana() {
+        let tmp = Temp::new("plana");
+        let plana = guardar(&tmp.0, "plana.png", true, 0.0);
+        let db = Database::in_memory().unwrap();
+        alta(&db, &plana, "image");
+
+        backfill_missing_phash(&db, &tmp.0.join("t"));
+
+        // Sigue pendiente: su hash no es fiable y no se guardó.
+        assert_eq!(db.images_missing_phash().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn el_relleno_ignora_los_videos_y_las_imagenes_ilegibles() {
+        let tmp = Temp::new("videos");
+        let video = tmp.0.join("v.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let rota = tmp.0.join("rota.png");
+        std::fs::write(&rota, b"no es una imagen").unwrap();
+        let db = Database::in_memory().unwrap();
+        alta(&db, &video, "video");
+        alta(&db, &rota, "image");
+
+        backfill_missing_phash(&db, &tmp.0.join("t"));
+
+        assert_eq!(db.images_missing_phash().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn el_relleno_no_agrupa_imagenes_distintas() {
+        let tmp = Temp::new("distintas");
+        let a = guardar(&tmp.0, "a.png", false, 0.0);
+        let b = guardar(&tmp.0, "b.png", false, 2.0);
+        let db = Database::in_memory().unwrap();
+        alta(&db, &a, "image");
+        alta(&db, &b, "image");
+
+        backfill_missing_phash(&db, &tmp.0.join("t"));
+
+        assert!(db.images_missing_phash().unwrap().is_empty());
+        assert!(db
+            .duplicate_groups(crate::indexer::phash::DEFAULT_THRESHOLD)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn el_relleno_saltea_el_original_borrado_aunque_quede_su_miniatura_en_cache() {
+        let tmp = Temp::new("cache-huerfana");
+        let a = guardar(&tmp.0, "a.png", false, 0.0);
+        let thumbs = tmp.0.join("t");
+        generate_image_thumbnail_in(&a, &thumbs).unwrap();
+        std::fs::remove_file(&a).unwrap();
+        let db = Database::in_memory().unwrap();
+        alta(&db, &a, "image");
+
+        backfill_missing_phash(&db, &thumbs);
+
+        assert_eq!(db.images_missing_phash().unwrap().len(), 1);
+    }
 }
