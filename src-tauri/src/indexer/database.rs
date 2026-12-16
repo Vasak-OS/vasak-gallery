@@ -1045,4 +1045,238 @@ mod tests {
         assert!(it.tags.is_empty());
         assert_eq!(it.rating, None);
     }
+
+    // ── Duplicados (hash perceptual, #63) ─────────────────────────────────────
+
+    /// Inserta una imagen y le fija el hash; devuelve su id.
+    fn con_hash(db: &Database, path: &str, created_at: &str, hash: u64) -> i64 {
+        db.insert_or_update_media(&item(path, "image", created_at))
+            .unwrap();
+        db.set_phash(path, hash).unwrap();
+        db.get_by_path(path).unwrap().unwrap().id
+    }
+
+    fn rutas(grupos: &[Vec<MediaItem>]) -> Vec<Vec<String>> {
+        grupos
+            .iter()
+            .map(|g| g.iter().map(|i| i.original_path.clone()).collect())
+            .collect()
+    }
+
+    const LEJOS: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+    #[test]
+    fn las_fotos_con_hash_cercano_forman_un_grupo_y_la_lejana_queda_afuera() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0b11);
+        con_hash(&db, "/c.jpg", "2024-01-03 10:00:00", LEJOS);
+
+        let grupos = db.duplicate_groups(phash::DEFAULT_THRESHOLD).unwrap();
+
+        assert_eq!(grupos.len(), 1);
+        let mut en_grupo = rutas(&grupos).remove(0);
+        en_grupo.sort();
+        assert_eq!(en_grupo, vec!["/a.jpg", "/b.jpg"]);
+    }
+
+    #[test]
+    fn un_hash_con_el_bit_alto_prendido_sobrevive_al_guardado() {
+        // `u64` se guarda como `i64`: un hash por encima de i64::MAX tiene que
+        // volver igual y agruparse con su gemelo.
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", LEJOS);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", LEJOS - 1);
+
+        let grupos = db.duplicate_groups(1).unwrap();
+
+        assert_eq!(grupos.len(), 1);
+        assert_eq!(grupos[0].len(), 2);
+    }
+
+    #[test]
+    fn las_filas_sin_hash_no_entran_en_ningun_grupo() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        // Misma "foto" pero sin hash calculado (NULL): no se puede comparar.
+        db.insert_or_update_media(&item("/sin-hash.jpg", "image", "2024-01-02 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/sin-hash-2.jpg", "image", "2024-01-03 10:00:00"))
+            .unwrap();
+
+        assert!(db
+            .duplicate_groups(phash::DEFAULT_THRESHOLD)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn sin_parejas_no_hay_grupos() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", LEJOS);
+        assert!(db
+            .duplicate_groups(phash::DEFAULT_THRESHOLD)
+            .unwrap()
+            .is_empty());
+        assert!(Database::in_memory()
+            .unwrap()
+            .duplicate_groups(phash::DEFAULT_THRESHOLD)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn dentro_de_un_grupo_la_mas_nueva_va_primero() {
+        let db = Database::in_memory().unwrap();
+        // Ids crecientes en el orden de alta, fechas desordenadas a propósito.
+        con_hash(&db, "/media.jpg", "2024-03-01 10:00:00", 0);
+        con_hash(&db, "/vieja.jpg", "2023-01-01 10:00:00", 1);
+        con_hash(&db, "/nueva.jpg", "2025-06-01 10:00:00", 2);
+
+        let grupos = db.duplicate_groups(phash::DEFAULT_THRESHOLD).unwrap();
+
+        assert_eq!(
+            rutas(&grupos),
+            vec![vec!["/nueva.jpg", "/media.jpg", "/vieja.jpg"]]
+        );
+    }
+
+    #[test]
+    fn los_grupos_devuelven_la_fila_completa() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+        db.set_rating("/a.jpg", Some(4)).unwrap();
+
+        let grupos = db.duplicate_groups(0).unwrap();
+        let a = grupos[0]
+            .iter()
+            .find(|i| i.original_path == "/a.jpg")
+            .unwrap();
+
+        assert_eq!(a.rating, Some(4));
+        assert_eq!(a.thumbnail_path, "/a.jpg.thumb");
+        assert_eq!(a.media_type, "image");
+    }
+
+    #[test]
+    fn el_umbral_decide_quien_se_agrupa() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0b1111); // 4 bits
+
+        assert_eq!(db.duplicate_groups(4).unwrap().len(), 1);
+        assert!(db.duplicate_groups(3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dos_grupos_separados_salen_como_dos() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a1.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/a2.jpg", "2024-01-02 10:00:00", 1);
+        con_hash(&db, "/b1.jpg", "2024-01-03 10:00:00", LEJOS);
+        con_hash(&db, "/b2.jpg", "2024-01-04 10:00:00", LEJOS - 1);
+
+        assert_eq!(
+            db.duplicate_groups(phash::DEFAULT_THRESHOLD).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn fijar_el_hash_de_una_ruta_desconocida_no_rompe_ni_crea_filas() {
+        let db = Database::in_memory().unwrap();
+        db.set_phash("/no-esta.jpg", 42).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn quitar_por_ruta_borra_esa_fila_y_deja_las_demas() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+        con_hash(&db, "/c.jpg", "2024-01-03 10:00:00", 0);
+
+        db.remove_by_path("/b.jpg").unwrap();
+
+        assert_eq!(db.count().unwrap(), 2);
+        assert!(db.get_by_path("/b.jpg").unwrap().is_none());
+        assert!(db.get_by_path("/a.jpg").unwrap().is_some());
+        assert!(db.get_by_path("/c.jpg").unwrap().is_some());
+    }
+
+    #[test]
+    fn quitar_una_ruta_inexistente_no_rompe_ni_toca_nada() {
+        let db = una_imagen();
+        db.remove_by_path("/no-esta.jpg").unwrap();
+        assert_eq!(db.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn al_quitar_una_foto_su_grupo_deja_de_serlo() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+
+        db.remove_by_path("/a.jpg").unwrap();
+
+        assert!(db.duplicate_groups(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn una_base_vieja_sin_la_columna_phash_se_migra_y_conserva_sus_filas() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja.jpg', '/vieja.thumb', 'image', '2023-01-01 00:00:00', 7);
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja-2.jpg', '/vieja-2.thumb', 'image', '2023-01-02 00:00:00', 8);",
+        )
+        .unwrap();
+
+        let db = Database::from_connection(conn).unwrap();
+
+        // Las filas viejas siguen y no tienen hash: no forman grupo todavía.
+        assert_eq!(db.count().unwrap(), 2);
+        assert_eq!(db.get_by_path("/vieja.jpg").unwrap().unwrap().file_size, 7);
+        assert!(db.duplicate_groups(0).unwrap().is_empty());
+
+        // Y la columna nueva ya se puede usar.
+        db.set_phash("/vieja.jpg", 5).unwrap();
+        db.set_phash("/vieja-2.jpg", 5).unwrap();
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrar_dos_veces_la_columna_phash_no_rompe_ni_borra_el_hash() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 9);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 9);
+        db.init_tables().unwrap();
+        db.init_tables().unwrap();
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reindexar_una_foto_no_pierde_su_hash() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 0);
+
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
 }

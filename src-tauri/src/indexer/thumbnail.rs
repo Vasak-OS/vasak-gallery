@@ -20,7 +20,19 @@ pub fn get_thumbnails_dir() -> Result<PathBuf, String> {
 
 pub fn generate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
     let thumbnails_dir = get_thumbnails_dir()?;
-    std::fs::create_dir_all(&thumbnails_dir)
+    generate_image_thumbnail_in(image_path, &thumbnails_dir)
+}
+
+/// Genera la miniatura de una imagen dentro de `thumbnails_dir` y devuelve su
+/// ruta y su hash perceptual. La carpeta se recibe como parámetro —en vez de
+/// resolverla contra la cache del sistema— para poder probar todo el camino
+/// (redimensionado, guardado, hash y el reuso de una miniatura ya hecha) sobre
+/// una carpeta temporal, sin tocar la cache real.
+pub fn generate_image_thumbnail_in(
+    image_path: &Path,
+    thumbnails_dir: &Path,
+) -> Result<ImageFingerprint, String> {
+    std::fs::create_dir_all(thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
     let hash = format!(
@@ -144,4 +156,134 @@ pub fn is_video(path: &Path) -> bool {
             .map(|s| s.to_lowercase()),
         Some(ext) if matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "3gp" | "ogv")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageBuffer, Rgb};
+
+    /// Carpeta temporal única por prueba; se borra al soltarla.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-thumb-{}-{}-{}",
+                name,
+                std::process::id(),
+                fxhash::hash64(name)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Guarda un PNG con un gradiente horizontal que oscurece hacia la derecha
+    /// (`invertido` lo da vuelta: aclara hacia la derecha).
+    fn guardar(dir: &Path, name: &str, w: u32, h: u32, invertido: bool) -> PathBuf {
+        let img = ImageBuffer::from_fn(w, h, |x, y| {
+            let fx = if invertido { x } else { w - 1 - x } as f32 / w as f32;
+            let v = (30.0 + 190.0 * fx + (y % 7) as f32) as u8;
+            Rgb([v, v, v])
+        });
+        let path = dir.join(name);
+        DynamicImage::ImageRgb8(img).save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn genera_la_miniatura_en_disco_y_un_hash_no_nulo() {
+        let tmp = Temp::new("genera");
+        let original = guardar(&tmp.0, "a.png", 400, 300, false);
+        let thumbs = tmp.0.join("cache").join("thumbnails");
+
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        assert!(huella.thumbnail_path.exists());
+        assert!(huella.thumbnail_path.starts_with(&thumbs));
+        assert_ne!(huella.phash, 0);
+        let miniatura = image::open(&huella.thumbnail_path).unwrap();
+        assert_eq!(miniatura.width(), THUMBNAIL_SIZE);
+        assert_eq!(miniatura.height(), 150);
+    }
+
+    #[test]
+    fn una_imagen_vertical_se_achica_por_el_lado_largo() {
+        let tmp = Temp::new("vertical");
+        let original = guardar(&tmp.0, "v.png", 300, 600, false);
+
+        let huella = generate_image_thumbnail_in(&original, &tmp.0.join("t")).unwrap();
+
+        let miniatura = image::open(&huella.thumbnail_path).unwrap();
+        assert_eq!(miniatura.height(), THUMBNAIL_SIZE);
+        assert_eq!(miniatura.width(), 100);
+    }
+
+    #[test]
+    fn con_la_miniatura_ya_hecha_se_reusa_y_da_el_mismo_hash() {
+        let tmp = Temp::new("reuso");
+        let original = guardar(&tmp.0, "a.png", 400, 300, false);
+        let thumbs = tmp.0.join("t");
+
+        let primera = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+        // Si se reusa la miniatura, el original ya no hace falta.
+        std::fs::remove_file(&original).unwrap();
+        let segunda = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+
+        assert_eq!(primera.thumbnail_path, segunda.thumbnail_path);
+        assert_eq!(primera.phash, segunda.phash);
+    }
+
+    #[test]
+    fn imagenes_distintas_dan_miniaturas_y_hashes_distintos() {
+        let tmp = Temp::new("distintas");
+        let a = guardar(&tmp.0, "a.png", 400, 300, false);
+        let b = guardar(&tmp.0, "b.png", 400, 300, true);
+        let thumbs = tmp.0.join("t");
+
+        let ha = generate_image_thumbnail_in(&a, &thumbs).unwrap();
+        let hb = generate_image_thumbnail_in(&b, &thumbs).unwrap();
+
+        assert_ne!(ha.thumbnail_path, hb.thumbnail_path);
+        assert_ne!(ha.phash, hb.phash);
+    }
+
+    #[test]
+    fn una_imagen_ilegible_da_error_y_no_deja_miniatura() {
+        let tmp = Temp::new("ilegible");
+        let rota = tmp.0.join("rota.png");
+        std::fs::write(&rota, b"no soy una imagen").unwrap();
+        let thumbs = tmp.0.join("t");
+
+        assert!(generate_image_thumbnail_in(&rota, &thumbs).is_err());
+        assert!(generate_image_thumbnail_in(&tmp.0.join("falta.png"), &thumbs).is_err());
+        assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn una_miniatura_corrupta_ya_en_cache_da_error() {
+        let tmp = Temp::new("corrupta");
+        let original = guardar(&tmp.0, "a.png", 100, 100, false);
+        let thumbs = tmp.0.join("t");
+        let huella = generate_image_thumbnail_in(&original, &thumbs).unwrap();
+        std::fs::write(&huella.thumbnail_path, b"basura").unwrap();
+
+        assert!(generate_image_thumbnail_in(&original, &thumbs).is_err());
+    }
+
+    #[test]
+    fn reconoce_imagenes_y_videos_por_extension() {
+        assert!(is_image(Path::new("/x/a.JPG")));
+        assert!(!is_image(Path::new("/x/a.mp4")));
+        assert!(is_video(Path::new("/x/a.MKV")));
+        assert!(!is_video(Path::new("/x/a.png")));
+    }
 }

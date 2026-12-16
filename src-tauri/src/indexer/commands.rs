@@ -114,7 +114,12 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
 /// duplicados las muestra para que la persona elija cuáles descartar.
 #[tauri::command]
 pub fn find_duplicate_groups() -> Result<Vec<Vec<MediaItem>>, String> {
-    let db = get_db();
+    find_duplicate_groups_impl(get_db())
+}
+
+/// La lógica de `find_duplicate_groups`, con la base como parámetro para poder
+/// probarla sobre una base en memoria sin el singleton global.
+pub fn find_duplicate_groups_impl(db: &Database) -> Result<Vec<Vec<MediaItem>>, String> {
     db.duplicate_groups(phash::DEFAULT_THRESHOLD)
         .map_err(|e| format!("Database error: {e}"))
 }
@@ -125,9 +130,15 @@ pub fn find_duplicate_groups() -> Result<Vec<Vec<MediaItem>>, String> {
 /// pide la interfaz antes de llamar acá.
 #[tauri::command]
 pub fn delete_to_trash(path: String) -> Result<(), String> {
-    trash::delete(&path).map_err(|e| format!("No se pudo mover a la papelera: {e}"))?;
-    get_db()
-        .remove_by_path(&path)
+    delete_to_trash_impl(get_db(), &path)
+}
+
+/// La lógica de `delete_to_trash`, con la base como parámetro: manda la ruta a
+/// la papelera y, sólo si eso salió bien, la saca del índice. Separada del
+/// comando para probarla sobre una base en memoria y un archivo temporal.
+pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
+    trash::delete(path).map_err(|e| format!("No se pudo mover a la papelera: {e}"))?;
+    db.remove_by_path(path)
         .map_err(|e| format!("Database error: {e}"))?;
     Ok(())
 }
@@ -147,4 +158,99 @@ pub fn clear_cache() -> Result<String, String> {
     }
 
     Ok("Cache cleared successfully".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn item(path: &str, created_at: &str) -> MediaItem {
+        MediaItem {
+            id: 0,
+            original_path: path.to_string(),
+            thumbnail_path: format!("{path}.thumb"),
+            media_type: "image".to_string(),
+            created_at: created_at.to_string(),
+            file_size: 1,
+            rating: None,
+            tags: Vec::new(),
+        }
+    }
+
+    fn sembrar(db: &Database, path: &str, created_at: &str, hash: u64) {
+        db.insert_or_update_media(&item(path, created_at)).unwrap();
+        db.set_phash(path, hash).unwrap();
+    }
+
+    #[test]
+    fn los_duplicados_se_agrupan_con_el_umbral_por_omision() {
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        sembrar(&db, "/b.jpg", "2024-01-02 10:00:00", 0b111); // 3 bits: dentro
+        sembrar(&db, "/c.jpg", "2024-01-03 10:00:00", u64::MAX); // lejos
+
+        let grupos = find_duplicate_groups_impl(&db).unwrap();
+
+        assert_eq!(grupos.len(), 1);
+        let rutas: Vec<&str> = grupos[0].iter().map(|i| i.original_path.as_str()).collect();
+        assert_eq!(rutas, vec!["/b.jpg", "/a.jpg"]);
+        assert_eq!(
+            grupos.len(),
+            db.duplicate_groups(phash::DEFAULT_THRESHOLD).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn sin_duplicados_el_comando_devuelve_una_lista_vacia() {
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+        assert!(find_duplicate_groups_impl(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mandar_a_la_papelera_saca_el_archivo_y_la_fila_del_indice() {
+        let base: PathBuf =
+            std::env::temp_dir().join(format!("vasak-gallery-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // La papelera freedesktop respeta XDG_DATA_HOME: se la manda a la
+        // carpeta temporal y no a la del usuario.
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+
+        let borrar = base.join("borrar.jpg");
+        let quedar = base.join("quedar.jpg");
+        std::fs::write(&borrar, b"x").unwrap();
+        std::fs::write(&quedar, b"y").unwrap();
+        let (borrar_s, quedar_s) = (
+            borrar.to_string_lossy().to_string(),
+            quedar.to_string_lossy().to_string(),
+        );
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, &borrar_s, "2024-01-01 10:00:00", 0);
+        sembrar(&db, &quedar_s, "2024-01-02 10:00:00", 0);
+
+        let res = delete_to_trash_impl(&db, &borrar_s);
+
+        let archivo_sigue = borrar.exists();
+        let fila_sigue = db.get_by_path(&borrar_s).unwrap().is_some();
+        let otra_sigue = db.get_by_path(&quedar_s).unwrap().is_some() && quedar.exists();
+        let _ = std::fs::remove_dir_all(&base);
+        res.unwrap();
+        assert!(!archivo_sigue, "el archivo sigue en su ruta");
+        assert!(!fila_sigue, "la fila sigue en el índice");
+        assert!(otra_sigue, "se llevó la otra foto");
+    }
+
+    #[test]
+    fn si_la_papelera_falla_la_fila_se_conserva() {
+        let db = Database::in_memory().unwrap();
+        let fantasma = "/no/existe/vasak-gallery-fantasma.jpg";
+        sembrar(&db, fantasma, "2024-01-01 10:00:00", 0);
+
+        let res = delete_to_trash_impl(&db, fantasma);
+
+        assert!(res.is_err());
+        assert!(db.get_by_path(fantasma).unwrap().is_some());
+    }
 }
