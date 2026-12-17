@@ -53,9 +53,14 @@ function openAt(item: GeoItem) {
 
 /** Mantiene el visor en sync si se edita el puntaje o las etiquetas desde ahí. */
 function onMetadataUpdated(updated: MediaItem) {
-	lightbox.value.items = lightbox.value.items.map((item) =>
-		item.id === updated.id ? { ...item, ...updated } : item
-	);
+	// Se funde la metadata en el objeto de origen del pin, en su lugar: el cierre
+	// del marcador capturó ese mismo objeto al dibujarse, así que al reabrir el
+	// pin ve la edición. Reemplazarlo por una copia dejaría ese cierre con el
+	// objeto viejo, y el próximo guardado pisaría el tag recién puesto. Se
+	// conservan lat/lon, que `updated` no trae.
+	const source = points.value.find((item) => item.id === updated.id);
+	if (source) Object.assign(source, updated);
+	lightbox.value.items = points.value;
 	if (lightbox.value.currentItem?.id === updated.id) {
 		lightbox.value.currentItem = { ...lightbox.value.currentItem, ...updated };
 	}
@@ -133,8 +138,15 @@ onBeforeUnmount(() => {
     </PageHeader>
 
     <main class="relative min-h-0 flex-1">
-      <!-- El lienzo del mapa, siempre montado para que Leaflet pueda medirlo. -->
-      <div ref="mapEl" class="h-full w-full" data-map-canvas></div>
+      <!--
+        El lienzo del mapa, siempre montado para que Leaflet pueda medirlo.
+        `isolate` le crea su propio contexto de apilado: Leaflet pone su capa de
+        mapa en z-index 400 y los controles en 1000, y sin esto esos números
+        pisan tanto el overlay de estado vacío (hermano, sin z-index) como el
+        visor, que se teletransporta a un wrapper z-50. Aislado, todo eso queda
+        contenido por debajo.
+      -->
+      <div ref="mapEl" class="relative isolate h-full w-full" data-map-canvas></div>
 
       <!-- Las capas de estado van encima del lienzo, no en su lugar. -->
       <LoadingState

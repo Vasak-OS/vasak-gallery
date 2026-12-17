@@ -25,37 +25,58 @@ pub struct Coordinates {
     pub lon: f64,
 }
 
+/// El eje de una coordenada. Fija qué referencias de hemisferio son válidas
+/// —`N`/`S` para la latitud, `E`/`W` para la longitud— y el máximo geográfico
+/// de cada una: 90° la latitud, 180° la longitud.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Axis {
+    Latitude,
+    Longitude,
+}
+
+impl Axis {
+    fn max(self) -> f64 {
+        match self {
+            Axis::Latitude => 90.0,
+            Axis::Longitude => 180.0,
+        }
+    }
+}
+
 /// Convierte una coordenada en grados/minutos/segundos a grados decimales con
 /// signo.
 ///
 /// `dms` son los tres racionales del EXIF como pares `(numerador,
-/// denominador)`: grados, minutos y segundos. `reference` es la letra del
-/// hemisferio (`N`, `S`, `E` o `W`, sin distinguir mayúsculas ni espacios);
-/// `S` y `W` dan un resultado negativo.
+/// denominador)`: grados, minutos y segundos. `axis` dice si es una latitud o
+/// una longitud, lo que fija las referencias válidas y el máximo. `reference`
+/// es la letra del hemisferio (sin distinguir mayúsculas ni espacios); `S` y
+/// `W` dan un resultado negativo.
 ///
 /// Devuelve `None` cuando el dato no sirve, en vez de inventar un punto:
 /// - algún denominador es cero (un racional inválido);
-/// - la referencia no es una de las cuatro letras;
-/// - la magnitud se va del rango geográfico que admite esa referencia (más de
-///   90° en latitud, más de 180° en longitud) o no es finita.
-pub fn dms_to_decimal(dms: [(u32, u32); 3], reference: &str) -> Option<f64> {
+/// - la referencia no corresponde al eje (`N`/`S` en una latitud, `E`/`W` en
+///   una longitud); cualquier otra letra, o una del eje contrario, se rechaza;
+/// - la magnitud se va del rango geográfico del eje (más de 90° en latitud, más
+///   de 180° en longitud) o no es finita.
+pub fn dms_to_decimal(dms: [(u32, u32); 3], axis: Axis, reference: &str) -> Option<f64> {
     let degrees = ratio(dms[0])?;
     let minutes = ratio(dms[1])?;
     let seconds = ratio(dms[2])?;
     let magnitude = degrees + minutes / 60.0 + seconds / 3600.0;
 
-    // La referencia fija el signo y, de paso, cuál es el máximo válido: una
-    // latitud no pasa de 90° y una longitud no pasa de 180°. Un valor fuera de
-    // rango es un EXIF corrupto y no se muestra.
-    let (sign, max) = match reference.trim().to_ascii_uppercase().as_str() {
-        "N" => (1.0, 90.0),
-        "S" => (-1.0, 90.0),
-        "E" => (1.0, 180.0),
-        "W" => (-1.0, 180.0),
+    // La referencia tiene que corresponder al eje: `N`/`S` sólo valen como
+    // latitud y `E`/`W` sólo como longitud. Una referencia cambiada —una latitud
+    // marcada «E», por ejemplo— es un EXIF corrupto y no se muestra. El eje, de
+    // paso, fija el signo y el máximo válido.
+    let sign = match (axis, reference.trim().to_ascii_uppercase().as_str()) {
+        (Axis::Latitude, "N") => 1.0,
+        (Axis::Latitude, "S") => -1.0,
+        (Axis::Longitude, "E") => 1.0,
+        (Axis::Longitude, "W") => -1.0,
         _ => return None,
     };
 
-    if !magnitude.is_finite() || magnitude > max {
+    if !magnitude.is_finite() || magnitude > axis.max() {
         return None;
     }
     Some(sign * magnitude)
@@ -83,8 +104,18 @@ fn ratio((num, denom): (u32, u32)) -> Option<f64> {
 /// no llegaron a fijar el GPS, y eso no es una foto sacada en la isla nula sino
 /// una sin ubicación real.
 pub fn read_coordinates(exif: &exif::Exif) -> Option<Coordinates> {
-    let lat = read_axis(exif, exif::Tag::GPSLatitude, exif::Tag::GPSLatitudeRef)?;
-    let lon = read_axis(exif, exif::Tag::GPSLongitude, exif::Tag::GPSLongitudeRef)?;
+    let lat = read_axis(
+        exif,
+        exif::Tag::GPSLatitude,
+        exif::Tag::GPSLatitudeRef,
+        Axis::Latitude,
+    )?;
+    let lon = read_axis(
+        exif,
+        exif::Tag::GPSLongitude,
+        exif::Tag::GPSLongitudeRef,
+        Axis::Longitude,
+    )?;
     if lat == 0.0 && lon == 0.0 {
         return None;
     }
@@ -94,7 +125,12 @@ pub fn read_coordinates(exif: &exif::Exif) -> Option<Coordinates> {
 /// Un eje (latitud o longitud): sus tres racionales más su referencia,
 /// convertidos a grados decimales. `None` si falta el valor o la referencia, o
 /// si no tienen la forma esperada.
-fn read_axis(exif: &exif::Exif, value_tag: exif::Tag, ref_tag: exif::Tag) -> Option<f64> {
+fn read_axis(
+    exif: &exif::Exif,
+    value_tag: exif::Tag,
+    ref_tag: exif::Tag,
+    axis: Axis,
+) -> Option<f64> {
     let field = exif.get_field(value_tag, exif::In::PRIMARY)?;
     let dms = match &field.value {
         exif::Value::Rational(parts) if parts.len() == 3 => [
@@ -105,7 +141,7 @@ fn read_axis(exif: &exif::Exif, value_tag: exif::Tag, ref_tag: exif::Tag) -> Opt
         _ => return None,
     };
     let reference = reference_letter(exif, ref_tag)?;
-    dms_to_decimal(dms, &reference)
+    dms_to_decimal(dms, axis, &reference)
 }
 
 /// La letra del hemisferio de un campo de referencia GPS (`GPSLatitudeRef` o
@@ -144,80 +180,140 @@ mod tests {
 
     #[test]
     fn el_norte_da_latitud_positiva() {
-        let v = dms_to_decimal([(34, 1), (36, 1), (0, 1)], "N").unwrap();
+        let v = dms_to_decimal([(34, 1), (36, 1), (0, 1)], Axis::Latitude, "N").unwrap();
         assert!(cerca(v, 34.6));
     }
 
     #[test]
     fn el_sur_da_latitud_negativa() {
-        let v = dms_to_decimal([(34, 1), (36, 1), (0, 1)], "S").unwrap();
+        let v = dms_to_decimal([(34, 1), (36, 1), (0, 1)], Axis::Latitude, "S").unwrap();
         assert!(cerca(v, -34.6));
     }
 
     #[test]
     fn el_este_da_longitud_positiva() {
-        let v = dms_to_decimal([(58, 1), (30, 1), (0, 1)], "E").unwrap();
+        let v = dms_to_decimal([(58, 1), (30, 1), (0, 1)], Axis::Longitude, "E").unwrap();
         assert!(cerca(v, 58.5));
     }
 
     #[test]
     fn el_oeste_da_longitud_negativa() {
-        let v = dms_to_decimal([(58, 1), (30, 1), (0, 1)], "W").unwrap();
+        let v = dms_to_decimal([(58, 1), (30, 1), (0, 1)], Axis::Longitude, "W").unwrap();
         assert!(cerca(v, -58.5));
     }
 
     #[test]
     fn los_minutos_y_segundos_no_enteros_se_suman_bien() {
         // 34° 36' 13.32" = 34 + 36/60 + 13.32/3600 = 34.6037
-        let v = dms_to_decimal([(34, 1), (36, 1), (1332, 100)], "S").unwrap();
+        let v = dms_to_decimal([(34, 1), (36, 1), (1332, 100)], Axis::Latitude, "S").unwrap();
         assert!(cerca(v, -34.6037));
         // Minutos fraccionarios: 10° 30.5' = 10.508333...
-        let v = dms_to_decimal([(10, 1), (61, 2), (0, 1)], "N").unwrap();
+        let v = dms_to_decimal([(10, 1), (61, 2), (0, 1)], Axis::Latitude, "N").unwrap();
         assert!(cerca(v, 10.508333));
         // Grados con denominador distinto de 1.
-        let v = dms_to_decimal([(45, 2), (0, 1), (0, 1)], "N").unwrap();
+        let v = dms_to_decimal([(45, 2), (0, 1), (0, 1)], Axis::Latitude, "N").unwrap();
         assert!(cerca(v, 22.5));
     }
 
     #[test]
     fn un_denominador_cero_no_da_ubicacion() {
-        assert_eq!(dms_to_decimal([(34, 0), (36, 1), (0, 1)], "N"), None);
-        assert_eq!(dms_to_decimal([(34, 1), (36, 0), (0, 1)], "N"), None);
-        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (5, 0)], "N"), None);
+        assert_eq!(
+            dms_to_decimal([(34, 0), (36, 1), (0, 1)], Axis::Latitude, "N"),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(34, 1), (36, 0), (0, 1)], Axis::Latitude, "N"),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(34, 1), (36, 1), (5, 0)], Axis::Latitude, "N"),
+            None
+        );
         // 0/0 no es un número: no puede colarse como un punto válido.
-        assert_eq!(dms_to_decimal([(0, 0), (0, 1), (0, 1)], "N"), None);
+        assert_eq!(
+            dms_to_decimal([(0, 0), (0, 1), (0, 1)], Axis::Latitude, "N"),
+            None
+        );
     }
 
     #[test]
     fn una_referencia_invalida_o_vacia_no_da_ubicacion() {
-        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], ""), None);
-        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], "X"), None);
-        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], "NN"), None);
-        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], "  "), None);
+        assert_eq!(
+            dms_to_decimal([(34, 1), (36, 1), (0, 1)], Axis::Latitude, ""),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(34, 1), (36, 1), (0, 1)], Axis::Latitude, "X"),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(34, 1), (36, 1), (0, 1)], Axis::Latitude, "NN"),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(34, 1), (36, 1), (0, 1)], Axis::Latitude, "  "),
+            None
+        );
+    }
+
+    #[test]
+    fn una_referencia_del_eje_contrario_no_da_ubicacion() {
+        // Una latitud marcada «E» o «W» (o una longitud marcada «N» o «S») es un
+        // EXIF corrupto: antes se aceptaba y 100° con «E» daba una latitud 100.
+        let dms = [(100, 1), (0, 1), (0, 1)];
+        assert_eq!(dms_to_decimal(dms, Axis::Latitude, "E"), None);
+        assert_eq!(dms_to_decimal(dms, Axis::Latitude, "W"), None);
+        assert_eq!(dms_to_decimal(dms, Axis::Longitude, "N"), None);
+        assert_eq!(dms_to_decimal(dms, Axis::Longitude, "S"), None);
+        // Aunque la magnitud sea válida en ambos ejes, la letra sigue mandando.
+        let dms = [(10, 1), (0, 1), (0, 1)];
+        assert_eq!(dms_to_decimal(dms, Axis::Latitude, "E"), None);
+        assert_eq!(dms_to_decimal(dms, Axis::Longitude, "S"), None);
+        // Y la letra correcta de cada eje sigue valiendo.
+        assert!(dms_to_decimal(dms, Axis::Latitude, "N").is_some());
+        assert!(dms_to_decimal(dms, Axis::Longitude, "W").is_some());
     }
 
     #[test]
     fn la_referencia_no_distingue_mayusculas_ni_espacios() {
-        let sur = dms_to_decimal([(34, 1), (0, 1), (0, 1)], " s ").unwrap();
+        let sur = dms_to_decimal([(34, 1), (0, 1), (0, 1)], Axis::Latitude, " s ").unwrap();
         assert!(cerca(sur, -34.0));
-        let oeste = dms_to_decimal([(58, 1), (0, 1), (0, 1)], "w").unwrap();
+        let oeste = dms_to_decimal([(58, 1), (0, 1), (0, 1)], Axis::Longitude, "w").unwrap();
         assert!(cerca(oeste, -58.0));
-        let este = dms_to_decimal([(58, 1), (0, 1), (0, 1)], "e").unwrap();
+        let este = dms_to_decimal([(58, 1), (0, 1), (0, 1)], Axis::Longitude, "e").unwrap();
         assert!(cerca(este, 58.0));
     }
 
     #[test]
     fn una_latitud_o_longitud_fuera_de_rango_no_da_ubicacion() {
-        assert_eq!(dms_to_decimal([(91, 1), (0, 1), (0, 1)], "N"), None);
-        assert_eq!(dms_to_decimal([(91, 1), (0, 1), (0, 1)], "S"), None);
-        assert_eq!(dms_to_decimal([(181, 1), (0, 1), (0, 1)], "E"), None);
-        assert_eq!(dms_to_decimal([(181, 1), (0, 1), (0, 1)], "W"), None);
+        assert_eq!(
+            dms_to_decimal([(91, 1), (0, 1), (0, 1)], Axis::Latitude, "N"),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(91, 1), (0, 1), (0, 1)], Axis::Latitude, "S"),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(181, 1), (0, 1), (0, 1)], Axis::Longitude, "E"),
+            None
+        );
+        assert_eq!(
+            dms_to_decimal([(181, 1), (0, 1), (0, 1)], Axis::Longitude, "W"),
+            None
+        );
         // 90° justo en latitud sí es válido; 90° con minutos ya no.
-        assert!(dms_to_decimal([(90, 1), (0, 1), (0, 1)], "N").is_some());
-        assert_eq!(dms_to_decimal([(90, 1), (1, 1), (0, 1)], "N"), None);
+        assert!(dms_to_decimal([(90, 1), (0, 1), (0, 1)], Axis::Latitude, "N").is_some());
+        assert_eq!(
+            dms_to_decimal([(90, 1), (1, 1), (0, 1)], Axis::Latitude, "N"),
+            None
+        );
         // 100° es válido como longitud pero no como latitud.
-        assert!(dms_to_decimal([(100, 1), (0, 1), (0, 1)], "E").is_some());
-        assert_eq!(dms_to_decimal([(100, 1), (0, 1), (0, 1)], "N"), None);
+        assert!(dms_to_decimal([(100, 1), (0, 1), (0, 1)], Axis::Longitude, "E").is_some());
+        assert_eq!(
+            dms_to_decimal([(100, 1), (0, 1), (0, 1)], Axis::Latitude, "N"),
+            None
+        );
     }
 
     #[test]

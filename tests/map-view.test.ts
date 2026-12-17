@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { AlertMessage, EmptyState } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import Lightbox from '@/components/Lightbox.vue';
 import type { MediaItem } from '@/types/gallery';
 import { olvidarTodo, ponerTraduccion, responderInvoke } from './dobles';
 
@@ -20,6 +21,8 @@ const llamadas = {
 	mapasCreados: 0,
 	mapasQuitados: 0,
 	pines: [] as { latlng: [number, number] }[],
+	/** Lo que la vista enganchó al click de cada pin, en el orden en que se dibujaron. */
+	clicks: [] as (() => void)[],
 	encuadres: 0,
 	tooltips: [] as unknown[],
 };
@@ -47,7 +50,10 @@ mock.module('leaflet', () => ({
 		circleMarker: (latlng: [number, number]) => {
 			llamadas.pines.push({ latlng });
 			const marker = {
-				on: () => marker,
+				on: (evento: string, manejador: () => void) => {
+					if (evento === 'click') llamadas.clicks.push(manejador);
+					return marker;
+				},
 				bindTooltip: (contenido: unknown) => {
 					llamadas.tooltips.push(contenido);
 					return marker;
@@ -68,6 +74,7 @@ beforeEach(() => {
 	llamadas.mapasCreados = 0;
 	llamadas.mapasQuitados = 0;
 	llamadas.pines.length = 0;
+	llamadas.clicks.length = 0;
 	llamadas.encuadres = 0;
 	llamadas.tooltips.length = 0;
 });
@@ -169,5 +176,59 @@ describe('la vista de mapa', () => {
 		wrapper = null;
 
 		expect(llamadas.mapasQuitados).toBe(1);
+	});
+
+	test('el lienzo del mapa tiene su propio contexto de apilado para no pisar al visor', async () => {
+		responderInvoke('geolocated_media', []);
+		const view = await mountView();
+
+		const lienzo = view.get('[data-map-canvas]');
+		// Leaflet usa z-index de 400 a 1000; sin `isolate` se escaparían y taparían
+		// el estado vacío y el visor.
+		expect(lienzo.classes()).toContain('isolate');
+		expect(lienzo.classes()).toContain('relative');
+	});
+
+	test('la edición del visor queda en el pin: al reabrirlo conserva el puntaje y las etiquetas', async () => {
+		responderInvoke('geolocated_media', [
+			geoItem(1, 'obelisco.jpg', -34.6037, -58.3816),
+			geoItem(2, 'playa.jpg', -38.0, -57.5),
+		]);
+		const view = await mountView();
+		const visor = view.findComponent(Lightbox);
+
+		llamadas.clicks[0]();
+		await flushPromises();
+		expect(visor.props('currentItem')?.id).toBe(1);
+
+		const editada = { ...geoItem(1, 'obelisco.jpg', -34.6037, -58.3816), rating: 4, tags: ['plaza'] };
+		// El visor emite el ítem sin lat/lon: la vista no debe perder las
+		// coordenadas del pin al fundir la edición.
+		const { lat: _lat, lon: _lon, ...sinCoordenadas } = editada;
+		visor.vm.$emit('metadata-updated', sinCoordenadas);
+		await flushPromises();
+
+		// La lista del visor ya refleja la edición...
+		const enLista = visor.props('items').find((i: MediaItem) => i.id === 1);
+		expect(enLista?.rating).toBe(4);
+		expect(enLista?.tags).toEqual(['plaza']);
+
+		// ...y al cerrar y reabrir el pin —el cierre del marcador conserva el objeto
+		// con el que se dibujó— sigue ahí, con sus coordenadas.
+		visor.vm.$emit('close');
+		await flushPromises();
+		llamadas.clicks[0]();
+		await flushPromises();
+		const reabierta = visor.props('currentItem') as MediaItem & { lat: number; lon: number };
+		expect(reabierta.id).toBe(1);
+		expect(reabierta.rating).toBe(4);
+		expect(reabierta.tags).toEqual(['plaza']);
+		expect(reabierta.lat).toBe(-34.6037);
+		expect(reabierta.lon).toBe(-58.3816);
+
+		// La otra foto no se tocó.
+		llamadas.clicks[1]();
+		await flushPromises();
+		expect(visor.props('currentItem')?.rating ?? null).toBeNull();
 	});
 });
