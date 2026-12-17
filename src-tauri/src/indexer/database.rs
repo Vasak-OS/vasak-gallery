@@ -1405,6 +1405,7 @@ mod tests {
         con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 5);
         assert!(db.images_missing_phash().unwrap().is_empty());
     }
+
     fn punto(lat: f64, lon: f64) -> Option<Coordinates> {
         Some(Coordinates { lat, lon })
     }

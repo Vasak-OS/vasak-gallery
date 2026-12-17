@@ -70,7 +70,7 @@ fn normalize_exif_datetime(value: &str) -> Option<String> {
     Some(format!("{date} {time}"))
 }
 
-/// Read the capture date from a parsed EXIF.
+/// Lee la fecha de captura de un EXIF ya parseado.
 fn exif_datetime(exif: &exif::Exif) -> Option<String> {
     for tag in [
         exif::Tag::DateTimeOriginal,
@@ -101,8 +101,9 @@ fn read_image_exif(path: &Path) -> (Option<String>, Option<Coordinates>) {
     (exif_datetime(&exif), gps::read_coordinates(&exif))
 }
 
-/// Capture date used for the timeline: the EXIF date (so downloaded/copied
-/// photos keep their real date), falling back to the file mtime.
+/// La fecha de captura para la línea de tiempo: la del EXIF (así una foto
+/// descargada o copiada conserva su fecha real), con respaldo en el mtime del
+/// archivo.
 fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
     exif_datetime.unwrap_or_else(|| mtime_datetime(path))
 }
@@ -297,9 +298,10 @@ pub fn backfill_missing_phash(db: &Database, thumbnails_dir: &Path) {
 /// comprobaron (bibliotecas anteriores a las columnas de GPS, o rutas que el
 /// escáner salteó por estar ya indexadas). Se hace una sola vez: después quedan
 /// marcadas —con coordenadas o sin ellas— y no vuelven a entrar. Una imagen cuyo
-/// original ya no está se saltea, para no marcarla comprobada si el archivo sólo
-/// está temporalmente fuera de alcance; volverá a intentarse en el próximo
-/// escaneo.
+/// archivo no se puede abrir —no está, o un permiso o un montaje caído— se
+/// saltea sin marcarla: sólo se comprueba lo que se pudo abrir, para no dejar
+/// marcado como «sin ubicación» un archivo que en realidad estaba fuera de
+/// alcance un momento; volverá a intentarse en el próximo escaneo.
 pub fn backfill_missing_gps(db: &Database) {
     let missing = match db.images_missing_gps() {
         Ok(paths) => paths,
@@ -309,11 +311,17 @@ pub fn backfill_missing_gps(db: &Database) {
         }
     };
     for path in missing {
-        if !Path::new(&path).exists() {
+        // Se abre acá para separar «no se pudo abrir» (se saltea) de «se abrió,
+        // sin EXIF de GPS» (se marca comprobado). `exists()` no alcanza: da
+        // `false` también ante un error de acceso, y entonces no distingue los
+        // dos casos.
+        if std::fs::File::open(&path).is_err() {
             continue;
         }
         let (_, coords) = read_image_exif(Path::new(&path));
-        let _ = db.set_coordinates(&path, coords);
+        if let Err(e) = db.set_coordinates(&path, coords) {
+            info!("Error guardando la ubicación en el relleno: {}", e);
+        }
     }
 }
 

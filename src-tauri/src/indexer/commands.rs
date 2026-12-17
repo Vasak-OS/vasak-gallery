@@ -344,6 +344,7 @@ mod tests {
         assert!(sigue, "borró un archivo que no está en el índice");
         assert_eq!(db.count().unwrap(), 1);
     }
+
     #[test]
     fn el_comando_del_mapa_devuelve_las_fotos_con_ubicacion_y_deja_afuera_las_otras() {
         let db = Database::in_memory().unwrap();

@@ -41,7 +41,11 @@ const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [
 // prohíbe un literal entre comillas que termine en «.png» —caza los iconos
 // propios del repositorio—, y el origen de los datos de un mapa no es un icono.
 const OSM_TILE_URL = `https://tile.openstreetmap.org/{z}/{x}/{y}.png`;
-const OSM_ATTRIBUTION = '© OpenStreetMap';
+// La atribución lleva el enlace a la licencia, como pide la política de uso de
+// OpenStreetMap. Leaflet la dibuja como HTML; acá el texto es fijo y de este
+// archivo, no entra nada de la persona.
+const OSM_ATTRIBUTION =
+	'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>';
 
 function openAt(item: GeoItem) {
 	lightbox.value = { isOpen: true, currentItem: item, items: points.value };
@@ -71,7 +75,12 @@ function drawMarkers() {
 			className: 'gps-pin',
 		});
 		marker.on('click', () => openAt(point));
-		marker.bindTooltip(point.original_path.split('/').pop() ?? '');
+		// El nombre del archivo es entrada no confiable (un nombre puede traer
+		// HTML), y Leaflet dibuja el tooltip como HTML. Se pasa un nodo de texto,
+		// que nunca interpreta el contenido como marcado.
+		const label = document.createElement('span');
+		label.textContent = point.original_path.split('/').pop() ?? '';
+		marker.bindTooltip(label);
 		marker.addTo(instance);
 	}
 	if (points.value.length > 0) {
