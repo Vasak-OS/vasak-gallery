@@ -143,8 +143,8 @@ onBeforeUnmount(() => {
         `isolate` le crea su propio contexto de apilado: Leaflet pone su capa de
         mapa en z-index 400 y los controles en 1000, y sin esto esos números
         pisan tanto el overlay de estado vacío (hermano, sin z-index) como el
-        visor, que se teletransporta a un wrapper z-50. Aislado, todo eso queda
-        contenido por debajo.
+        visor, que se teletransporta a un wrapper z-50. Aislado, esas capas
+        quedan contenidas por debajo.
       -->
       <div ref="mapEl" class="relative isolate h-full w-full" data-map-canvas></div>
 
