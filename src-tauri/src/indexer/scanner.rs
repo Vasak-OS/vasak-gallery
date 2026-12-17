@@ -91,26 +91,32 @@ fn exif_datetime(exif: &exif::Exif) -> Option<String> {
 /// evita recorrer el archivo dos veces. Cualquiera de las dos puede faltar
 /// (`None`) sin que eso sea un error.
 ///
-/// Devuelve `None` sólo cuando el archivo no se pudo abrir (no está, un permiso
-/// o un montaje caído): eso no es lo mismo que una imagen legible sin GPS, y por
-/// eso se distingue —el que llama deja el GPS pendiente en vez de marcarlo
-/// comprobado. Una imagen que sí se abre pero no trae EXIF legible da
-/// `Some((None, None))`: no hay GPS, pero ya está comprobada.
+/// Devuelve `None` cuando no se pudo leer el archivo: ni abrirlo (no está, un
+/// permiso o un montaje caído) ni leerlo entero si un error de E/S lo corta a
+/// mitad. Eso no es lo mismo que una imagen legible sin GPS, y por eso se
+/// distingue —el que llama deja el GPS pendiente en vez de marcarlo comprobado.
+/// Una imagen que sí se lee pero no trae EXIF legible da `Some((None, None))`:
+/// no hay GPS, pero ya está comprobada.
 fn read_image_exif(path: &Path) -> Option<(Option<String>, Option<Coordinates>)> {
     let file = std::fs::File::open(path).ok()?;
-    Some(read_image_exif_from_file(file))
+    read_image_exif_from_file(file)
 }
 
 /// Lo mismo que [`read_image_exif`] pero sobre un archivo ya abierto, para no
 /// abrirlo dos veces cuando quien llama ya tuvo que abrirlo (el relleno lo abre
-/// como guarda). Que haya un archivo abierto ya descarta el fallo de apertura,
-/// así que acá no hay nada pendiente: sin EXIF legible es «sin GPS».
-fn read_image_exif_from_file(file: std::fs::File) -> (Option<String>, Option<Coordinates>) {
+/// como guarda).
+///
+/// `None` sólo si un error de E/S corta la lectura del archivo (un montaje que
+/// se cae a mitad, por ejemplo): queda pendiente. Que el EXIF esté ausente o sea
+/// inválido no es un fallo de E/S —es «sin GPS»— y da `Some((None, None))`, que
+/// marca la imagen comprobada.
+fn read_image_exif_from_file(file: std::fs::File) -> Option<(Option<String>, Option<Coordinates>)> {
     let mut reader = std::io::BufReader::new(file);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
-        return (None, None);
-    };
-    (exif_datetime(&exif), gps::read_coordinates(&exif))
+    match exif::Reader::new().read_from_container(&mut reader) {
+        Ok(exif) => Some((exif_datetime(&exif), gps::read_coordinates(&exif))),
+        Err(exif::Error::Io(_)) => None,
+        Err(_) => Some((None, None)),
+    }
 }
 
 /// La fecha de captura para la línea de tiempo: la del EXIF (así una foto
@@ -339,7 +345,11 @@ pub fn backfill_missing_gps(db: &Database) {
         let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
-        let (_, coords) = read_image_exif_from_file(file);
+        // Un error de E/S leyendo el EXIF también deja la fila pendiente: se
+        // reintenta en el próximo escaneo, no se marca comprobada.
+        let Some((_, coords)) = read_image_exif_from_file(file) else {
+            continue;
+        };
         if let Err(e) = db.set_coordinates(&path, coords) {
             info!("Error guardando la ubicación en el relleno: {}", e);
         }
