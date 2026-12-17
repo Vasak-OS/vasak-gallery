@@ -1,7 +1,7 @@
 use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
 use crate::indexer::phash;
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
-use crate::indexer::xmp::{self, normalize_tags};
+use crate::indexer::xmp::{self, normalize_tags, SidecarEdit};
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::path::Path;
@@ -60,9 +60,70 @@ pub fn list_folders() -> Result<Vec<String>, String> {
         .map_err(|e| format!("Database error: {}", e))
 }
 
-/// Fija el puntaje (0–5) de una imagen. Escribe el sidecar XMP mergeando con
-/// los tags que ya tuviera el archivo —para que poner estrellas no borre las
-/// etiquetas existentes— y refleja el puntaje en la cache del índice.
+/// Escribe el sidecar y actualiza la cache como una unidad, para que nunca
+/// queden desincronizados. El orden es: el sidecar (la fuente de verdad, que
+/// viaja con la foto) primero y la cache después. Si falla el sidecar, la cache
+/// no se toca. Si falla la cache **después** de escribir el sidecar, se
+/// **revierte el sidecar** a su contenido previo (o se borra si no existía) y se
+/// devuelve el error: así el par (sidecar, cache) se mueve junto o no se mueve.
+///
+/// La edición preserva el resto del árbol XMP (`update_xmp`): poner estrellas no
+/// borra las etiquetas ni las regiones de caras de digiKam, y viceversa.
+///
+/// `cache_update` se recibe como cierre para poder probar el camino de fallo sin
+/// una base que falle de verdad.
+fn commit_sidecar_edit(
+    image_path: &Path,
+    edit: SidecarEdit,
+    cache_update: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
+    // lectura: un sidecar ilegible no se pisa, se propaga el error.
+    let previous = xmp::read_sidecar_raw(image_path)
+        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
+
+    let new_xml = xmp::update_xmp(previous.as_deref().unwrap_or(""), &edit);
+    xmp::write_sidecar_atomic(image_path, &new_xml)
+        .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
+
+    if let Err(cache_err) = cache_update() {
+        // La cache falló: se restaura el sidecar para no dejar el par
+        // desincronizado. (El próximo escaneo también reconcilia desde el
+        // sidecar, pero revertir cierra la ventana de inmediato.)
+        //
+        // Carrera conocida, acotada y diferida: un escaneo de fondo que alcanzó a
+        // leer el sidecar nuevo entre la escritura y esta reversión puede dejar en
+        // la cache el valor que el usuario no llegó a confirmar; si no había
+        // sidecar previo, un sidecar ausente ya no dispara reconciliación y el
+        // valor persiste. Cerrarlo bien pide serializar escaneo y guardado (o un
+        // contador de generación), que excede el alcance de este PR. El disparador
+        // es rarísimo (la cache SQLite tiene que fallar justo con un escaneo en
+        // curso leyendo esa foto en la ventana sub-milisegundo) y el daño es un
+        // valor que el usuario quiso poner. Queda anotado para un follow-up.
+        let rollback = match previous {
+            Some(xml) => xmp::write_sidecar_atomic(image_path, &xml),
+            None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
+                // Que ya no esté es el resultado buscado.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        return match rollback {
+            Ok(()) => Err(cache_err),
+            // Falló la cache y además la reversión: el sidecar quedó con el valor
+            // nuevo y la cache con el viejo. Se reporta junto, para que no pase por
+            // un fallo limpio que dejó todo como estaba.
+            Err(rollback_err) => Err(format!(
+                "{cache_err}; además no se pudo revertir el sidecar: {rollback_err}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+/// Fija el puntaje (0–5) de una imagen. Escribe el sidecar XMP preservando el
+/// resto del documento —tags, jerarquías y demás propiedades— y refleja el
+/// puntaje en la cache del índice, de forma transaccional ([`commit_sidecar_edit`]).
 #[tauri::command]
 pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
     if let Some(value) = rating {
@@ -71,42 +132,25 @@ pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
         }
     }
 
-    let image_path = Path::new(&path);
-    // Un sidecar ilegible no se pisa: se distingue de «no hay sidecar», que sí
-    // arranca de un documento vacío.
-    let mut meta = xmp::read_sidecar_result(image_path)
-        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?
-        .unwrap_or_default();
-    meta.rating = rating;
-    xmp::write_sidecar(image_path, &meta)
-        .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
-
-    get_db()
-        .set_rating(&path, rating)
-        .map_err(|e| format!("Database error: {e}"))?;
-    Ok(())
+    commit_sidecar_edit(Path::new(&path), SidecarEdit::Rating(rating), || {
+        get_db()
+            .set_rating(&path, rating)
+            .map_err(|e| format!("Database error: {e}"))
+    })
 }
 
 /// Fija las etiquetas de una imagen. Normaliza (recorta, descarta vacíos, quita
-/// duplicados), escribe el sidecar XMP mergeando con el puntaje que ya tuviera
-/// el archivo —para que etiquetar no borre las estrellas— y actualiza la cache.
+/// duplicados), escribe el sidecar XMP preservando el resto del documento —el
+/// puntaje y las demás propiedades— y actualiza la cache, de forma transaccional.
 #[tauri::command]
 pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
     let tags = normalize_tags(tags);
 
-    let image_path = Path::new(&path);
-    // Un sidecar ilegible no se pisa (ver set_rating).
-    let mut meta = xmp::read_sidecar_result(image_path)
-        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?
-        .unwrap_or_default();
-    meta.tags = tags.clone();
-    xmp::write_sidecar(image_path, &meta)
-        .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
-
-    get_db()
-        .set_tags(&path, &tags)
-        .map_err(|e| format!("Database error: {e}"))?;
-    Ok(())
+    commit_sidecar_edit(Path::new(&path), SidecarEdit::Tags(tags.clone()), || {
+        get_db()
+            .set_tags(&path, &tags)
+            .map_err(|e| format!("Database error: {e}"))
+    })
 }
 
 /// Los grupos de candidatos a duplicado del índice: imágenes con hash
@@ -370,5 +414,229 @@ mod tests {
         assert_eq!(mapa[0].item.original_path, "/con.jpg");
         assert_eq!(mapa[0].lat, -34.6037);
         assert_eq!(mapa[0].lon, -58.3816);
+    }
+
+    // ── commit_sidecar_edit: sidecar y cache se mueven juntos o no se mueven ──
+
+    /// Directorio temporal único que se borra al salir del alcance.
+    struct DirTemporal(PathBuf);
+
+    impl DirTemporal {
+        fn nuevo(nombre: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-commit-{nombre}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            DirTemporal(dir)
+        }
+
+        fn imagen(&self) -> PathBuf {
+            self.0.join("foto.jpg")
+        }
+    }
+
+    impl Drop for DirTemporal {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const PREVIO: &str = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF>"#;
+
+    #[test]
+    fn si_la_cache_falla_el_sidecar_vuelve_a_su_contenido_previo() {
+        let dir = DirTemporal::nuevo("revierte");
+        let img = dir.imagen();
+        std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || Err("boom".into()));
+
+        assert_eq!(r, Err("boom".to_string()));
+        let en_disco = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
+        assert_eq!(en_disco, PREVIO, "el sidecar debe quedar byte a byte igual");
+    }
+
+    #[test]
+    fn si_la_cache_falla_y_no_habia_sidecar_no_queda_ninguno() {
+        let dir = DirTemporal::nuevo("borra");
+        let img = dir.imagen();
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Tags(vec!["Mar".into()]), || {
+            Err("boom".into())
+        });
+
+        assert_eq!(r, Err("boom".to_string()));
+        assert!(
+            !xmp::sidecar_path(&img).exists(),
+            "el sidecar creado por la edición debe borrarse"
+        );
+    }
+
+    #[test]
+    fn si_la_cache_responde_bien_queda_el_valor_nuevo_en_el_sidecar() {
+        let dir = DirTemporal::nuevo("confirma");
+        let img = dir.imagen();
+        std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
+
+        let mut llamado = false;
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            llamado = true;
+            Ok(())
+        });
+
+        assert_eq!(r, Ok(()));
+        assert!(llamado, "la cache se actualiza después de escribir");
+        assert_eq!(xmp::read_sidecar(&img).unwrap().rating, Some(5));
+    }
+
+    #[test]
+    fn sin_sidecar_previo_y_con_cache_ok_se_crea_el_sidecar() {
+        let dir = DirTemporal::nuevo("crea");
+        let img = dir.imagen();
+
+        commit_sidecar_edit(&img, SidecarEdit::Tags(vec!["Mar".into()]), || Ok(())).unwrap();
+
+        assert_eq!(
+            xmp::read_sidecar(&img).unwrap().tags,
+            vec!["Mar".to_string()]
+        );
+    }
+
+    #[test]
+    fn la_cache_se_actualiza_con_el_sidecar_ya_escrito() {
+        let dir = DirTemporal::nuevo("orden");
+        let img = dir.imagen();
+        let img_cierre = img.clone();
+
+        let mut visto = None;
+        commit_sidecar_edit(&img, SidecarEdit::Rating(Some(4)), || {
+            visto = xmp::read_sidecar(&img_cierre).map(|m| m.rating);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            visto,
+            Some(Some(4)),
+            "el sidecar se escribe antes que la cache"
+        );
+    }
+
+    #[test]
+    fn editar_por_el_commit_conserva_lo_ajeno_del_sidecar() {
+        let dir = DirTemporal::nuevo("preserva");
+        let img = dir.imagen();
+        let con_ajeno = PREVIO.replace(
+            "xmp:Rating=\"2\"/>",
+            "xmp:Rating=\"2\" xmlns:o=\"urn:other\"><o:Dato>cara</o:Dato></rdf:Description>",
+        );
+        std::fs::write(xmp::sidecar_path(&img), &con_ajeno).unwrap();
+
+        commit_sidecar_edit(&img, SidecarEdit::Tags(vec!["Mar".into()]), || Ok(())).unwrap();
+
+        let en_disco = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
+        assert!(en_disco.contains("<o:Dato>cara</o:Dato>"), "{en_disco}");
+        let m = xmp::read_sidecar(&img).unwrap();
+        assert_eq!((m.rating, m.tags), (Some(2), vec!["Mar".to_string()]));
+    }
+
+    #[test]
+    fn un_sidecar_ilegible_no_se_pisa_y_no_se_llama_a_la_cache() {
+        let dir = DirTemporal::nuevo("ilegible");
+        let img = dir.imagen();
+        // Un directorio en lugar del archivo: la lectura falla con algo que no es NotFound.
+        std::fs::create_dir(xmp::sidecar_path(&img)).unwrap();
+
+        let mut llamado = false;
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(1)), || {
+            llamado = true;
+            Ok(())
+        });
+
+        assert!(r.unwrap_err().contains("No se pudo leer el sidecar"));
+        assert!(!llamado);
+    }
+
+    #[test]
+    fn si_no_se_puede_escribir_el_sidecar_se_propaga_el_error_sin_tocar_la_cache() {
+        let dir = DirTemporal::nuevo("sin-dir");
+        let img = dir.0.join("no-existe").join("foto.jpg");
+
+        let mut llamado = false;
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(1)), || {
+            llamado = true;
+            Ok(())
+        });
+
+        assert!(r.unwrap_err().contains("No se pudo escribir el sidecar"));
+        assert!(!llamado);
+    }
+
+    #[test]
+    fn con_la_reversion_ok_se_devuelve_el_error_de_la_cache_tal_cual() {
+        let dir = DirTemporal::nuevo("sin-prefijo");
+        let img = dir.imagen();
+        std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || Err("boom".into()));
+
+        assert_eq!(r, Err("boom".to_string()));
+    }
+
+    #[test]
+    fn si_falla_la_cache_y_tambien_la_reversion_se_reportan_los_dos_errores() {
+        let dir = DirTemporal::nuevo("doble-fallo");
+        let img = dir.imagen();
+        let sidecar = xmp::sidecar_path(&img);
+        std::fs::write(&sidecar, PREVIO).unwrap();
+
+        // El cierre deja un directorio donde estaba el sidecar: el `rename` de
+        // la reversión sobre un directorio falla de forma determinista.
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            std::fs::remove_file(&sidecar).unwrap();
+            std::fs::create_dir(&sidecar).unwrap();
+            Err("boom".into())
+        });
+
+        let e = r.unwrap_err();
+        assert!(e.starts_with("boom"), "{e}");
+        assert!(e.contains("además no se pudo revertir el sidecar"), "{e}");
+    }
+
+    #[test]
+    fn si_falla_la_cache_y_no_se_puede_borrar_el_sidecar_creado_se_reportan_los_dos() {
+        let dir = DirTemporal::nuevo("doble-fallo-borrado");
+        let img = dir.imagen();
+        let sidecar = xmp::sidecar_path(&img);
+
+        // Sin sidecar previo: el cierre cambia el archivo recién creado por un
+        // directorio, y `remove_file` sobre un directorio falla (no es NotFound).
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            std::fs::remove_file(&sidecar).unwrap();
+            std::fs::create_dir(&sidecar).unwrap();
+            Err("boom".into())
+        });
+
+        let e = r.unwrap_err();
+        assert!(e.contains("además no se pudo revertir el sidecar"), "{e}");
+    }
+
+    #[test]
+    fn si_la_cache_falla_y_el_sidecar_ya_no_esta_no_cuenta_como_fallo_de_reversion() {
+        let dir = DirTemporal::nuevo("ya-borrado");
+        let img = dir.imagen();
+        let sidecar = xmp::sidecar_path(&img);
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            std::fs::remove_file(&sidecar).unwrap();
+            Err("boom".into())
+        });
+
+        assert_eq!(r, Err("boom".to_string()));
     }
 }

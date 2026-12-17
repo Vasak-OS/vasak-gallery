@@ -9,9 +9,9 @@
 //! orquesta leer/escribir y delega el formato en ellas.
 
 use quick_xml::escape::escape;
-use quick_xml::events::{BytesRef, Event};
-use quick_xml::name::QName;
-use quick_xml::Reader;
+use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
+use quick_xml::{NsReader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -32,13 +32,54 @@ pub struct XmpMetadata {
     pub tags: Vec<String>,
 }
 
-/// El nombre local de un elemento o atributo, sin el prefijo del namespace
-/// (`xmp:Rating` → `Rating`). El parser compara por nombre local para ser
-/// tolerante con el prefijo que use cada aplicación.
-fn local_name(name: QName) -> String {
-    let local = name.local_name();
-    let local: &str = local.as_ref();
-    local.to_string()
+/// Las propiedades XMP que el parser y el editor reconocen, identificadas por
+/// la URI de su namespace y su nombre local. Resolver por URI —y no por el
+/// prefijo literal— evita confundir, por ejemplo, un `xmp:Rating` de digiKam
+/// con un `otro:Rating` de una aplicación ajena que casualmente use el mismo
+/// nombre local bajo otra URI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prop {
+    Rating,
+    Subject,
+    Hierarchical,
+    Li,
+    Description,
+    Other,
+}
+
+/// ¿El nombre resuelto corresponde a la propiedad `(want_ns, want_local)`?
+///
+/// Se exige el nombre local y, **si el prefijo está ligado a una URI**, que esa
+/// URI sea la canónica: así cualquier prefijo que una aplicación elija para el
+/// namespace sigue andando (la tolerancia que importa), pero un namespace
+/// distinto con el mismo nombre local ya no se cuela. Cuando el prefijo no está
+/// declarado (`Unbound`/`Unknown`) se cae a comparar sólo por nombre local, para
+/// no romper sidecars que omiten la declaración.
+fn prop_matches(res: &ResolveResult, local: &str, want_ns: &str, want_local: &str) -> bool {
+    local == want_local
+        && match res {
+            ResolveResult::Bound(ns) => ns.as_ref() == want_ns,
+            _ => true,
+        }
+}
+
+/// Clasifica un elemento por su namespace y nombre local resueltos.
+fn classify_element(resolver: &NamespaceResolver, name: QName) -> Prop {
+    let (res, local) = resolver.resolve_element(name);
+    let local = local.as_ref();
+    if prop_matches(&res, local, NS_XMP, "Rating") {
+        Prop::Rating
+    } else if prop_matches(&res, local, NS_DC, "subject") {
+        Prop::Subject
+    } else if prop_matches(&res, local, NS_LR, "hierarchicalSubject") {
+        Prop::Hierarchical
+    } else if prop_matches(&res, local, NS_RDF, "li") {
+        Prop::Li
+    } else if prop_matches(&res, local, NS_RDF, "Description") {
+        Prop::Description
+    } else {
+        Prop::Other
+    }
 }
 
 /// El contenido de texto de un nodo, decodificado a `String`. Sólo se
@@ -122,6 +163,19 @@ fn bag_block(element: &str, items: &[String]) -> String {
     s
 }
 
+/// Como [`bag_block`], pero declara `ns_attrs` en el elemento contenedor. El
+/// editor que preserva el árbol lo usa para que la propiedad inyectada lleve sus
+/// namespaces canónicos consigo, sin depender de cómo el `Description` destino
+/// ligue los prefijos.
+fn bag_block_ns(element: &str, ns_attrs: &str, items: &[String]) -> String {
+    let mut s = format!("   <{element} {ns_attrs}>\n    <rdf:Bag>\n");
+    for item in items {
+        s.push_str(&format!("     <rdf:li>{}</rdf:li>\n", escape(item)));
+    }
+    s.push_str(&format!("    </rdf:Bag>\n   </{element}>\n"));
+    s
+}
+
 /// Arma el documento XMP que otras aplicaciones leen como sidecar. Escribe el
 /// puntaje sólo si hay uno, y los tags en `dc:subject` y `lr:hierarchicalSubject`
 /// (los mismos planos; las jerarquías con `|` se respetan tal cual vinieran).
@@ -152,10 +206,13 @@ pub fn build_xmp(meta: &XmpMetadata) -> String {
 }
 
 /// Busca un puntaje entre los atributos de un elemento (digiKam escribe
-/// `xmp:Rating` como atributo de `rdf:Description` en algunas versiones).
-fn rating_from_attrs(start: &quick_xml::events::BytesStart) -> Option<u8> {
+/// `xmp:Rating` como atributo de `rdf:Description` en algunas versiones). Se
+/// resuelve el namespace del atributo: sólo `xmp:Rating` del namespace XMP
+/// cuenta, no un `Rating` de otra aplicación.
+fn rating_from_attrs(resolver: &NamespaceResolver, start: &BytesStart) -> Option<u8> {
     for attr in start.attributes().flatten() {
-        if local_name(attr.key) == "Rating" {
+        let (res, local) = resolver.resolve_attribute(attr.key);
+        if prop_matches(&res, local.as_ref(), NS_XMP, "Rating") {
             // El valor de un puntaje es numérico: no necesita desescaparse.
             if let Some(rating) = parse_rating(attr.value.as_ref()) {
                 return Some(rating);
@@ -176,7 +233,7 @@ fn rating_from_attrs(start: &quick_xml::events::BytesStart) -> Option<u8> {
 /// No se habilita la expansión de entidades del parser: quick-xml no la hace por
 /// omisión y así se mantiene, para no exponerse a un XMP malicioso con entidades.
 pub fn parse_xmp(xml: &str) -> XmpMetadata {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
 
     let mut rating: Option<u8> = None;
     let mut tags: Vec<String> = Vec::new();
@@ -194,27 +251,31 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     let mut li_text = String::new();
 
     loop {
+        // `NsReader` mantiene el contexto de namespaces en vigor; se lee el
+        // evento y después se resuelve el nombre con el resolver actual.
         match reader.read_event() {
-            Ok(Event::Start(e)) => match local_name(e.name()).as_str() {
-                "Description" => {
+            Ok(Event::Start(e)) => match classify_element(reader.resolver(), e.name()) {
+                Prop::Description => {
                     if rating.is_none() {
-                        rating = rating_from_attrs(&e);
+                        rating = rating_from_attrs(reader.resolver(), &e);
                     }
                 }
-                "subject" => in_subject = true,
-                "hierarchicalSubject" => in_hierarchical = true,
-                "Rating" => in_rating_elem = true,
-                "li" => {
+                Prop::Subject => in_subject = true,
+                Prop::Hierarchical => in_hierarchical = true,
+                Prop::Rating => in_rating_elem = true,
+                Prop::Li => {
                     in_li = true;
                     li_text.clear();
                 }
-                _ => {}
+                Prop::Other => {}
             },
             Ok(Event::Empty(e)) => {
                 // Un `rdf:Description` autocontenido puede llevar el puntaje como
                 // atributo y no tener hijos.
-                if local_name(e.name()) == "Description" && rating.is_none() {
-                    rating = rating_from_attrs(&e);
+                if classify_element(reader.resolver(), e.name()) == Prop::Description
+                    && rating.is_none()
+                {
+                    rating = rating_from_attrs(reader.resolver(), &e);
                 }
             }
             Ok(Event::Text(e)) => {
@@ -245,11 +306,11 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     li_text.push_str(&e);
                 }
             }
-            Ok(Event::End(e)) => match local_name(e.name()).as_str() {
-                "subject" => in_subject = false,
-                "hierarchicalSubject" => in_hierarchical = false,
-                "Rating" => in_rating_elem = false,
-                "li" => {
+            Ok(Event::End(e)) => match classify_element(reader.resolver(), e.name()) {
+                Prop::Subject => in_subject = false,
+                Prop::Hierarchical => in_hierarchical = false,
+                Prop::Rating => in_rating_elem = false,
+                Prop::Li => {
                     in_li = false;
                     let value = li_text.trim();
                     if !value.is_empty() {
@@ -261,7 +322,7 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     }
                     li_text.clear();
                 }
-                _ => {}
+                Prop::Description | Prop::Other => {}
             },
             Ok(Event::Eof) => break,
             // Comentarios, PIs, declaración y demás: se ignoran.
@@ -310,11 +371,31 @@ pub fn read_sidecar(image_path: &Path) -> Option<XmpMetadata> {
     read_sidecar_result(image_path).ok().flatten()
 }
 
+/// Lee el sidecar como texto crudo, sin parsearlo, distinguiendo «no hay
+/// sidecar» (`Ok(None)`) de un error de lectura (`Err`). El editor que preserva
+/// el resto del árbol XMP ([`update_xmp`]) trabaja sobre este texto: necesita el
+/// documento entero, no sólo el puntaje y los tags que `parse_xmp` extrae.
+pub fn read_sidecar_raw(image_path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(sidecar_path(image_path)) {
+        Ok(xml) => Ok(Some(xml)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Escribe el sidecar de una imagen de forma atómica: primero a un temporal en
 /// el **mismo** directorio (para que el `rename` sea atómico, sin cruzar
 /// sistemas de archivos) y después lo renombra sobre el destino. Así nunca queda
 /// un `.xmp` a medio escribir: o está el viejo entero o el nuevo entero.
 pub fn write_sidecar(image_path: &Path, meta: &XmpMetadata) -> io::Result<()> {
+    write_sidecar_atomic(image_path, &build_xmp(meta))
+}
+
+/// Escribe un documento XMP ya armado en el sidecar de la imagen, de forma
+/// atómica (temporal en el mismo directorio + `rename`). Separada de
+/// [`write_sidecar`] porque el editor que preserva el árbol ([`update_xmp`])
+/// produce el XML entero, no un [`XmpMetadata`].
+pub fn write_sidecar_atomic(image_path: &Path, xml: &str) -> io::Result<()> {
     let dest = sidecar_path(image_path);
     let dir = dest.parent().ok_or_else(|| {
         io::Error::new(
@@ -322,8 +403,6 @@ pub fn write_sidecar(image_path: &Path, meta: &XmpMetadata) -> io::Result<()> {
             "el sidecar no tiene directorio padre",
         )
     })?;
-
-    let xml = build_xmp(meta);
 
     // Nombre temporal único por proceso e instante, para que dos escrituras en
     // paralelo sobre el mismo directorio no se pisen el temporal.
@@ -355,6 +434,215 @@ pub fn write_sidecar(image_path: &Path, meta: &XmpMetadata) -> io::Result<()> {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
+    }
+}
+
+/// La edición que se le pide al sidecar: fijar el puntaje **o** las etiquetas.
+/// Siempre una sola a la vez, porque el otro campo se conserva tal cual venga en
+/// el documento, sin reinterpretarlo. `Rating(None)` quita el puntaje; `Tags`
+/// con una lista vacía quita las etiquetas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidecarEdit {
+    Rating(Option<u8>),
+    Tags(Vec<String>),
+}
+
+/// Aplica una edición al documento XMP **preservando el resto del árbol**: toca
+/// sólo `xmp:Rating` (si edita el puntaje) o `dc:subject` y
+/// `lr:hierarchicalSubject` (si edita las etiquetas), y deja intacto todo lo
+/// demás —regiones de caras, descripciones, jerarquías de digiKam/Lightroom y
+/// cualquier otra propiedad que la galería no conoce—.
+///
+/// Si el documento no se puede recorrer (está mal formado) o no tiene un
+/// `rdf:Description` donde insertar, se cae a regenerar desde cero con
+/// [`build_xmp`] a partir de lo que [`parse_xmp`] alcance a rescatar: en ese caso
+/// no hay un árbol que preservar. Un `existing` vacío produce un sidecar nuevo.
+pub fn update_xmp(existing: &str, edit: &SidecarEdit) -> String {
+    rewrite_preserving(existing, edit).unwrap_or_else(|| regenerate(existing, edit))
+}
+
+/// Regenera el sidecar desde cero, aplicando la edición sobre lo que `parse_xmp`
+/// rescate del documento. Es el camino de reserva de [`update_xmp`].
+fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
+    let mut meta = parse_xmp(existing);
+    match edit {
+        SidecarEdit::Rating(rating) => meta.rating = *rating,
+        SidecarEdit::Tags(tags) => meta.tags = tags.clone(),
+    }
+    build_xmp(&meta)
+}
+
+/// Reescribe el documento conservando cada evento tal cual, salvo la propiedad
+/// que se edita: se descarta el subárbol viejo de esa propiedad y se inyecta el
+/// nuevo dentro del primer `rdf:Description`. Devuelve `None` cuando no puede
+/// (XML mal formado o sin `rdf:Description`), para que [`update_xmp`] regenere.
+fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
+    let (replace_rating, replace_tags) = match edit {
+        SidecarEdit::Rating(_) => (true, false),
+        SidecarEdit::Tags(_) => (false, true),
+    };
+
+    let mut reader = NsReader::from_str(existing);
+    let mut writer = Writer::new(Vec::new());
+    let mut injected = false;
+    // Profundidad dentro de un subárbol que se está descartando (la propiedad
+    // vieja): >0 mientras no se cierre.
+    let mut skip_depth: usize = 0;
+    // Balance de elementos abiertos en el input. quick-xml 0.42 no marca un
+    // elemento sin cerrar al llegar a EOF (sólo los cierres de más o mal
+    // apareados), así que se lleva la cuenta a mano: si al terminar quedó algo
+    // abierto, el documento estaba truncado y se regenera en vez de escribir un
+    // XMP incompleto como si fuera una edición exitosa.
+    let mut open_depth: i64 = 0;
+
+    loop {
+        let event = reader.read_event().ok()?;
+        match event {
+            Event::Eof => break,
+            Event::Start(e) => {
+                open_depth += 1;
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                    continue;
+                }
+                let kind = classify_element(reader.resolver(), e.name());
+                if is_replaced(kind, replace_rating, replace_tags) {
+                    skip_depth = 1;
+                    continue;
+                }
+                if kind == Prop::Description {
+                    // Todo `rdf:Description` se reescribe para sacarle el atributo
+                    // `xmp:Rating` canónico (si se edita el puntaje): si no, un
+                    // puntaje en un segundo Description sobreviviría a `Rating(None)`
+                    // y el reindex lo restauraría. La inyección va sólo en el primero.
+                    let start = rewrite_description_start(reader.resolver(), &e, replace_rating);
+                    writer.write_event(Event::Start(start)).ok()?;
+                    if !injected {
+                        write_injected(&mut writer, edit);
+                        injected = true;
+                    }
+                    continue;
+                }
+                writer.write_event(Event::Start(e)).ok()?;
+            }
+            Event::Empty(e) => {
+                // Un elemento vacío abre y cierra: no cambia `open_depth`.
+                if skip_depth > 0 {
+                    continue;
+                }
+                let kind = classify_element(reader.resolver(), e.name());
+                if is_replaced(kind, replace_rating, replace_tags) {
+                    continue;
+                }
+                if kind == Prop::Description {
+                    let start = rewrite_description_start(reader.resolver(), &e, replace_rating);
+                    if !injected {
+                        let end = start.to_end().into_owned();
+                        writer.write_event(Event::Start(start)).ok()?;
+                        write_injected(&mut writer, edit);
+                        writer.write_event(Event::End(end)).ok()?;
+                        injected = true;
+                    } else {
+                        writer.write_event(Event::Empty(start)).ok()?;
+                    }
+                    continue;
+                }
+                writer.write_event(Event::Empty(e)).ok()?;
+            }
+            Event::End(e) => {
+                open_depth -= 1;
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                    continue;
+                }
+                writer.write_event(Event::End(e)).ok()?;
+            }
+            other => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                writer.write_event(other).ok()?;
+            }
+        }
+    }
+
+    // Sin un `rdf:Description` donde insertar, o con elementos sin cerrar al
+    // llegar a EOF, se regenera en vez de preservar un árbol incompleto.
+    if !injected || open_depth != 0 {
+        return None;
+    }
+    String::from_utf8(writer.into_inner()).ok()
+}
+
+/// ¿Este elemento es la propiedad vieja que la edición reemplaza (y por lo tanto
+/// se descarta)?
+fn is_replaced(kind: Prop, replace_rating: bool, replace_tags: bool) -> bool {
+    (replace_rating && kind == Prop::Rating)
+        || (replace_tags && matches!(kind, Prop::Subject | Prop::Hierarchical))
+}
+
+/// Reescribe el `<rdf:Description ...>` de apertura: saca el atributo
+/// `xmp:Rating` canónico si se edita el puntaje (para no dejar dos) y reescribe
+/// el resto de los atributos tal cual.
+///
+/// No toca las declaraciones de namespace: la propiedad inyectada se declara sus
+/// propios prefijos canónicos ([`write_injected`]), así que no importa a qué URI
+/// ligue este `Description` los prefijos `xmp`/`dc`/`lr`.
+fn rewrite_description_start(
+    resolver: &NamespaceResolver,
+    e: &BytesStart,
+    drop_rating_attr: bool,
+) -> BytesStart<'static> {
+    let name = e.name();
+    let mut out = BytesStart::new(name.as_ref().to_string());
+
+    for attr in e.attributes().flatten() {
+        let key = attr.key;
+        let key_str = key.as_ref();
+        if drop_rating_attr {
+            let (res, local) = resolver.resolve_attribute(key);
+            if prop_matches(&res, local.as_ref(), NS_XMP, "Rating") {
+                continue;
+            }
+        }
+        // Se desescapa el valor con la normalización de atributos de XML 1.0 y
+        // `push_attribute` lo vuelve a escapar: así un valor con `&amp;` o `&lt;`
+        // sobrevive sin duplicar el escape.
+        let value = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| attr.value.clone().into_owned());
+        out.push_attribute((key_str, value.as_str()));
+    }
+    out
+}
+
+/// Inyecta, como primeros hijos del `rdf:Description`, la propiedad nueva. Cada
+/// elemento inyectado **declara sus propios namespaces canónicos**: así, aunque
+/// el `Description` destino ligue `xmp`/`dc`/`lr`/`rdf` a otra URI, la propiedad
+/// resuelve a la canónica y un lector por URI la reconoce (si no, el puntaje o
+/// los tags se perderían en la próxima lectura). Son fragmentos ya bien formados
+/// (el texto va escapado por `escape`), así que se escriben crudos en el buffer.
+fn write_injected(writer: &mut Writer<Vec<u8>>, edit: &SidecarEdit) {
+    let out = writer.get_mut();
+    out.push(b'\n');
+    match edit {
+        SidecarEdit::Rating(Some(rating)) => {
+            let rating = (*rating).min(5);
+            out.extend_from_slice(
+                format!("   <xmp:Rating xmlns:xmp=\"{NS_XMP}\">{rating}</xmp:Rating>\n").as_bytes(),
+            );
+        }
+        // Quitar el puntaje: no se inyecta nada (el viejo ya se descartó).
+        SidecarEdit::Rating(None) => {}
+        SidecarEdit::Tags(tags) if !tags.is_empty() => {
+            let dc_ns = format!("xmlns:dc=\"{NS_DC}\" xmlns:rdf=\"{NS_RDF}\"");
+            let lr_ns = format!("xmlns:lr=\"{NS_LR}\" xmlns:rdf=\"{NS_RDF}\"");
+            out.extend_from_slice(bag_block_ns("dc:subject", &dc_ns, tags).as_bytes());
+            out.extend_from_slice(bag_block_ns("lr:hierarchicalSubject", &lr_ns, tags).as_bytes());
+        }
+        // Quitar las etiquetas: no se inyecta nada.
+        SidecarEdit::Tags(_) => {}
     }
 }
 
@@ -503,7 +791,7 @@ mod tests {
     #[test]
     fn el_xmp_es_xml_bien_formado() {
         let xml = build_xmp(&meta(Some(5), &["a&b", "<c>", "Cumpleaños"]));
-        let mut reader = Reader::from_str(&xml);
+        let mut reader = NsReader::from_str(&xml);
         loop {
             match reader.read_event() {
                 Ok(Event::Eof) => break,
@@ -568,16 +856,15 @@ mod tests {
 
     #[test]
     fn el_puntaje_puede_venir_como_elemento_hijo() {
-        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="r">
-            <rdf:Description xmlns:xmp="x"><xmp:Rating>2</xmp:Rating></rdf:Description>
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:Rating>2</xmp:Rating></rdf:Description>
             </rdf:RDF></x:xmpmeta>"#;
         assert_eq!(parse_xmp(xml).rating, Some(2));
     }
 
     #[test]
     fn el_puntaje_puede_venir_como_atributo_de_un_description_autocontenido() {
-        let xml =
-            r#"<rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:xmp="x" xmp:Rating="5"/></rdf:RDF>"#;
+        let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF>"#;
         assert_eq!(parse_xmp(xml).rating, Some(5));
     }
 
@@ -585,11 +872,11 @@ mod tests {
     fn un_puntaje_fuera_de_rango_o_no_numerico_se_descarta() {
         for malo in ["6", "-1", "99", "cuatro", "", "3.5"] {
             let attr = format!(
-                r#"<rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:xmp="x" xmp:Rating="{malo}"/></rdf:RDF>"#
+                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{malo}"/></rdf:RDF>"#
             );
             assert_eq!(parse_xmp(&attr).rating, None, "atributo {malo:?}");
             let elem = format!(
-                r#"<rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:xmp="x"><xmp:Rating>{malo}</xmp:Rating></rdf:Description></rdf:RDF>"#
+                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:Rating>{malo}</xmp:Rating></rdf:Description></rdf:RDF>"#
             );
             assert_eq!(parse_xmp(&elem).rating, None, "elemento {malo:?}");
         }
@@ -599,7 +886,7 @@ mod tests {
     fn los_bordes_del_puntaje_valido_se_aceptan() {
         for (texto, esperado) in [("0", 0u8), ("5", 5u8), (" 4 ", 4u8)] {
             let xml = format!(
-                r#"<rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:xmp="x" xmp:Rating="{texto}"/></rdf:RDF>"#
+                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{texto}"/></rdf:RDF>"#
             );
             assert_eq!(parse_xmp(&xml).rating, Some(esperado));
         }
@@ -607,7 +894,7 @@ mod tests {
 
     #[test]
     fn sin_dc_subject_los_tags_salen_de_hierarchical_subject() {
-        let xml = r#"<rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:lr="l">
+        let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:lr="http://ns.adobe.com/lightroom/1.0/">
             <lr:hierarchicalSubject><rdf:Bag>
               <rdf:li>Lugares|Playa</rdf:li><rdf:li>Gente</rdf:li>
             </rdf:Bag></lr:hierarchicalSubject>
@@ -619,14 +906,14 @@ mod tests {
     fn un_documento_sin_nada_da_metadata_vacia() {
         assert_eq!(parse_xmp(""), XmpMetadata::default());
         assert_eq!(parse_xmp("no es xml"), XmpMetadata::default());
-        let vacio = r#"<rdf:RDF xmlns:rdf="r"><rdf:Description/></rdf:RDF>"#;
+        let vacio = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description/></rdf:RDF>"#;
         assert_eq!(parse_xmp(vacio), XmpMetadata::default());
     }
 
     #[test]
     fn un_xml_mal_formado_no_entra_en_panico_y_devuelve_lo_rescatado() {
         // Se corta a mitad: el puntaje y el primer tag ya se leyeron.
-        let cortado = r#"<rdf:RDF xmlns:rdf="r"><rdf:Description xmlns:xmp="x" xmp:Rating="4">
+        let cortado = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4">
             <dc:subject><rdf:Bag><rdf:li>Playa</rdf:li><rdf:li>Fam"#;
         let m = parse_xmp(cortado);
         assert_eq!(m.rating, Some(4));
@@ -639,7 +926,7 @@ mod tests {
 
     #[test]
     fn los_li_fuera_de_una_bolsa_de_tags_se_ignoran() {
-        let xml = r#"<rdf:RDF xmlns:rdf="r"><rdf:Description>
+        let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description>
             <dc:creator><rdf:Seq><rdf:li>Autor</rdf:li></rdf:Seq></dc:creator>
             </rdf:Description></rdf:RDF>"#;
         assert!(parse_xmp(xml).tags.is_empty());
@@ -648,7 +935,7 @@ mod tests {
     #[test]
     fn una_entidad_de_dtd_no_se_expande() {
         let xml = r#"<!DOCTYPE x [<!ENTITY secreto "FILTRADO">]>
-            <rdf:RDF xmlns:rdf="r"><rdf:Description><dc:subject><rdf:Bag>
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description><dc:subject><rdf:Bag>
             <rdf:li>&secreto;</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF>"#;
         assert!(!parse_xmp(xml).tags.iter().any(|t| t.contains("FILTRADO")));
     }
@@ -871,5 +1158,467 @@ mod tests {
     fn un_cdata_fuera_de_una_bolsa_de_tags_se_ignora() {
         let xml = CDATA_XMP.replace("<rdf:Description>", "<rdf:Description><![CDATA[suelto]]>");
         assert_eq!(parse_xmp(&xml).tags, tags(&["Playa & mar", "Familia"]));
+    }
+
+    // ── namespaces: el match es por URI, no por prefijo ───────────────────────
+
+    const RDF_URI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+    #[test]
+    fn un_rating_de_otro_namespace_no_se_lee_como_puntaje() {
+        let atributo = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other" o:Rating="4"/></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&atributo).rating, None);
+        let elemento = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other"><o:Rating>4</o:Rating></rdf:Description></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&elemento).rating, None);
+    }
+
+    #[test]
+    fn el_puntaje_se_lee_bajo_cualquier_prefijo_ligado_a_la_uri_canonica() {
+        let atributo = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:raro="http://ns.adobe.com/xap/1.0/" raro:Rating="4"/></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&atributo).rating, Some(4));
+        let elemento = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:raro="http://ns.adobe.com/xap/1.0/"><raro:Rating>2</raro:Rating></rdf:Description></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&elemento).rating, Some(2));
+    }
+
+    #[test]
+    fn el_rating_ajeno_no_pisa_al_canonico() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other" xmlns:xmp="http://ns.adobe.com/xap/1.0/" o:Rating="1" xmp:Rating="5"/></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&xml).rating, Some(5));
+    }
+
+    #[test]
+    fn un_subject_de_otro_namespace_no_aporta_tags_pero_el_canonico_si() {
+        let ajeno = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other">
+            <o:subject><rdf:Bag><rdf:li>Ajeno</rdf:li></rdf:Bag></o:subject>
+            </rdf:Description></rdf:RDF>"#
+        );
+        assert!(parse_xmp(&ajeno).tags.is_empty());
+
+        let canonico = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:d="http://purl.org/dc/elements/1.1/">
+            <d:subject><rdf:Bag><rdf:li>Propio</rdf:li></rdf:Bag></d:subject>
+            </rdf:Description></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&canonico).tags, tags(&["Propio"]));
+    }
+
+    #[test]
+    fn un_hierarchical_subject_de_otro_namespace_no_aporta_tags() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other">
+            <o:hierarchicalSubject><rdf:Bag><rdf:li>A|B</rdf:li></rdf:Bag></o:hierarchicalSubject>
+            </rdf:Description></rdf:RDF>"#
+        );
+        assert!(parse_xmp(&xml).tags.is_empty());
+    }
+
+    #[test]
+    fn un_li_de_otro_namespace_dentro_de_la_bolsa_no_es_un_tag() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:o="urn:other">
+            <dc:subject><rdf:Bag><o:li>Falso</o:li><rdf:li>Real</rdf:li></rdf:Bag></dc:subject>
+            </rdf:Description></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&xml).tags, tags(&["Real"]));
+    }
+
+    // ── update_xmp: edita un campo y preserva el resto del árbol ──────────────
+
+    const REGIONES: &str = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+    xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#"
+    xmp:Rating="2">
+   <dc:description>
+    <rdf:Alt><rdf:li xml:lang="x-default">Foto de la fiesta</rdf:li></rdf:Alt>
+   </dc:description>
+   <dc:subject>
+    <rdf:Bag><rdf:li>Fiesta</rdf:li></rdf:Bag>
+   </dc:subject>
+   <mwg-rs:Regions>
+    <rdf:Description>
+     <mwg-rs:RegionList>
+      <rdf:Bag><rdf:li><rdf:Description mwg-rs:Name="Ana" mwg-rs:Type="Face"/></rdf:li></rdf:Bag>
+     </mwg-rs:RegionList>
+    </rdf:Description>
+   </mwg-rs:Regions>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+
+    fn assert_conserva_lo_ajeno(xml: &str) {
+        assert!(xml.contains("mwg-rs:Regions"), "se perdió Regions:\n{xml}");
+        assert!(
+            xml.contains(r#"mwg-rs:Name="Ana""#),
+            "se perdió la cara:\n{xml}"
+        );
+        assert!(
+            xml.contains("Foto de la fiesta"),
+            "se perdió la descripción:\n{xml}"
+        );
+        assert!(xml.contains("<?xpacket"), "se perdió el xpacket:\n{xml}");
+    }
+
+    #[test]
+    fn editar_el_puntaje_conserva_lo_ajeno_y_las_etiquetas() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Rating(Some(5)));
+        assert_conserva_lo_ajeno(&xml);
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(5));
+        assert_eq!(m.tags, tags(&["Fiesta"]));
+    }
+
+    #[test]
+    fn editar_las_etiquetas_conserva_lo_ajeno_y_el_puntaje() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Tags(tags(&["Mar", "Sol"])));
+        assert_conserva_lo_ajeno(&xml);
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(2));
+        assert_eq!(m.tags, tags(&["Mar", "Sol"]));
+        assert!(!xml.contains("Fiesta"), "la etiqueta vieja sigue:\n{xml}");
+    }
+
+    #[test]
+    fn editar_el_puntaje_no_deja_dos_puntajes() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Rating(Some(4)));
+        assert_eq!(
+            xml.matches("Rating").count(),
+            2,
+            "apertura y cierre del único:\n{xml}"
+        );
+        assert!(
+            !xml.contains(r#"xmp:Rating="2""#),
+            "quedó el atributo viejo:\n{xml}"
+        );
+    }
+
+    #[test]
+    fn editar_el_puntaje_de_digikam_conserva_la_jerarquia() {
+        let xml = update_xmp(DIGIKAM, &SidecarEdit::Rating(Some(1)));
+        assert!(
+            xml.contains("Lugares|Playa"),
+            "se perdió la jerarquía:\n{xml}"
+        );
+        assert!(xml.contains("lr:hierarchicalSubject"));
+        assert!(xml.contains("digiKam"), "se perdió el namespace de digiKam");
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(1));
+        assert_eq!(m.tags, tags(&["Playa", "Cumpleaños"]));
+    }
+
+    #[test]
+    fn editar_las_etiquetas_de_digikam_conserva_el_puntaje_y_reemplaza_la_jerarquia() {
+        let xml = update_xmp(DIGIKAM, &SidecarEdit::Tags(tags(&["Nieve"])));
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(3));
+        assert_eq!(m.tags, tags(&["Nieve"]));
+        assert!(
+            !xml.contains("Lugares|Playa"),
+            "quedó la jerarquía vieja:\n{xml}"
+        );
+        assert!(!xml.contains("Cumpleaños"));
+    }
+
+    #[test]
+    fn quitar_el_puntaje_conserva_lo_demas() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Rating(None));
+        assert_conserva_lo_ajeno(&xml);
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, None);
+        assert_eq!(m.tags, tags(&["Fiesta"]));
+        assert!(!xml.contains("Rating"), "quedó rastro del puntaje:\n{xml}");
+    }
+
+    #[test]
+    fn quitar_las_etiquetas_conserva_el_puntaje_y_lo_ajeno() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Tags(Vec::new()));
+        assert_conserva_lo_ajeno(&xml);
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(2));
+        assert!(m.tags.is_empty());
+        assert!(
+            !xml.contains("dc:subject") && !xml.contains("Fiesta"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn quitar_las_etiquetas_de_digikam_saca_tambien_la_jerarquia() {
+        let xml = update_xmp(DIGIKAM, &SidecarEdit::Tags(Vec::new()));
+        assert!(!xml.contains("hierarchicalSubject"), "{xml}");
+        assert_eq!(parse_xmp(&xml).rating, Some(3));
+    }
+
+    #[test]
+    fn el_resultado_de_editar_es_xml_bien_formado() {
+        for edit in [
+            SidecarEdit::Rating(Some(3)),
+            SidecarEdit::Rating(None),
+            SidecarEdit::Tags(tags(&["a & b", "<x>"])),
+            SidecarEdit::Tags(Vec::new()),
+        ] {
+            for base in [REGIONES, DIGIKAM] {
+                let xml = update_xmp(base, &edit);
+                let mut reader = quick_xml::Reader::from_str(&xml);
+                loop {
+                    match reader.read_event() {
+                        Ok(Event::Eof) => break,
+                        Ok(_) => {}
+                        Err(e) => panic!("XML mal formado tras {edit:?}: {e}\n{xml}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn editar_dos_veces_seguidas_da_el_ultimo_valor_sin_acumular() {
+        let uno = update_xmp(REGIONES, &SidecarEdit::Rating(Some(1)));
+        let dos = update_xmp(&uno, &SidecarEdit::Rating(Some(5)));
+        let tres = update_xmp(&dos, &SidecarEdit::Tags(tags(&["A"])));
+        let cuatro = update_xmp(&tres, &SidecarEdit::Tags(tags(&["B", "C"])));
+        let m = parse_xmp(&cuatro);
+        assert_eq!(m.rating, Some(5));
+        assert_eq!(m.tags, tags(&["B", "C"]));
+        assert_conserva_lo_ajeno(&cuatro);
+        assert_eq!(cuatro.matches("<dc:subject ").count(), 1, "{cuatro}");
+    }
+
+    #[test]
+    fn un_puntaje_mayor_a_cinco_se_recorta_al_editar() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Rating(Some(9)));
+        assert_eq!(parse_xmp(&xml).rating, Some(5));
+    }
+
+    #[test]
+    fn las_etiquetas_editadas_se_escapan() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Tags(tags(&["Tom & Jerry", "<b>"])));
+        assert_eq!(parse_xmp(&xml).tags, tags(&["Tom & Jerry", "<b>"]));
+    }
+
+    #[test]
+    fn los_atributos_con_entidades_del_description_sobreviven_a_la_edicion() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other" o:Titulo="a &amp; b &lt; c"/></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(3)));
+        assert!(xml.contains(r#"o:Titulo="a &amp; b &lt; c""#), "{xml}");
+        assert_eq!(parse_xmp(&xml).rating, Some(3));
+    }
+
+    #[test]
+    fn un_description_autocontenido_recibe_la_propiedad_nueva() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="1"/></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Tags(tags(&["Mar"])));
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(1));
+        assert_eq!(m.tags, tags(&["Mar"]));
+    }
+
+    #[test]
+    fn un_description_autocontenido_sin_namespaces_declara_los_necesarios() {
+        let base = format!(r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description/></rdf:RDF>"#);
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(4)));
+        assert!(xml.contains("xmlns:xmp="), "{xml}");
+        assert_eq!(parse_xmp(&xml).rating, Some(4));
+        let xml = update_xmp(&base, &SidecarEdit::Tags(tags(&["Mar"])));
+        assert!(
+            xml.contains("xmlns:dc=") && xml.contains("xmlns:lr="),
+            "{xml}"
+        );
+        assert_eq!(parse_xmp(&xml).tags, tags(&["Mar"]));
+    }
+
+    #[test]
+    fn un_puntaje_bajo_otro_prefijo_canonico_se_reemplaza_y_no_se_duplica() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:raro="http://ns.adobe.com/xap/1.0/"><raro:Rating>1</raro:Rating></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(4)));
+        assert!(!xml.contains("raro:Rating"), "quedó el viejo:\n{xml}");
+        assert_eq!(parse_xmp(&xml).rating, Some(4));
+    }
+
+    #[test]
+    fn un_rating_ajeno_no_se_descarta_al_editar_el_puntaje() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other"><o:Rating>9</o:Rating></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(2)));
+        assert!(xml.contains("<o:Rating>9</o:Rating>"), "{xml}");
+        assert_eq!(parse_xmp(&xml).rating, Some(2));
+    }
+
+    #[test]
+    fn solo_se_inyecta_en_el_primer_description() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other"><o:A>1</o:A></rdf:Description><rdf:Description xmlns:o="urn:other"><o:B>2</o:B></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(3)));
+        assert_eq!(xml.matches("<xmp:Rating ").count(), 1, "{xml}");
+        assert!(xml.contains("<o:A>1</o:A>") && xml.contains("<o:B>2</o:B>"));
+    }
+
+    #[test]
+    fn sin_sidecar_previo_se_crea_uno_nuevo() {
+        let xml = update_xmp("", &SidecarEdit::Rating(Some(3)));
+        assert_eq!(parse_xmp(&xml), meta(Some(3), &[]));
+        let xml = update_xmp("", &SidecarEdit::Tags(tags(&["Mar"])));
+        assert_eq!(parse_xmp(&xml), meta(None, &["Mar"]));
+    }
+
+    #[test]
+    fn un_xml_roto_se_regenera_rescatando_lo_que_se_pueda() {
+        let roto = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"><dc:subject><rdf:Bag><rdf:li>Playa</rdf:li></rdf:Bag></dc:subject></rdf:Descript"#
+        );
+        let xml = update_xmp(&roto, &SidecarEdit::Tags(tags(&["Mar"])));
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(4), "se rescata el puntaje:\n{xml}");
+        assert_eq!(m.tags, tags(&["Mar"]));
+
+        let xml = update_xmp("<a><b></a></b>", &SidecarEdit::Rating(Some(2)));
+        assert_eq!(parse_xmp(&xml), meta(Some(2), &[]));
+    }
+
+    #[test]
+    fn un_xml_sin_description_se_regenera() {
+        let sin = format!(r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><otra/></rdf:RDF>"#);
+        let xml = update_xmp(&sin, &SidecarEdit::Rating(Some(3)));
+        assert_eq!(parse_xmp(&xml).rating, Some(3));
+        assert!(xml.contains("rdf:Description"), "{xml}");
+    }
+
+    #[test]
+    fn texto_que_no_es_xml_se_regenera_en_vez_de_entrar_en_panico() {
+        let xml = update_xmp("esto no es xmp", &SidecarEdit::Tags(tags(&["Mar"])));
+        assert_eq!(parse_xmp(&xml), meta(None, &["Mar"]));
+    }
+
+    // ── helpers de I/O crudo ──────────────────────────────────────────────────
+
+    #[test]
+    fn el_sidecar_crudo_devuelve_el_texto_tal_cual_y_none_si_no_existe() {
+        let dir = Temporal::nuevo("crudo");
+        let img = dir.imagen("a.jpg");
+        assert!(read_sidecar_raw(&img).unwrap().is_none());
+        write_sidecar_atomic(&img, "<x/>  \n").unwrap();
+        assert_eq!(read_sidecar_raw(&img).unwrap().as_deref(), Some("<x/>  \n"));
+    }
+
+    #[test]
+    fn el_sidecar_crudo_ilegible_da_error_y_no_none() {
+        let dir = Temporal::nuevo("crudo-ilegible");
+        let img = dir.imagen("a.jpg");
+        // Un directorio donde debería haber un archivo: la lectura falla con
+        // un error que no es NotFound.
+        std::fs::create_dir(sidecar_path(&img)).unwrap();
+        assert!(read_sidecar_raw(&img).is_err());
+    }
+
+    #[test]
+    fn la_escritura_atomica_en_un_directorio_inexistente_da_error() {
+        let dir = Temporal::nuevo("atomico-sin-dir");
+        let img = dir.0.join("no-existe").join("a.jpg");
+        assert!(write_sidecar_atomic(&img, "<x/>").is_err());
+    }
+
+    // ── la propiedad inyectada declara su namespace canónico ──────────────────
+
+    #[test]
+    fn el_puntaje_inyectado_se_lee_aunque_el_description_ligue_xmp_a_otra_uri() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="urn:mal" xmlns:o="urn:other"><o:Dato>cara</o:Dato></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(4)));
+        assert_eq!(parse_xmp(&xml).rating, Some(4), "{xml}");
+        assert!(xml.contains("<o:Dato>cara</o:Dato>"), "{xml}");
+    }
+
+    #[test]
+    fn las_etiquetas_inyectadas_se_leen_aunque_el_description_ligue_dc_y_lr_a_otra_uri() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:dc="urn:mal" xmlns:lr="urn:mal2" xmlns:o="urn:other"><o:Dato>cara</o:Dato></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Tags(tags(&["T"])));
+        assert_eq!(parse_xmp(&xml).tags, tags(&["T"]), "{xml}");
+        // Cada propiedad declara su namespace: no depende del `rdf:Description`.
+        assert!(xml.contains("<dc:subject xmlns:dc="), "{xml}");
+        assert!(xml.contains("<lr:hierarchicalSubject xmlns:lr="), "{xml}");
+        assert!(xml.contains("<o:Dato>cara</o:Dato>"), "{xml}");
+    }
+
+    // ── quitar el puntaje alcanza a todos los rdf:Description ─────────────────
+
+    #[test]
+    fn quitar_el_puntaje_saca_el_atributo_de_un_segundo_description() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:o="urn:other"><o:A>1</o:A></rdf:Description><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(None));
+        assert_eq!(parse_xmp(&xml).rating, None, "{xml}");
+        assert!(xml.contains("<o:A>1</o:A>"), "{xml}");
+    }
+
+    #[test]
+    fn quitar_el_puntaje_saca_el_elemento_hijo_de_un_segundo_description() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"/><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:Rating>2</xmp:Rating></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(None));
+        assert_eq!(parse_xmp(&xml).rating, None, "{xml}");
+    }
+
+    #[test]
+    fn fijar_el_puntaje_no_deja_el_viejo_en_un_segundo_description() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"/><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(5)));
+        assert_eq!(parse_xmp(&xml).rating, Some(5), "{xml}");
+        assert!(!xml.contains(r#"xmp:Rating="2""#), "{xml}");
+    }
+
+    // ── un documento truncado no se reescribe a medias ────────────────────────
+
+    #[test]
+    fn un_description_sin_cerrar_se_regenera_en_vez_de_escribir_xml_incompleto() {
+        let truncado = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:o="urn:other"><o:A>1</o:A>"#
+        );
+        let xml = update_xmp(&truncado, &SidecarEdit::Rating(Some(3)));
+        // quick-xml no marca como error un elemento sin cerrar al llegar a EOF:
+        // se balancean a mano las aperturas y los cierres.
+        let mut reader = quick_xml::NsReader::from_str(&xml);
+        let mut profundidad = 0i64;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => break,
+                Ok(Event::Start(_)) => profundidad += 1,
+                Ok(Event::End(_)) => profundidad -= 1,
+                Ok(_) => {}
+                Err(e) => panic!("XML mal formado: {e}\n{xml}"),
+            }
+        }
+        assert_eq!(profundidad, 0, "quedaron elementos sin cerrar:\n{xml}");
+        assert_eq!(parse_xmp(&xml).rating, Some(3), "{xml}");
     }
 }

@@ -260,7 +260,7 @@ const newTag = ref('');
  */
 function syncMetadata(keepPendingTags = false) {
 	rating.value = props.currentItem?.rating ?? null;
-	if (keepPendingTags && pendingTagSaves > 0) return;
+	if (keepPendingTags && pendingFor(props.currentItem) > 0) return;
 	tags.value = [...(props.currentItem?.tags ?? [])];
 }
 
@@ -301,30 +301,59 @@ async function rate(star: number) {
  * con la respuesta de una anterior; si falla, se vuelve a lo último confirmado.
  */
 let tagsQueue: Promise<unknown> = Promise.resolve();
-let pendingTagSaves = 0;
+/**
+ * Guardados de etiquetas en vuelo **contados por foto**, no en un único total.
+ * Con un contador global, navegar a otra foto con guardados de la anterior
+ * todavía en vuelo demoraba el eco de la nueva (`tags.value = saved`) hasta que
+ * bajaran los pendientes de la otra. Con la cuenta por identidad de foto, cada
+ * una resuelve su eco cuando se vacían los suyos, sin esperar a las demás. El
+ * mapa se mantiene acotado: la clave se borra al llegar a cero.
+ */
+const pendingTagSaves = new Map<string, number>();
+
+/** La clave de una foto en el mapa de pendientes: su identidad (id + ruta). */
+function photoKey(item: MediaItem) {
+	return `${item.id}\n${item.original_path}`;
+}
+
+function pendingFor(item: MediaItem | null | undefined) {
+	return item ? (pendingTagSaves.get(photoKey(item)) ?? 0) : 0;
+}
+
+function incPending(item: MediaItem) {
+	const key = photoKey(item);
+	pendingTagSaves.set(key, (pendingTagSaves.get(key) ?? 0) + 1);
+}
+
+function decPending(item: MediaItem) {
+	const key = photoKey(item);
+	const left = (pendingTagSaves.get(key) ?? 0) - 1;
+	if (left > 0) pendingTagSaves.set(key, left);
+	else pendingTagSaves.delete(key);
+}
 
 async function updateTags(next: string[]) {
 	const target = props.currentItem;
 	if (!target) return;
 	tags.value = next;
-	pendingTagSaves++;
+	incPending(target);
 	const request = tagsQueue.then(() => saveTags(target.original_path, next));
 	tagsQueue = request.catch(() => undefined);
 	let saved: string[] | undefined;
 	try {
 		saved = await request;
 	} finally {
-		pendingTagSaves--;
+		decPending(target);
 	}
 	const sameNow = isSamePhoto(props.currentItem, target);
 	if (saved === undefined) {
-		// Falló: sin más guardados en vuelo, se vuelve a lo confirmado por el padre.
-		if (sameNow && pendingTagSaves === 0) {
+		// Falló: sin más guardados en vuelo de ESTA foto, se vuelve a lo confirmado.
+		if (sameNow && pendingFor(target) === 0) {
 			tags.value = [...(props.items.find((i) => i.id === target.id)?.tags ?? target.tags ?? [])];
 		}
 		return;
 	}
-	if (sameNow && pendingTagSaves === 0) tags.value = saved;
+	if (sameNow && pendingFor(target) === 0) tags.value = saved;
 	emitUpdated(target, { tags: saved });
 }
 
