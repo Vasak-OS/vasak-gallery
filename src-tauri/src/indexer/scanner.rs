@@ -1,4 +1,5 @@
 use crate::indexer::database::{Database, MediaItem};
+use crate::indexer::gps::{self, Coordinates};
 use crate::indexer::phash::is_reliable;
 use crate::indexer::thumbnail::{
     generate_image_thumbnail, generate_image_thumbnail_in, generate_video_thumbnail, is_image,
@@ -69,11 +70,8 @@ fn normalize_exif_datetime(value: &str) -> Option<String> {
     Some(format!("{date} {time}"))
 }
 
-/// Read the capture date from an image's EXIF metadata.
-fn read_exif_datetime(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+/// Lee la fecha de captura de un EXIF ya parseado.
+fn exif_datetime(exif: &exif::Exif) -> Option<String> {
     for tag in [
         exif::Tag::DateTimeOriginal,
         exif::Tag::DateTimeDigitized,
@@ -88,16 +86,44 @@ fn read_exif_datetime(path: &Path) -> Option<String> {
     None
 }
 
-/// Capture date used for the timeline: the EXIF original date for images (so
-/// downloaded/copied photos keep their real date), falling back to the file
-/// mtime; videos use the mtime.
-fn capture_datetime(path: &Path, media_type: &str) -> String {
-    if media_type == "image" {
-        if let Some(dt) = read_exif_datetime(path) {
-            return dt;
-        }
+/// Lee de una sola pasada por el EXIF de una imagen lo que la galería saca de
+/// ahí: la fecha de captura y la ubicación GPS. Abrir el contenedor una vez
+/// evita recorrer el archivo dos veces. Cualquiera de las dos puede faltar
+/// (`None`) sin que eso sea un error.
+///
+/// Devuelve `None` cuando no se pudo leer el archivo: ni abrirlo (no está, un
+/// permiso o un montaje caído) ni leerlo entero si un error de E/S lo corta a
+/// mitad. Eso no es lo mismo que una imagen legible sin GPS, y por eso se
+/// distingue —el que llama deja el GPS pendiente en vez de marcarlo comprobado.
+/// Una imagen que sí se lee pero no trae EXIF legible da `Some((None, None))`:
+/// no hay GPS, pero ya está comprobada.
+fn read_image_exif(path: &Path) -> Option<(Option<String>, Option<Coordinates>)> {
+    let file = std::fs::File::open(path).ok()?;
+    read_image_exif_from_file(file)
+}
+
+/// Lo mismo que [`read_image_exif`] pero sobre un archivo ya abierto, para no
+/// abrirlo dos veces cuando quien llama ya tuvo que abrirlo (el relleno lo abre
+/// como guarda).
+///
+/// `None` sólo si un error de E/S corta la lectura del archivo (un montaje que
+/// se cae a mitad, por ejemplo): queda pendiente. Que el EXIF esté ausente o sea
+/// inválido no es un fallo de E/S —es «sin GPS»— y da `Some((None, None))`, que
+/// marca la imagen comprobada.
+fn read_image_exif_from_file(file: std::fs::File) -> Option<(Option<String>, Option<Coordinates>)> {
+    let mut reader = std::io::BufReader::new(file);
+    match exif::Reader::new().read_from_container(&mut reader) {
+        Ok(exif) => Some((exif_datetime(&exif), gps::read_coordinates(&exif))),
+        Err(exif::Error::Io(_)) => None,
+        Err(_) => Some((None, None)),
     }
-    mtime_datetime(path)
+}
+
+/// La fecha de captura para la línea de tiempo: la del EXIF (así una foto
+/// descargada o copiada conserva su fecha real), con respaldo en el mtime del
+/// archivo.
+fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
+    exif_datetime.unwrap_or_else(|| mtime_datetime(path))
 }
 
 pub async fn scan_media_directories(
@@ -165,6 +191,19 @@ pub async fn scan_media_directories(
         match thumbnail_result {
             Ok((thumbnail_path, phash)) => {
                 let file_size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+                // De las imágenes se lee el EXIF una sola vez: de ahí salen la
+                // fecha de captura y la ubicación GPS. Los videos no llevan EXIF.
+                // `gps` queda en `None` sólo si la imagen se volvió ilegible entre
+                // la miniatura y acá: en ese caso no se marca comprobada (se
+                // reintenta), a diferencia de una imagen legible sin GPS, que sí.
+                let mut exif_dt = None;
+                let mut gps: Option<Option<Coordinates>> = None;
+                if *media_type == "image" {
+                    if let Some((dt, coords)) = read_image_exif(path) {
+                        exif_dt = dt;
+                        gps = Some(coords);
+                    }
+                }
                 // El puntaje y los tags viajan en el sidecar XMP junto a la foto;
                 // al indexar una imagen se recuperan de ahí (los videos no llevan).
                 let (rating, tags) = if *media_type == "image" {
@@ -180,7 +219,7 @@ pub async fn scan_media_directories(
                     original_path: path.to_string_lossy().to_string(),
                     thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
                     media_type: media_type.to_string(),
-                    created_at: capture_datetime(path, media_type),
+                    created_at: capture_datetime(exif_dt, path),
                     file_size,
                     rating,
                     tags,
@@ -188,16 +227,29 @@ pub async fn scan_media_directories(
                 if let Err(e) = db.insert_or_update_media(&item) {
                     info!("Error inserting media item: {}", e);
                     errors.fetch_add(1, Ordering::Relaxed);
-                } else if let Some(ph) = phash {
-                    // El hash va en un UPDATE aparte, después del alta: la fila
-                    // ya existe por la ruta y así no hay que meterlo en el upsert
-                    // (que concilia puntaje y tags del sidecar). Un fallo acá
-                    // sólo deja la imagen sin agrupar por duplicados, no rompe el
-                    // escaneo. No se guarda el hash de una imagen casi plana: no
-                    // sirve para agrupar y junta cosas que no tienen relación.
-                    if is_reliable(ph) {
-                        if let Err(e) = db.set_phash(&item.original_path, ph) {
-                            info!("Error saving perceptual hash: {}", e);
+                } else {
+                    // La ubicación va en un UPDATE aparte, después del alta (la
+                    // fila ya existe por la ruta). Se guarda para toda imagen que
+                    // se pudo leer —con coordenadas o sin ellas—, lo que de paso
+                    // la marca como comprobada para que el relleno no la vuelva a
+                    // leer. Si no se pudo abrir (`gps` es `None`), se deja
+                    // pendiente: el próximo escaneo la reintenta.
+                    if let Some(coords) = gps {
+                        if let Err(e) = db.set_coordinates(&item.original_path, coords) {
+                            info!("Error saving GPS coordinates: {}", e);
+                        }
+                    }
+                    // El hash también va en un UPDATE aparte: así no hay que
+                    // meterlo en el upsert (que concilia puntaje y tags del
+                    // sidecar). Un fallo acá sólo deja la imagen sin agrupar por
+                    // duplicados, no rompe el escaneo. No se guarda el hash de una
+                    // imagen casi plana: no sirve para agrupar y junta cosas que
+                    // no tienen relación.
+                    if let Some(ph) = phash {
+                        if is_reliable(ph) {
+                            if let Err(e) = db.set_phash(&item.original_path, ph) {
+                                info!("Error saving perceptual hash: {}", e);
+                            }
                         }
                     }
                 }
@@ -229,6 +281,11 @@ pub async fn scan_media_directories(
         backfill_missing_phash(db, &thumbnails_dir);
     }
 
+    // Lo mismo con la ubicación GPS: las imágenes que ya estaban en el índice no
+    // pasaron por la lectura del EXIF, así que se les lee ahora, una vez, para
+    // que el mapa valga también sobre una biblioteca ya armada.
+    backfill_missing_gps(db);
+
     Ok(ScanProgress {
         total_found: total,
         processed: processed.load(Ordering::Relaxed),
@@ -259,6 +316,42 @@ pub fn backfill_missing_phash(db: &Database, thumbnails_dir: &Path) {
             if is_reliable(fp.phash) {
                 let _ = db.set_phash(&path, fp.phash);
             }
+        }
+    }
+}
+
+/// Les lee la ubicación GPS a las imágenes indexadas que todavía no se
+/// comprobaron (bibliotecas anteriores a las columnas de GPS, o rutas que el
+/// escáner salteó por estar ya indexadas). Se hace una sola vez: después quedan
+/// marcadas —con coordenadas o sin ellas— y no vuelven a entrar. Una imagen cuyo
+/// archivo no se puede abrir —no está, o un permiso o un montaje caído— se
+/// saltea sin marcarla: sólo se comprueba lo que se pudo abrir, para no dejar
+/// marcado como «sin ubicación» un archivo que en realidad estaba fuera de
+/// alcance un momento; volverá a intentarse en el próximo escaneo.
+pub fn backfill_missing_gps(db: &Database) {
+    let missing = match db.images_missing_gps() {
+        Ok(paths) => paths,
+        Err(e) => {
+            info!("No se pudieron leer las imágenes sin ubicación: {}", e);
+            return;
+        }
+    };
+    for path in missing {
+        // Se abre acá, una vez, y se reusa ese mismo archivo para leer el EXIF:
+        // así se separa «no se pudo abrir» (se saltea, queda pendiente) de «se
+        // abrió, sin EXIF de GPS» (se marca comprobado), sin una segunda apertura
+        // que podría fallar en el medio. `exists()` no alcanzaría: da `false`
+        // también ante un error de acceso, y no distingue los dos casos.
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        // Un error de E/S leyendo el EXIF también deja la fila pendiente: se
+        // reintenta en el próximo escaneo, no se marca comprobada.
+        let Some((_, coords)) = read_image_exif_from_file(file) else {
+            continue;
+        };
+        if let Err(e) = db.set_coordinates(&path, coords) {
+            info!("Error guardando la ubicación en el relleno: {}", e);
         }
     }
 }
@@ -419,5 +512,91 @@ mod tests {
         backfill_missing_phash(&db, &thumbs);
 
         assert_eq!(db.images_missing_phash().unwrap().len(), 1);
+    }
+
+    const FIXTURE_GPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gps-sample.jpg");
+
+    #[test]
+    fn el_relleno_de_gps_completa_la_ubicacion_de_las_imagenes_ya_indexadas() {
+        let tmp = Temp::new("gps-relleno");
+        let con_gps = tmp.0.join("con-gps.jpg");
+        std::fs::copy(FIXTURE_GPS, &con_gps).unwrap();
+        let sin_gps = guardar(&tmp.0, "sin-gps.png", false, 0.0);
+        let db = Database::in_memory().unwrap();
+        alta(&db, &con_gps, "image");
+        alta(&db, &sin_gps, "image");
+
+        backfill_missing_gps(&db);
+
+        let mapa = db.geolocated().unwrap();
+        assert_eq!(mapa.len(), 1);
+        assert_eq!(mapa[0].item.original_path, con_gps.to_string_lossy());
+        assert!((mapa[0].lat - -34.6037).abs() < 1e-4);
+        assert!((mapa[0].lon - -58.3816).abs() < 1e-4);
+        // Las dos quedaron comprobadas: la que no tiene GPS no se vuelve a abrir.
+        assert!(db.images_missing_gps().unwrap().is_empty());
+    }
+
+    #[test]
+    fn el_relleno_de_gps_saltea_el_archivo_que_no_existe_sin_marcarlo() {
+        let tmp = Temp::new("gps-fantasma");
+        let real = tmp.0.join("real.jpg");
+        std::fs::copy(FIXTURE_GPS, &real).unwrap();
+        let fantasma = tmp.0.join("fantasma.jpg");
+        let db = Database::in_memory().unwrap();
+        alta(&db, &real, "image");
+        alta(&db, &fantasma, "image");
+
+        backfill_missing_gps(&db);
+
+        assert_eq!(
+            db.images_missing_gps().unwrap(),
+            vec![fantasma.to_string_lossy().to_string()]
+        );
+        assert_eq!(db.geolocated().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn el_relleno_de_gps_deja_pendiente_el_archivo_que_no_se_puede_abrir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = Temp::new("gps-sin-permiso");
+        let bloqueada = tmp.0.join("bloqueada.jpg");
+        std::fs::copy(FIXTURE_GPS, &bloqueada).unwrap();
+        std::fs::set_permissions(&bloqueada, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Como root (o con CAP_DAC_OVERRIDE) el permiso no impide abrirlo: sin un
+        // fallo de apertura real la prueba no dice nada, así que se saltea.
+        if std::fs::File::open(&bloqueada).is_ok() {
+            return;
+        }
+        let db = Database::in_memory().unwrap();
+        alta(&db, &bloqueada, "image");
+
+        backfill_missing_gps(&db);
+
+        // No se pudo abrir: no es «sin GPS», queda pendiente para reintentar.
+        assert_eq!(
+            db.images_missing_gps().unwrap(),
+            vec![bloqueada.to_string_lossy().to_string()]
+        );
+        // Y lo que no cambia con el permiso: al devolvérselo se completa.
+        std::fs::set_permissions(&bloqueada, std::fs::Permissions::from_mode(0o644)).unwrap();
+        backfill_missing_gps(&db);
+        assert!(db.images_missing_gps().unwrap().is_empty());
+        assert_eq!(db.geolocated().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn el_relleno_de_gps_ignora_los_videos() {
+        let tmp = Temp::new("gps-video");
+        let video = tmp.0.join("clip.mp4");
+        std::fs::copy(FIXTURE_GPS, &video).unwrap();
+        let db = Database::in_memory().unwrap();
+        alta(&db, &video, "video");
+
+        backfill_missing_gps(&db);
+
+        assert!(db.geolocated().unwrap().is_empty());
     }
 }

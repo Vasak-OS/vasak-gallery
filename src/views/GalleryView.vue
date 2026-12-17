@@ -113,6 +113,7 @@ function onTimelineJump(key: string) {
         <ActionButton variant="secondary" icon="image-x-generic" :label="t('views.gallery.filterImages')" @click="gridRef?.filterByType('image')" />
         <ActionButton variant="secondary" icon="video-x-generic" :label="t('views.gallery.filterVideos')" @click="gridRef?.filterByType('video')" />
         <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
+        <ActionButton variant="secondary" icon="mark-location" :label="t('views.gallery.map')" @click="router.push({ name: 'map' })" />
         <ActionButton
           class="@min-[30rem]/window:hidden"
           variant="secondary"

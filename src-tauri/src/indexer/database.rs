@@ -1,3 +1,4 @@
+use crate::indexer::gps::Coordinates;
 use crate::indexer::phash;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{
@@ -105,6 +106,18 @@ fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
     })
 }
 
+/// Una foto geolocalizada para el mapa: el `MediaItem` completo —así la vista
+/// puede abrirlo en el visor como cualquier otra foto— más sus coordenadas en
+/// grados decimales. El `flatten` deja la latitud y la longitud al lado de los
+/// campos del ítem en el JSON, sin anidar.
+#[derive(Debug, Clone, Serialize)]
+pub struct GeolocatedItem {
+    #[serde(flatten)]
+    pub item: MediaItem,
+    pub lat: f64,
+    pub lon: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaginatedResult {
     pub items: Vec<MediaItem>,
@@ -202,6 +215,20 @@ impl Database {
         if !existing.contains("phash") {
             conn.execute("ALTER TABLE media_items ADD COLUMN phash INTEGER", [])?;
         }
+        // Ubicación GPS de la foto, para el mapa: la latitud y la longitud en
+        // grados decimales con signo (REAL), `NULL` en los videos y en las fotos
+        // sin GPS. `gps_checked` marca que ya se leyó el EXIF de esa imagen —haya
+        // dado ubicación o no—, para que el relleno no vuelva a abrir el archivo
+        // en cada escaneo; es `NULL` hasta que se comprueba.
+        if !existing.contains("lat") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN lat REAL", [])?;
+        }
+        if !existing.contains("lon") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN lon REAL", [])?;
+        }
+        if !existing.contains("gps_checked") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN gps_checked INTEGER", [])?;
+        }
         Ok(())
     }
 
@@ -281,6 +308,20 @@ impl Database {
         Ok(())
     }
 
+    /// Guarda la ubicación GPS de una imagen ya indexada y la marca como
+    /// comprobada. Con `Some` deja la latitud y la longitud; con `None` —la foto
+    /// no tiene GPS o no se pudo leer— las deja en `NULL`, pero igual marca
+    /// `gps_checked`: así el relleno sabe que ya la miró y no vuelve a abrir el
+    /// archivo en el próximo escaneo. No hace nada si la ruta no está indexada.
+    pub fn set_coordinates(&self, path: &str, coords: Option<Coordinates>) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET lat = ?1, lon = ?2, gps_checked = 1 WHERE original_path = ?3",
+            params![coords.map(|c| c.lat), coords.map(|c| c.lon), path],
+        )?;
+        Ok(())
+    }
+
     /// Quita una fila del índice por su ruta. Se usa al mandar un archivo a la
     /// papelera: la foto ya no está donde la apunta el índice, así que su
     /// entrada se va con ella. No toca el archivo en disco (de eso se encarga
@@ -305,6 +346,23 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT original_path FROM media_items \
              WHERE media_type = 'image' AND phash IS NULL",
+        )?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
+    /// Las rutas de las imágenes indexadas cuya ubicación GPS todavía no se
+    /// comprobó: las que se indexaron antes de que existiera la columna, o las
+    /// que el escáner saltó por estar ya en el índice. El relleno les lee el
+    /// EXIF una sola vez con esto y las marca; después quedan comprobadas y no
+    /// vuelven a entrar, tengan GPS o no. Los videos no llevan GPS y no entran.
+    pub fn images_missing_gps(&self) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT original_path FROM media_items \
+             WHERE media_type = 'image' AND gps_checked IS NULL",
         )?;
         let paths = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -360,6 +418,30 @@ impl Database {
             })
             .collect();
         Ok(result)
+    }
+
+    /// Las imágenes del índice que tienen ubicación GPS, para el mapa. Cada una
+    /// viene como un `MediaItem` completo más sus coordenadas, de la más nueva a
+    /// la más vieja, igual que la galería. Las fotos sin GPS y los videos no
+    /// tienen `lat`/`lon` y quedan afuera: el mapa sólo muestra lo geolocalizado.
+    pub fn geolocated(&self) -> SqliteResult<Vec<GeolocatedItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEDIA_COLUMNS}, lat, lon FROM media_items \
+             WHERE lat IS NOT NULL AND lon IS NOT NULL \
+             ORDER BY created_at DESC"
+        ))?;
+        // `row_to_item` lee las columnas 0..=7; la latitud es la 8 y la
+        // longitud la 9.
+        let items = stmt
+            .query_map([], |row| {
+                let item = row_to_item(row)?;
+                let lat: f64 = row.get(8)?;
+                let lon: f64 = row.get(9)?;
+                Ok(GeolocatedItem { item, lat, lon })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
     }
 
     /// Busca sobre el índice con los filtros que traiga `filter`; sin ninguno,
@@ -1322,5 +1404,168 @@ mod tests {
         assert!(db.images_missing_phash().unwrap().is_empty());
         con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 5);
         assert!(db.images_missing_phash().unwrap().is_empty());
+    }
+
+    fn punto(lat: f64, lon: f64) -> Option<Coordinates> {
+        Some(Coordinates { lat, lon })
+    }
+
+    #[test]
+    fn las_coordenadas_guardadas_se_leen_de_vuelta_en_el_mapa() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_coordinates("/a.jpg", punto(-34.6037, -58.3816))
+            .unwrap();
+
+        let mapa = db.geolocated().unwrap();
+        assert_eq!(mapa.len(), 1);
+        assert_eq!(mapa[0].item.original_path, "/a.jpg");
+        assert_eq!(mapa[0].lat, -34.6037);
+        assert_eq!(mapa[0].lon, -58.3816);
+    }
+
+    #[test]
+    fn el_mapa_deja_afuera_las_fotos_sin_coordenadas_y_los_videos() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/con.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/sin.jpg", "image", "2024-01-02 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/nueva.jpg", "image", "2024-01-03 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/video.mp4", "video", "2024-01-04 10:00:00"))
+            .unwrap();
+        db.set_coordinates("/con.jpg", punto(1.0, 2.0)).unwrap();
+        db.set_coordinates("/sin.jpg", None).unwrap();
+
+        let rutas: Vec<String> = db
+            .geolocated()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.item.original_path)
+            .collect();
+        assert_eq!(rutas, vec!["/con.jpg"]);
+    }
+
+    #[test]
+    fn el_mapa_ordena_de_la_foto_mas_nueva_a_la_mas_vieja() {
+        let db = Database::in_memory().unwrap();
+        for (ruta, fecha) in [
+            ("/vieja.jpg", "2020-01-01 10:00:00"),
+            ("/nueva.jpg", "2024-06-01 10:00:00"),
+            ("/media.jpg", "2022-03-01 10:00:00"),
+        ] {
+            db.insert_or_update_media(&item(ruta, "image", fecha))
+                .unwrap();
+            db.set_coordinates(ruta, punto(10.0, 20.0)).unwrap();
+        }
+
+        let rutas: Vec<String> = db
+            .geolocated()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.item.original_path)
+            .collect();
+        assert_eq!(rutas, vec!["/nueva.jpg", "/media.jpg", "/vieja.jpg"]);
+    }
+
+    #[test]
+    fn una_foto_geolocalizada_se_serializa_con_lat_y_lon_al_lado_del_item() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_coordinates("/a.jpg", punto(-1.5, 2.5)).unwrap();
+
+        let json = serde_json::to_value(&db.geolocated().unwrap()[0]).unwrap();
+        assert_eq!(json["lat"], -1.5);
+        assert_eq!(json["lon"], 2.5);
+        assert_eq!(json["original_path"], "/a.jpg");
+    }
+
+    #[test]
+    fn las_imagenes_sin_comprobar_se_listan_y_dejan_de_listarse_al_guardar() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/b.jpg", "image", "2024-01-02 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/video.mp4", "video", "2024-01-03 10:00:00"))
+            .unwrap();
+
+        let mut pendientes = db.images_missing_gps().unwrap();
+        pendientes.sort();
+        assert_eq!(pendientes, vec!["/a.jpg", "/b.jpg"]);
+
+        db.set_coordinates("/a.jpg", punto(1.0, 2.0)).unwrap();
+        // Sin ubicación también cuenta como comprobada.
+        db.set_coordinates("/b.jpg", None).unwrap();
+        assert!(db.images_missing_gps().unwrap().is_empty());
+    }
+
+    #[test]
+    fn guardar_coordenadas_de_una_ruta_desconocida_no_rompe_ni_crea_filas() {
+        let db = Database::in_memory().unwrap();
+        db.set_coordinates("/no-esta.jpg", punto(1.0, 2.0)).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        assert!(db.geolocated().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reindexar_una_foto_no_pierde_su_ubicacion() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_coordinates("/a.jpg", punto(3.0, 4.0)).unwrap();
+
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        assert_eq!(db.geolocated().unwrap().len(), 1);
+        assert!(db.images_missing_gps().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrar_dos_veces_las_columnas_de_gps_no_rompe_ni_borra_la_ubicacion() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_coordinates("/a.jpg", punto(5.0, 6.0)).unwrap();
+        db.init_tables().unwrap();
+        db.init_tables().unwrap();
+        let mapa = db.geolocated().unwrap();
+        assert_eq!(mapa.len(), 1);
+        assert_eq!(mapa[0].lat, 5.0);
+    }
+
+    #[test]
+    fn una_base_vieja_sin_las_columnas_de_gps_se_migra_y_conserva_sus_filas() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja.jpg', '/vieja.thumb', 'image', '2023-01-01 00:00:00', 7);",
+        )
+        .unwrap();
+
+        let db = Database::from_connection(conn).unwrap();
+
+        // La fila vieja sigue, sin ubicación y pendiente de comprobar.
+        assert_eq!(db.count().unwrap(), 1);
+        assert_eq!(db.get_by_path("/vieja.jpg").unwrap().unwrap().file_size, 7);
+        assert!(db.geolocated().unwrap().is_empty());
+        assert_eq!(db.images_missing_gps().unwrap(), vec!["/vieja.jpg"]);
+
+        // Y las columnas nuevas ya se pueden usar.
+        db.set_coordinates("/vieja.jpg", punto(7.0, 8.0)).unwrap();
+        assert_eq!(db.geolocated().unwrap().len(), 1);
     }
 }

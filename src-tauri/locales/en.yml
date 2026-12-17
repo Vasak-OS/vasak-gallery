@@ -25,6 +25,7 @@ views:
     dateFrom: From
     dateTo: To
     duplicates: Duplicates
+    map: Map
   duplicates:
     section: Vasak Gallery
     title: Duplicates
@@ -41,6 +42,13 @@ views:
     confirmTitle: Move to trash?
     confirmBody: '“{0}” will be moved to the trash. You will be able to restore it from there.'
     cancel: Cancel
+  map:
+    section: Vasak Gallery
+    title: Map
+    back: Back to the gallery
+    loading: Loading the map…
+    loadError: 'Could not load the map: {0}'
+    empty: No photos with a location
 
 components:
   contextMenu:

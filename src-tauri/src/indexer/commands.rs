@@ -1,4 +1,4 @@
-use crate::indexer::database::{Database, MediaFilter, MediaItem};
+use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
 use crate::indexer::phash;
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::xmp::{self, normalize_tags};
@@ -177,6 +177,19 @@ pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Las fotos geolocalizadas del índice, para el mapa: cada una con sus
+/// coordenadas en grados decimales. Las fotos sin GPS y los videos no entran.
+#[tauri::command]
+pub fn geolocated_media() -> Result<Vec<GeolocatedItem>, String> {
+    geolocated_media_impl(get_db())
+}
+
+/// La lógica de `geolocated_media`, con la base como parámetro para probarla
+/// sobre una base en memoria sin el singleton global.
+pub fn geolocated_media_impl(db: &Database) -> Result<Vec<GeolocatedItem>, String> {
+    db.geolocated().map_err(|e| format!("Database error: {e}"))
+}
+
 #[tauri::command]
 pub fn clear_cache() -> Result<String, String> {
     let db = get_db();
@@ -330,5 +343,32 @@ mod tests {
         assert!(res.is_err());
         assert!(sigue, "borró un archivo que no está en el índice");
         assert_eq!(db.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn el_comando_del_mapa_devuelve_las_fotos_con_ubicacion_y_deja_afuera_las_otras() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/con.jpg", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/sin.jpg", "2024-01-02 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/sin-comprobar.jpg", "2024-01-03 10:00:00"))
+            .unwrap();
+        db.set_coordinates(
+            "/con.jpg",
+            Some(crate::indexer::gps::Coordinates {
+                lat: -34.6037,
+                lon: -58.3816,
+            }),
+        )
+        .unwrap();
+        db.set_coordinates("/sin.jpg", None).unwrap();
+
+        let mapa = geolocated_media_impl(&db).unwrap();
+
+        assert_eq!(mapa.len(), 1);
+        assert_eq!(mapa[0].item.original_path, "/con.jpg");
+        assert_eq!(mapa[0].lat, -34.6037);
+        assert_eq!(mapa[0].lon, -58.3816);
     }
 }

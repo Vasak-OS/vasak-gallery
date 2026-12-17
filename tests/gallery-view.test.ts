@@ -94,6 +94,7 @@ describe('la cabecera', () => {
 			'image-x-generic',
 			'video-x-generic',
 			'edit-copy',
+			'mark-location',
 			'x-office-calendar',
 		]);
 		expect(wrapper.findComponent(PageHeader).text()).not.toMatch(/[🔄📋🖼🎬]/u);
