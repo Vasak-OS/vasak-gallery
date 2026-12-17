@@ -434,3 +434,70 @@ describe('el padre que reemplaza currentItem con el eco de cada guardado', () =>
 		expect(chipLabels(wrapper)).toEqual(['A', 'B', 'C']);
 	});
 });
+
+describe('los guardados en vuelo se cuentan por foto', () => {
+	test('con un guardado de A en vuelo, la metadata nueva de B sí se muestra', async () => {
+		// Con un contador global, el guardado pendiente de A hacía que el visor
+		// tomara la metadata que llega de B por «eco atrasado» y la ignorara.
+		const a = makeItem(1);
+		const b = makeItem(2, { tags: ['x'] });
+		diferirInvoke('set_tags');
+		const wrapper = await openViewer(a, [a, b]);
+
+		await submitTag('de-a'); // guardado de A queda en vuelo
+		await wrapper.setProps({ currentItem: b });
+		expect(chipLabels(wrapper)).toEqual(['x']);
+
+		// El padre trae a B actualizada (otro objeto, misma foto, otras etiquetas).
+		await wrapper.setProps({ currentItem: { ...b, tags: ['x', 'y'] } });
+
+		expect(chipLabels(wrapper)).toEqual(['x', 'y']);
+	});
+
+	test('con un guardado de A en vuelo, el puntaje y las etiquetas de B se editan y guardan normal', async () => {
+		const a = makeItem(1);
+		const b = makeItem(2);
+		const set = diferirInvoke('set_tags');
+		const wrapper = await openViewer(a, [a, b]);
+
+		await submitTag('de-a');
+		await wrapper.setProps({ currentItem: b });
+		await submitTag('de-b');
+		expect(chipLabels(wrapper)).toEqual(['de-b']);
+
+		// Los guardados salen en orden: primero A, después B.
+		set.resolver(0);
+		await flushPromises();
+		expect(set.llamadas).toBe(2);
+		set.resolver(1);
+		await flushPromises();
+
+		expect(argumentosDe('set_tags')).toEqual([
+			{ path: a.original_path, tags: ['de-a'] },
+			{ path: b.original_path, tags: ['de-b'] },
+		]);
+		expect(chipLabels(wrapper)).toEqual(['de-b']);
+		expect(updates(wrapper).map((u) => [u.id, u.tags])).toEqual([
+			[1, ['de-a']],
+			[2, ['de-b']],
+		]);
+	});
+
+	test('un guardado fallido de B revierte a B aunque A tuviera guardados en vuelo', async () => {
+		const a = makeItem(1);
+		const b = makeItem(2, { tags: ['x'] });
+		const set = diferirInvoke('set_tags');
+		const wrapper = await openViewer(a, [a, b]);
+
+		await submitTag('de-a');
+		await wrapper.setProps({ currentItem: b });
+		await submitTag('de-b');
+		set.resolver(0);
+		await flushPromises();
+		set.rechazar(1);
+		await flushPromises();
+
+		expect(chipLabels(wrapper)).toEqual(['x']);
+	});
+
+});
