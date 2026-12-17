@@ -25,6 +25,7 @@ views:
     dateFrom: Desde
     dateTo: Hasta
     duplicates: Duplicados
+    map: Mapa
   duplicates:
     section: Vasak Gallery
     title: Duplicados
@@ -41,6 +42,13 @@ views:
     confirmTitle: ¿Mandar a la papelera?
     confirmBody: '«{0}» se va a mandar a la papelera. Vas a poder recuperarla desde ahí.'
     cancel: Cancelar
+  map:
+    section: Vasak Gallery
+    title: Mapa
+    back: Volver a la galería
+    loading: Cargando el mapa…
+    loadError: 'No se pudo cargar el mapa: {0}'
+    empty: No hay fotos con ubicación
 
 components:
   contextMenu:

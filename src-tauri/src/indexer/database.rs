@@ -1,3 +1,4 @@
+use crate::indexer::gps::Coordinates;
 use crate::indexer::phash;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{
@@ -105,6 +106,18 @@ fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
     })
 }
 
+/// Una foto geolocalizada para el mapa: el `MediaItem` completo —así la vista
+/// puede abrirlo en el visor como cualquier otra foto— más sus coordenadas en
+/// grados decimales. El `flatten` deja la latitud y la longitud al lado de los
+/// campos del ítem en el JSON, sin anidar.
+#[derive(Debug, Clone, Serialize)]
+pub struct GeolocatedItem {
+    #[serde(flatten)]
+    pub item: MediaItem,
+    pub lat: f64,
+    pub lon: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaginatedResult {
     pub items: Vec<MediaItem>,
@@ -202,6 +215,20 @@ impl Database {
         if !existing.contains("phash") {
             conn.execute("ALTER TABLE media_items ADD COLUMN phash INTEGER", [])?;
         }
+        // Ubicación GPS de la foto, para el mapa: la latitud y la longitud en
+        // grados decimales con signo (REAL), `NULL` en los videos y en las fotos
+        // sin GPS. `gps_checked` marca que ya se leyó el EXIF de esa imagen —haya
+        // dado ubicación o no—, para que el relleno no vuelva a abrir el archivo
+        // en cada escaneo; es `NULL` hasta que se comprueba.
+        if !existing.contains("lat") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN lat REAL", [])?;
+        }
+        if !existing.contains("lon") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN lon REAL", [])?;
+        }
+        if !existing.contains("gps_checked") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN gps_checked INTEGER", [])?;
+        }
         Ok(())
     }
 
@@ -281,6 +308,20 @@ impl Database {
         Ok(())
     }
 
+    /// Guarda la ubicación GPS de una imagen ya indexada y la marca como
+    /// comprobada. Con `Some` deja la latitud y la longitud; con `None` —la foto
+    /// no tiene GPS o no se pudo leer— las deja en `NULL`, pero igual marca
+    /// `gps_checked`: así el relleno sabe que ya la miró y no vuelve a abrir el
+    /// archivo en el próximo escaneo. No hace nada si la ruta no está indexada.
+    pub fn set_coordinates(&self, path: &str, coords: Option<Coordinates>) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET lat = ?1, lon = ?2, gps_checked = 1 WHERE original_path = ?3",
+            params![coords.map(|c| c.lat), coords.map(|c| c.lon), path],
+        )?;
+        Ok(())
+    }
+
     /// Quita una fila del índice por su ruta. Se usa al mandar un archivo a la
     /// papelera: la foto ya no está donde la apunta el índice, así que su
     /// entrada se va con ella. No toca el archivo en disco (de eso se encarga
@@ -305,6 +346,23 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT original_path FROM media_items \
              WHERE media_type = 'image' AND phash IS NULL",
+        )?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
+    /// Las rutas de las imágenes indexadas cuya ubicación GPS todavía no se
+    /// comprobó: las que se indexaron antes de que existiera la columna, o las
+    /// que el escáner saltó por estar ya en el índice. El relleno les lee el
+    /// EXIF una sola vez con esto y las marca; después quedan comprobadas y no
+    /// vuelven a entrar, tengan GPS o no. Los videos no llevan GPS y no entran.
+    pub fn images_missing_gps(&self) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT original_path FROM media_items \
+             WHERE media_type = 'image' AND gps_checked IS NULL",
         )?;
         let paths = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -360,6 +418,30 @@ impl Database {
             })
             .collect();
         Ok(result)
+    }
+
+    /// Las imágenes del índice que tienen ubicación GPS, para el mapa. Cada una
+    /// viene como un `MediaItem` completo más sus coordenadas, de la más nueva a
+    /// la más vieja, igual que la galería. Las fotos sin GPS y los videos no
+    /// tienen `lat`/`lon` y quedan afuera: el mapa sólo muestra lo geolocalizado.
+    pub fn geolocated(&self) -> SqliteResult<Vec<GeolocatedItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEDIA_COLUMNS}, lat, lon FROM media_items \
+             WHERE lat IS NOT NULL AND lon IS NOT NULL \
+             ORDER BY created_at DESC"
+        ))?;
+        // `row_to_item` lee las columnas 0..=7; la latitud es la 8 y la
+        // longitud la 9.
+        let items = stmt
+            .query_map([], |row| {
+                let item = row_to_item(row)?;
+                let lat: f64 = row.get(8)?;
+                let lon: f64 = row.get(9)?;
+                Ok(GeolocatedItem { item, lat, lon })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
     }
 
     /// Busca sobre el índice con los filtros que traiga `filter`; sin ninguno,

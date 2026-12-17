@@ -1,4 +1,5 @@
 use crate::indexer::database::{Database, MediaItem};
+use crate::indexer::gps::{self, Coordinates};
 use crate::indexer::phash::is_reliable;
 use crate::indexer::thumbnail::{
     generate_image_thumbnail, generate_image_thumbnail_in, generate_video_thumbnail, is_image,
@@ -69,11 +70,8 @@ fn normalize_exif_datetime(value: &str) -> Option<String> {
     Some(format!("{date} {time}"))
 }
 
-/// Read the capture date from an image's EXIF metadata.
-fn read_exif_datetime(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+/// Read the capture date from a parsed EXIF.
+fn exif_datetime(exif: &exif::Exif) -> Option<String> {
     for tag in [
         exif::Tag::DateTimeOriginal,
         exif::Tag::DateTimeDigitized,
@@ -88,16 +86,25 @@ fn read_exif_datetime(path: &Path) -> Option<String> {
     None
 }
 
-/// Capture date used for the timeline: the EXIF original date for images (so
-/// downloaded/copied photos keep their real date), falling back to the file
-/// mtime; videos use the mtime.
-fn capture_datetime(path: &Path, media_type: &str) -> String {
-    if media_type == "image" {
-        if let Some(dt) = read_exif_datetime(path) {
-            return dt;
-        }
-    }
-    mtime_datetime(path)
+/// Lee de una sola pasada por el EXIF de una imagen lo que la galería saca de
+/// ahí: la fecha de captura y la ubicación GPS. Abrir el contenedor una vez
+/// evita recorrer el archivo dos veces. Cualquiera de las dos puede faltar
+/// (`None`) sin que eso sea un error.
+fn read_image_exif(path: &Path) -> (Option<String>, Option<Coordinates>) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+        return (None, None);
+    };
+    (exif_datetime(&exif), gps::read_coordinates(&exif))
+}
+
+/// Capture date used for the timeline: the EXIF date (so downloaded/copied
+/// photos keep their real date), falling back to the file mtime.
+fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
+    exif_datetime.unwrap_or_else(|| mtime_datetime(path))
 }
 
 pub async fn scan_media_directories(
@@ -165,6 +172,13 @@ pub async fn scan_media_directories(
         match thumbnail_result {
             Ok((thumbnail_path, phash)) => {
                 let file_size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+                // De las imágenes se lee el EXIF una sola vez: de ahí salen la
+                // fecha de captura y la ubicación GPS. Los videos no llevan EXIF.
+                let (exif_dt, coords) = if *media_type == "image" {
+                    read_image_exif(path)
+                } else {
+                    (None, None)
+                };
                 // El puntaje y los tags viajan en el sidecar XMP junto a la foto;
                 // al indexar una imagen se recuperan de ahí (los videos no llevan).
                 let (rating, tags) = if *media_type == "image" {
@@ -180,7 +194,7 @@ pub async fn scan_media_directories(
                     original_path: path.to_string_lossy().to_string(),
                     thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
                     media_type: media_type.to_string(),
-                    created_at: capture_datetime(path, media_type),
+                    created_at: capture_datetime(exif_dt, path),
                     file_size,
                     rating,
                     tags,
@@ -188,16 +202,27 @@ pub async fn scan_media_directories(
                 if let Err(e) = db.insert_or_update_media(&item) {
                     info!("Error inserting media item: {}", e);
                     errors.fetch_add(1, Ordering::Relaxed);
-                } else if let Some(ph) = phash {
-                    // El hash va en un UPDATE aparte, después del alta: la fila
-                    // ya existe por la ruta y así no hay que meterlo en el upsert
-                    // (que concilia puntaje y tags del sidecar). Un fallo acá
-                    // sólo deja la imagen sin agrupar por duplicados, no rompe el
-                    // escaneo. No se guarda el hash de una imagen casi plana: no
-                    // sirve para agrupar y junta cosas que no tienen relación.
-                    if is_reliable(ph) {
-                        if let Err(e) = db.set_phash(&item.original_path, ph) {
-                            info!("Error saving perceptual hash: {}", e);
+                } else {
+                    // La ubicación va en un UPDATE aparte, después del alta (la
+                    // fila ya existe por la ruta). Se guarda para toda imagen
+                    // —con coordenadas o sin ellas—, lo que de paso la marca
+                    // como comprobada para que el relleno no la vuelva a leer.
+                    if *media_type == "image" {
+                        if let Err(e) = db.set_coordinates(&item.original_path, coords) {
+                            info!("Error saving GPS coordinates: {}", e);
+                        }
+                    }
+                    // El hash también va en un UPDATE aparte: así no hay que
+                    // meterlo en el upsert (que concilia puntaje y tags del
+                    // sidecar). Un fallo acá sólo deja la imagen sin agrupar por
+                    // duplicados, no rompe el escaneo. No se guarda el hash de una
+                    // imagen casi plana: no sirve para agrupar y junta cosas que
+                    // no tienen relación.
+                    if let Some(ph) = phash {
+                        if is_reliable(ph) {
+                            if let Err(e) = db.set_phash(&item.original_path, ph) {
+                                info!("Error saving perceptual hash: {}", e);
+                            }
                         }
                     }
                 }
@@ -228,6 +253,11 @@ pub async fn scan_media_directories(
     if let Ok(thumbnails_dir) = crate::indexer::thumbnail::get_thumbnails_dir() {
         backfill_missing_phash(db, &thumbnails_dir);
     }
+
+    // Lo mismo con la ubicación GPS: las imágenes que ya estaban en el índice no
+    // pasaron por la lectura del EXIF, así que se les lee ahora, una vez, para
+    // que el mapa valga también sobre una biblioteca ya armada.
+    backfill_missing_gps(db);
 
     Ok(ScanProgress {
         total_found: total,
@@ -260,6 +290,30 @@ pub fn backfill_missing_phash(db: &Database, thumbnails_dir: &Path) {
                 let _ = db.set_phash(&path, fp.phash);
             }
         }
+    }
+}
+
+/// Les lee la ubicación GPS a las imágenes indexadas que todavía no se
+/// comprobaron (bibliotecas anteriores a las columnas de GPS, o rutas que el
+/// escáner salteó por estar ya indexadas). Se hace una sola vez: después quedan
+/// marcadas —con coordenadas o sin ellas— y no vuelven a entrar. Una imagen cuyo
+/// original ya no está se saltea, para no marcarla comprobada si el archivo sólo
+/// está temporalmente fuera de alcance; volverá a intentarse en el próximo
+/// escaneo.
+pub fn backfill_missing_gps(db: &Database) {
+    let missing = match db.images_missing_gps() {
+        Ok(paths) => paths,
+        Err(e) => {
+            info!("No se pudieron leer las imágenes sin ubicación: {}", e);
+            return;
+        }
+    };
+    for path in missing {
+        if !Path::new(&path).exists() {
+            continue;
+        }
+        let (_, coords) = read_image_exif(Path::new(&path));
+        let _ = db.set_coordinates(&path, coords);
     }
 }
 

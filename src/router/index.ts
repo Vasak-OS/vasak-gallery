@@ -17,6 +17,11 @@ export const router = createRouter({
 					name: 'duplicates',
 					component: () => import('@/views/DuplicatesView.vue'),
 				},
+				{
+					path: 'map',
+					name: 'map',
+					component: () => import('@/views/MapView.vue'),
+				},
 			],
 		},
 		{

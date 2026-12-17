@@ -1,4 +1,4 @@
-use crate::indexer::database::{Database, MediaFilter, MediaItem};
+use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
 use crate::indexer::phash;
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::xmp::{self, normalize_tags};
@@ -175,6 +175,15 @@ pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
     db.remove_by_path(path)
         .map_err(|e| format!("Database error: {e}"))?;
     Ok(())
+}
+
+/// Las fotos geolocalizadas del índice, para el mapa: cada una con sus
+/// coordenadas en grados decimales. Las fotos sin GPS y los videos no entran.
+#[tauri::command]
+pub fn geolocated_media() -> Result<Vec<GeolocatedItem>, String> {
+    get_db()
+        .geolocated()
+        .map_err(|e| format!("Database error: {e}"))
 }
 
 #[tauri::command]
