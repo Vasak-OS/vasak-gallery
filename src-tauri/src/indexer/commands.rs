@@ -86,19 +86,37 @@ fn commit_sidecar_edit(
     xmp::write_sidecar_atomic(image_path, &new_xml)
         .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
 
-    if let Err(e) = cache_update() {
+    if let Err(cache_err) = cache_update() {
         // La cache falló: se restaura el sidecar para no dejar el par
         // desincronizado. (El próximo escaneo también reconcilia desde el
         // sidecar, pero revertir cierra la ventana de inmediato.)
-        match previous {
-            Some(xml) => {
-                let _ = xmp::write_sidecar_atomic(image_path, &xml);
-            }
-            None => {
-                let _ = std::fs::remove_file(xmp::sidecar_path(image_path));
-            }
-        }
-        return Err(e);
+        //
+        // Carrera conocida, acotada y diferida: un escaneo de fondo que alcanzó a
+        // leer el sidecar nuevo entre la escritura y esta reversión puede dejar en
+        // la cache el valor que el usuario no llegó a confirmar; si no había
+        // sidecar previo, un sidecar ausente ya no dispara reconciliación y el
+        // valor persiste. Cerrarlo bien pide serializar escaneo y guardado (o un
+        // contador de generación), que excede el alcance de este PR. El disparador
+        // es rarísimo (la cache SQLite tiene que fallar justo con un escaneo en
+        // curso leyendo esa foto en la ventana sub-milisegundo) y el daño es un
+        // valor que el usuario quiso poner. Queda anotado para un follow-up.
+        let rollback = match previous {
+            Some(xml) => xmp::write_sidecar_atomic(image_path, &xml),
+            None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
+                // Que ya no esté es el resultado buscado.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        return match rollback {
+            Ok(()) => Err(cache_err),
+            // Falló la cache y además la reversión: el sidecar quedó con el valor
+            // nuevo y la cache con el viejo. Se reporta junto, para que no pase por
+            // un fallo limpio que dejó todo como estaba.
+            Err(rollback_err) => Err(format!(
+                "{cache_err}; además no se pudo revertir el sidecar: {rollback_err}"
+            )),
+        };
     }
     Ok(())
 }
@@ -557,5 +575,68 @@ mod tests {
 
         assert!(r.unwrap_err().contains("No se pudo escribir el sidecar"));
         assert!(!llamado);
+    }
+
+    #[test]
+    fn con_la_reversion_ok_se_devuelve_el_error_de_la_cache_tal_cual() {
+        let dir = DirTemporal::nuevo("sin-prefijo");
+        let img = dir.imagen();
+        std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || Err("boom".into()));
+
+        assert_eq!(r, Err("boom".to_string()));
+    }
+
+    #[test]
+    fn si_falla_la_cache_y_tambien_la_reversion_se_reportan_los_dos_errores() {
+        let dir = DirTemporal::nuevo("doble-fallo");
+        let img = dir.imagen();
+        let sidecar = xmp::sidecar_path(&img);
+        std::fs::write(&sidecar, PREVIO).unwrap();
+
+        // El cierre deja un directorio donde estaba el sidecar: el `rename` de
+        // la reversión sobre un directorio falla de forma determinista.
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            std::fs::remove_file(&sidecar).unwrap();
+            std::fs::create_dir(&sidecar).unwrap();
+            Err("boom".into())
+        });
+
+        let e = r.unwrap_err();
+        assert!(e.starts_with("boom"), "{e}");
+        assert!(e.contains("además no se pudo revertir el sidecar"), "{e}");
+    }
+
+    #[test]
+    fn si_falla_la_cache_y_no_se_puede_borrar_el_sidecar_creado_se_reportan_los_dos() {
+        let dir = DirTemporal::nuevo("doble-fallo-borrado");
+        let img = dir.imagen();
+        let sidecar = xmp::sidecar_path(&img);
+
+        // Sin sidecar previo: el cierre cambia el archivo recién creado por un
+        // directorio, y `remove_file` sobre un directorio falla (no es NotFound).
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            std::fs::remove_file(&sidecar).unwrap();
+            std::fs::create_dir(&sidecar).unwrap();
+            Err("boom".into())
+        });
+
+        let e = r.unwrap_err();
+        assert!(e.contains("además no se pudo revertir el sidecar"), "{e}");
+    }
+
+    #[test]
+    fn si_la_cache_falla_y_el_sidecar_ya_no_esta_no_cuenta_como_fallo_de_reversion() {
+        let dir = DirTemporal::nuevo("ya-borrado");
+        let img = dir.imagen();
+        let sidecar = xmp::sidecar_path(&img);
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            std::fs::remove_file(&sidecar).unwrap();
+            Err("boom".into())
+        });
+
+        assert_eq!(r, Err("boom".to_string()));
     }
 }

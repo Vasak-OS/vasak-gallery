@@ -13,7 +13,6 @@ use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
 use quick_xml::{NsReader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -157,6 +156,19 @@ pub fn normalize_tags(tags: Vec<String>) -> Vec<String> {
 /// como para `lr:hierarchicalSubject`. El texto de cada tag se escapa.
 fn bag_block(element: &str, items: &[String]) -> String {
     let mut s = format!("   <{element}>\n    <rdf:Bag>\n");
+    for item in items {
+        s.push_str(&format!("     <rdf:li>{}</rdf:li>\n", escape(item)));
+    }
+    s.push_str(&format!("    </rdf:Bag>\n   </{element}>\n"));
+    s
+}
+
+/// Como [`bag_block`], pero declara `ns_attrs` en el elemento contenedor. El
+/// editor que preserva el árbol lo usa para que la propiedad inyectada lleve sus
+/// namespaces canónicos consigo, sin depender de cómo el `Description` destino
+/// ligue los prefijos.
+fn bag_block_ns(element: &str, ns_attrs: &str, items: &[String]) -> String {
+    let mut s = format!("   <{element} {ns_attrs}>\n    <rdf:Bag>\n");
     for item in items {
         s.push_str(&format!("     <rdf:li>{}</rdf:li>\n", escape(item)));
     }
@@ -469,12 +481,6 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
         SidecarEdit::Rating(_) => (true, false),
         SidecarEdit::Tags(_) => (false, true),
     };
-    // Los prefijos que la propiedad inyectada necesita declarados en el
-    // `rdf:Description`; se agregan sólo si no están ya.
-    let needed: &[(&str, &str)] = match edit {
-        SidecarEdit::Rating(_) => &[("xmp", NS_XMP)],
-        SidecarEdit::Tags(_) => &[("rdf", NS_RDF), ("dc", NS_DC), ("lr", NS_LR)],
-    };
 
     let mut reader = NsReader::from_str(existing);
     let mut writer = Writer::new(Vec::new());
@@ -482,12 +488,19 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
     // Profundidad dentro de un subárbol que se está descartando (la propiedad
     // vieja): >0 mientras no se cierre.
     let mut skip_depth: usize = 0;
+    // Balance de elementos abiertos en el input. quick-xml 0.42 no marca un
+    // elemento sin cerrar al llegar a EOF (sólo los cierres de más o mal
+    // apareados), así que se lleva la cuenta a mano: si al terminar quedó algo
+    // abierto, el documento estaba truncado y se regenera en vez de escribir un
+    // XMP incompleto como si fuera una edición exitosa.
+    let mut open_depth: i64 = 0;
 
     loop {
         let event = reader.read_event().ok()?;
         match event {
             Event::Eof => break,
             Event::Start(e) => {
+                open_depth += 1;
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;
@@ -497,17 +510,23 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     skip_depth = 1;
                     continue;
                 }
-                if !injected && kind == Prop::Description {
-                    let start =
-                        rewrite_description_start(reader.resolver(), &e, replace_rating, needed);
+                if kind == Prop::Description {
+                    // Todo `rdf:Description` se reescribe para sacarle el atributo
+                    // `xmp:Rating` canónico (si se edita el puntaje): si no, un
+                    // puntaje en un segundo Description sobreviviría a `Rating(None)`
+                    // y el reindex lo restauraría. La inyección va sólo en el primero.
+                    let start = rewrite_description_start(reader.resolver(), &e, replace_rating);
                     writer.write_event(Event::Start(start)).ok()?;
-                    write_injected(&mut writer, edit);
-                    injected = true;
+                    if !injected {
+                        write_injected(&mut writer, edit);
+                        injected = true;
+                    }
                     continue;
                 }
                 writer.write_event(Event::Start(e)).ok()?;
             }
             Event::Empty(e) => {
+                // Un elemento vacío abre y cierra: no cambia `open_depth`.
                 if skip_depth > 0 {
                     continue;
                 }
@@ -515,19 +534,23 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                 if is_replaced(kind, replace_rating, replace_tags) {
                     continue;
                 }
-                if !injected && kind == Prop::Description {
-                    let start =
-                        rewrite_description_start(reader.resolver(), &e, replace_rating, needed);
-                    let end = start.to_end().into_owned();
-                    writer.write_event(Event::Start(start)).ok()?;
-                    write_injected(&mut writer, edit);
-                    writer.write_event(Event::End(end)).ok()?;
-                    injected = true;
+                if kind == Prop::Description {
+                    let start = rewrite_description_start(reader.resolver(), &e, replace_rating);
+                    if !injected {
+                        let end = start.to_end().into_owned();
+                        writer.write_event(Event::Start(start)).ok()?;
+                        write_injected(&mut writer, edit);
+                        writer.write_event(Event::End(end)).ok()?;
+                        injected = true;
+                    } else {
+                        writer.write_event(Event::Empty(start)).ok()?;
+                    }
                     continue;
                 }
                 writer.write_event(Event::Empty(e)).ok()?;
             }
             Event::End(e) => {
+                open_depth -= 1;
                 if skip_depth > 0 {
                     skip_depth -= 1;
                     continue;
@@ -543,8 +566,9 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
         }
     }
 
-    // Sin un `rdf:Description` no hubo dónde insertar: que regenere.
-    if !injected {
+    // Sin un `rdf:Description` donde insertar, o con elementos sin cerrar al
+    // llegar a EOF, se regenera en vez de preservar un árbol incompleto.
+    if !injected || open_depth != 0 {
         return None;
     }
     String::from_utf8(writer.into_inner()).ok()
@@ -558,25 +582,23 @@ fn is_replaced(kind: Prop, replace_rating: bool, replace_tags: bool) -> bool {
 }
 
 /// Reescribe el `<rdf:Description ...>` de apertura: saca el atributo
-/// `xmp:Rating` si se edita el puntaje (para no dejar dos), reescribe el resto de
-/// los atributos tal cual, y asegura que estén declarados los prefijos que la
-/// propiedad inyectada necesita (sin duplicar los que ya estén).
+/// `xmp:Rating` canónico si se edita el puntaje (para no dejar dos) y reescribe
+/// el resto de los atributos tal cual.
+///
+/// No toca las declaraciones de namespace: la propiedad inyectada se declara sus
+/// propios prefijos canónicos ([`write_injected`]), así que no importa a qué URI
+/// ligue este `Description` los prefijos `xmp`/`dc`/`lr`.
 fn rewrite_description_start(
     resolver: &NamespaceResolver,
     e: &BytesStart,
     drop_rating_attr: bool,
-    needed: &[(&str, &str)],
 ) -> BytesStart<'static> {
     let name = e.name();
     let mut out = BytesStart::new(name.as_ref().to_string());
-    let mut declared: HashSet<String> = HashSet::new();
 
     for attr in e.attributes().flatten() {
         let key = attr.key;
         let key_str = key.as_ref();
-        if let Some(prefix) = key_str.strip_prefix("xmlns:") {
-            declared.insert(prefix.to_string());
-        }
         if drop_rating_attr {
             let (res, local) = resolver.resolve_attribute(key);
             if prop_matches(&res, local.as_ref(), NS_XMP, "Rating") {
@@ -592,31 +614,32 @@ fn rewrite_description_start(
             .unwrap_or_else(|_| attr.value.clone().into_owned());
         out.push_attribute((key_str, value.as_str()));
     }
-
-    for (prefix, uri) in needed {
-        if !declared.contains(*prefix) {
-            out.push_attribute((format!("xmlns:{prefix}").as_str(), *uri));
-        }
-    }
     out
 }
 
-/// Inyecta, como primeros hijos del `rdf:Description`, la propiedad nueva. Son
-/// fragmentos ya bien formados (el texto va escapado por `bag_block`/`escape`),
-/// así que se escriben crudos en el buffer del `Writer`.
+/// Inyecta, como primeros hijos del `rdf:Description`, la propiedad nueva. Cada
+/// elemento inyectado **declara sus propios namespaces canónicos**: así, aunque
+/// el `Description` destino ligue `xmp`/`dc`/`lr`/`rdf` a otra URI, la propiedad
+/// resuelve a la canónica y un lector por URI la reconoce (si no, el puntaje o
+/// los tags se perderían en la próxima lectura). Son fragmentos ya bien formados
+/// (el texto va escapado por `escape`), así que se escriben crudos en el buffer.
 fn write_injected(writer: &mut Writer<Vec<u8>>, edit: &SidecarEdit) {
     let out = writer.get_mut();
     out.push(b'\n');
     match edit {
         SidecarEdit::Rating(Some(rating)) => {
             let rating = (*rating).min(5);
-            out.extend_from_slice(format!("   <xmp:Rating>{rating}</xmp:Rating>\n").as_bytes());
+            out.extend_from_slice(
+                format!("   <xmp:Rating xmlns:xmp=\"{NS_XMP}\">{rating}</xmp:Rating>\n").as_bytes(),
+            );
         }
         // Quitar el puntaje: no se inyecta nada (el viejo ya se descartó).
         SidecarEdit::Rating(None) => {}
         SidecarEdit::Tags(tags) if !tags.is_empty() => {
-            out.extend_from_slice(bag_block("dc:subject", tags).as_bytes());
-            out.extend_from_slice(bag_block("lr:hierarchicalSubject", tags).as_bytes());
+            let dc_ns = format!("xmlns:dc=\"{NS_DC}\" xmlns:rdf=\"{NS_RDF}\"");
+            let lr_ns = format!("xmlns:lr=\"{NS_LR}\" xmlns:rdf=\"{NS_RDF}\"");
+            out.extend_from_slice(bag_block_ns("dc:subject", &dc_ns, tags).as_bytes());
+            out.extend_from_slice(bag_block_ns("lr:hierarchicalSubject", &lr_ns, tags).as_bytes());
         }
         // Quitar las etiquetas: no se inyecta nada.
         SidecarEdit::Tags(_) => {}
@@ -1374,7 +1397,7 @@ mod tests {
         assert_eq!(m.rating, Some(5));
         assert_eq!(m.tags, tags(&["B", "C"]));
         assert_conserva_lo_ajeno(&cuatro);
-        assert_eq!(cuatro.matches("<dc:subject>").count(), 1, "{cuatro}");
+        assert_eq!(cuatro.matches("<dc:subject ").count(), 1, "{cuatro}");
     }
 
     #[test]
@@ -1450,7 +1473,7 @@ mod tests {
             r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:o="urn:other"><o:A>1</o:A></rdf:Description><rdf:Description xmlns:o="urn:other"><o:B>2</o:B></rdf:Description></rdf:RDF>"#
         );
         let xml = update_xmp(&base, &SidecarEdit::Rating(Some(3)));
-        assert_eq!(xml.matches("<xmp:Rating>").count(), 1, "{xml}");
+        assert_eq!(xml.matches("<xmp:Rating ").count(), 1, "{xml}");
         assert!(xml.contains("<o:A>1</o:A>") && xml.contains("<o:B>2</o:B>"));
     }
 
@@ -1516,5 +1539,86 @@ mod tests {
         let dir = Temporal::nuevo("atomico-sin-dir");
         let img = dir.0.join("no-existe").join("a.jpg");
         assert!(write_sidecar_atomic(&img, "<x/>").is_err());
+    }
+
+    // ── la propiedad inyectada declara su namespace canónico ──────────────────
+
+    #[test]
+    fn el_puntaje_inyectado_se_lee_aunque_el_description_ligue_xmp_a_otra_uri() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="urn:mal" xmlns:o="urn:other"><o:Dato>cara</o:Dato></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(4)));
+        assert_eq!(parse_xmp(&xml).rating, Some(4), "{xml}");
+        assert!(xml.contains("<o:Dato>cara</o:Dato>"), "{xml}");
+    }
+
+    #[test]
+    fn las_etiquetas_inyectadas_se_leen_aunque_el_description_ligue_dc_y_lr_a_otra_uri() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:dc="urn:mal" xmlns:lr="urn:mal2" xmlns:o="urn:other"><o:Dato>cara</o:Dato></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Tags(tags(&["T"])));
+        assert_eq!(parse_xmp(&xml).tags, tags(&["T"]), "{xml}");
+        // Cada propiedad declara su namespace: no depende del `rdf:Description`.
+        assert!(xml.contains("<dc:subject xmlns:dc="), "{xml}");
+        assert!(xml.contains("<lr:hierarchicalSubject xmlns:lr="), "{xml}");
+        assert!(xml.contains("<o:Dato>cara</o:Dato>"), "{xml}");
+    }
+
+    // ── quitar el puntaje alcanza a todos los rdf:Description ─────────────────
+
+    #[test]
+    fn quitar_el_puntaje_saca_el_atributo_de_un_segundo_description() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:o="urn:other"><o:A>1</o:A></rdf:Description><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(None));
+        assert_eq!(parse_xmp(&xml).rating, None, "{xml}");
+        assert!(xml.contains("<o:A>1</o:A>"), "{xml}");
+    }
+
+    #[test]
+    fn quitar_el_puntaje_saca_el_elemento_hijo_de_un_segundo_description() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"/><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:Rating>2</xmp:Rating></rdf:Description></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(None));
+        assert_eq!(parse_xmp(&xml).rating, None, "{xml}");
+    }
+
+    #[test]
+    fn fijar_el_puntaje_no_deja_el_viejo_en_un_segundo_description() {
+        let base = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"/><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF>"#
+        );
+        let xml = update_xmp(&base, &SidecarEdit::Rating(Some(5)));
+        assert_eq!(parse_xmp(&xml).rating, Some(5), "{xml}");
+        assert!(!xml.contains(r#"xmp:Rating="2""#), "{xml}");
+    }
+
+    // ── un documento truncado no se reescribe a medias ────────────────────────
+
+    #[test]
+    fn un_description_sin_cerrar_se_regenera_en_vez_de_escribir_xml_incompleto() {
+        let truncado = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:o="urn:other"><o:A>1</o:A>"#
+        );
+        let xml = update_xmp(&truncado, &SidecarEdit::Rating(Some(3)));
+        // quick-xml no marca como error un elemento sin cerrar al llegar a EOF:
+        // se balancean a mano las aperturas y los cierres.
+        let mut reader = quick_xml::NsReader::from_str(&xml);
+        let mut profundidad = 0i64;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => break,
+                Ok(Event::Start(_)) => profundidad += 1,
+                Ok(Event::End(_)) => profundidad -= 1,
+                Ok(_) => {}
+                Err(e) => panic!("XML mal formado: {e}\n{xml}"),
+            }
+        }
+        assert_eq!(profundidad, 0, "quedaron elementos sin cerrar:\n{xml}");
+        assert_eq!(parse_xmp(&xml).rating, Some(3), "{xml}");
     }
 }

@@ -483,21 +483,27 @@ describe('los guardados en vuelo se cuentan por foto', () => {
 		]);
 	});
 
-	test('un guardado fallido de B revierte a B aunque A tuviera guardados en vuelo', async () => {
+	test('la metadata nueva de B se muestra mientras A todavía tiene un guardado pendiente en la cola', async () => {
+		// Garantiza el contador por foto: con dos guardados de A en cola, aun
+		// después de que baja el primero queda uno de A pendiente, y eso no debe
+		// frenar la actualización de B. (Con la cola serial, B no puede fallar
+		// con un guardado de A aún pendiente: esto es lo observable que distingue
+		// «por foto» de «global».)
 		const a = makeItem(1);
 		const b = makeItem(2, { tags: ['x'] });
 		const set = diferirInvoke('set_tags');
 		const wrapper = await openViewer(a, [a, b]);
 
-		await submitTag('de-a');
+		await submitTag('a1');
+		await submitTag('a2');
 		await wrapper.setProps({ currentItem: b });
-		await submitTag('de-b');
-		set.resolver(0);
-		await flushPromises();
-		set.rechazar(1);
-		await flushPromises();
 
-		expect(chipLabels(wrapper)).toEqual(['x']);
+		set.resolver(0); // baja el primero de A; el segundo sigue pendiente
+		await flushPromises();
+		expect(set.llamadas).toBe(2);
+
+		await wrapper.setProps({ currentItem: { ...b, tags: ['x', 'y'] } });
+
+		expect(chipLabels(wrapper)).toEqual(['x', 'y']);
 	});
-
 });
