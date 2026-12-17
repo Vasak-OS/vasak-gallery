@@ -474,4 +474,59 @@ mod tests {
 
         assert_eq!(db.images_missing_phash().unwrap().len(), 1);
     }
+
+    const FIXTURE_GPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gps-sample.jpg");
+
+    #[test]
+    fn el_relleno_de_gps_completa_la_ubicacion_de_las_imagenes_ya_indexadas() {
+        let tmp = Temp::new("gps-relleno");
+        let con_gps = tmp.0.join("con-gps.jpg");
+        std::fs::copy(FIXTURE_GPS, &con_gps).unwrap();
+        let sin_gps = guardar(&tmp.0, "sin-gps.png", false, 0.0);
+        let db = Database::in_memory().unwrap();
+        alta(&db, &con_gps, "image");
+        alta(&db, &sin_gps, "image");
+
+        backfill_missing_gps(&db);
+
+        let mapa = db.geolocated().unwrap();
+        assert_eq!(mapa.len(), 1);
+        assert_eq!(mapa[0].item.original_path, con_gps.to_string_lossy());
+        assert!((mapa[0].lat - -34.6037).abs() < 1e-4);
+        assert!((mapa[0].lon - -58.3816).abs() < 1e-4);
+        // Las dos quedaron comprobadas: la que no tiene GPS no se vuelve a abrir.
+        assert!(db.images_missing_gps().unwrap().is_empty());
+    }
+
+    #[test]
+    fn el_relleno_de_gps_saltea_el_archivo_que_no_existe_sin_marcarlo() {
+        let tmp = Temp::new("gps-fantasma");
+        let real = tmp.0.join("real.jpg");
+        std::fs::copy(FIXTURE_GPS, &real).unwrap();
+        let fantasma = tmp.0.join("fantasma.jpg");
+        let db = Database::in_memory().unwrap();
+        alta(&db, &real, "image");
+        alta(&db, &fantasma, "image");
+
+        backfill_missing_gps(&db);
+
+        assert_eq!(
+            db.images_missing_gps().unwrap(),
+            vec![fantasma.to_string_lossy().to_string()]
+        );
+        assert_eq!(db.geolocated().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn el_relleno_de_gps_ignora_los_videos() {
+        let tmp = Temp::new("gps-video");
+        let video = tmp.0.join("clip.mp4");
+        std::fs::copy(FIXTURE_GPS, &video).unwrap();
+        let db = Database::in_memory().unwrap();
+        alta(&db, &video, "video");
+
+        backfill_missing_gps(&db);
+
+        assert!(db.geolocated().unwrap().is_empty());
+    }
 }

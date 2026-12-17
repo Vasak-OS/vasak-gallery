@@ -129,3 +129,138 @@ pub fn read_gps(path: &Path) -> Option<Coordinates> {
     let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
     read_coordinates(&exif)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gps-sample.jpg");
+
+    const EPS: f64 = 1e-4;
+
+    fn cerca(a: f64, b: f64) -> bool {
+        (a - b).abs() < EPS
+    }
+
+    #[test]
+    fn el_norte_da_latitud_positiva() {
+        let v = dms_to_decimal([(34, 1), (36, 1), (0, 1)], "N").unwrap();
+        assert!(cerca(v, 34.6));
+    }
+
+    #[test]
+    fn el_sur_da_latitud_negativa() {
+        let v = dms_to_decimal([(34, 1), (36, 1), (0, 1)], "S").unwrap();
+        assert!(cerca(v, -34.6));
+    }
+
+    #[test]
+    fn el_este_da_longitud_positiva() {
+        let v = dms_to_decimal([(58, 1), (30, 1), (0, 1)], "E").unwrap();
+        assert!(cerca(v, 58.5));
+    }
+
+    #[test]
+    fn el_oeste_da_longitud_negativa() {
+        let v = dms_to_decimal([(58, 1), (30, 1), (0, 1)], "W").unwrap();
+        assert!(cerca(v, -58.5));
+    }
+
+    #[test]
+    fn los_minutos_y_segundos_no_enteros_se_suman_bien() {
+        // 34° 36' 13.32" = 34 + 36/60 + 13.32/3600 = 34.6037
+        let v = dms_to_decimal([(34, 1), (36, 1), (1332, 100)], "S").unwrap();
+        assert!(cerca(v, -34.6037));
+        // Minutos fraccionarios: 10° 30.5' = 10.508333...
+        let v = dms_to_decimal([(10, 1), (61, 2), (0, 1)], "N").unwrap();
+        assert!(cerca(v, 10.508333));
+        // Grados con denominador distinto de 1.
+        let v = dms_to_decimal([(45, 2), (0, 1), (0, 1)], "N").unwrap();
+        assert!(cerca(v, 22.5));
+    }
+
+    #[test]
+    fn un_denominador_cero_no_da_ubicacion() {
+        assert_eq!(dms_to_decimal([(34, 0), (36, 1), (0, 1)], "N"), None);
+        assert_eq!(dms_to_decimal([(34, 1), (36, 0), (0, 1)], "N"), None);
+        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (5, 0)], "N"), None);
+        // 0/0 no es un número: no puede colarse como un punto válido.
+        assert_eq!(dms_to_decimal([(0, 0), (0, 1), (0, 1)], "N"), None);
+    }
+
+    #[test]
+    fn una_referencia_invalida_o_vacia_no_da_ubicacion() {
+        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], ""), None);
+        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], "X"), None);
+        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], "NN"), None);
+        assert_eq!(dms_to_decimal([(34, 1), (36, 1), (0, 1)], "  "), None);
+    }
+
+    #[test]
+    fn la_referencia_no_distingue_mayusculas_ni_espacios() {
+        let sur = dms_to_decimal([(34, 1), (0, 1), (0, 1)], " s ").unwrap();
+        assert!(cerca(sur, -34.0));
+        let oeste = dms_to_decimal([(58, 1), (0, 1), (0, 1)], "w").unwrap();
+        assert!(cerca(oeste, -58.0));
+        let este = dms_to_decimal([(58, 1), (0, 1), (0, 1)], "e").unwrap();
+        assert!(cerca(este, 58.0));
+    }
+
+    #[test]
+    fn una_latitud_o_longitud_fuera_de_rango_no_da_ubicacion() {
+        assert_eq!(dms_to_decimal([(91, 1), (0, 1), (0, 1)], "N"), None);
+        assert_eq!(dms_to_decimal([(91, 1), (0, 1), (0, 1)], "S"), None);
+        assert_eq!(dms_to_decimal([(181, 1), (0, 1), (0, 1)], "E"), None);
+        assert_eq!(dms_to_decimal([(181, 1), (0, 1), (0, 1)], "W"), None);
+        // 90° justo en latitud sí es válido; 90° con minutos ya no.
+        assert!(dms_to_decimal([(90, 1), (0, 1), (0, 1)], "N").is_some());
+        assert_eq!(dms_to_decimal([(90, 1), (1, 1), (0, 1)], "N"), None);
+        // 100° es válido como longitud pero no como latitud.
+        assert!(dms_to_decimal([(100, 1), (0, 1), (0, 1)], "E").is_some());
+        assert_eq!(dms_to_decimal([(100, 1), (0, 1), (0, 1)], "N"), None);
+    }
+
+    #[test]
+    fn leer_la_foto_de_muestra_da_el_obelisco() {
+        let c = read_gps(Path::new(FIXTURE)).expect("la foto de muestra tiene GPS");
+        assert!(cerca(c.lat, -34.6037), "lat = {}", c.lat);
+        assert!(cerca(c.lon, -58.3816), "lon = {}", c.lon);
+    }
+
+    #[test]
+    fn el_exif_ya_parseado_da_las_mismas_coordenadas() {
+        let file = std::fs::File::open(FIXTURE).unwrap();
+        let exif = exif::Reader::new()
+            .read_from_container(&mut std::io::BufReader::new(file))
+            .unwrap();
+        let c = read_coordinates(&exif).expect("la foto de muestra tiene GPS");
+        assert!(cerca(c.lat, -34.6037));
+        assert!(cerca(c.lon, -58.3816));
+    }
+
+    #[test]
+    fn una_imagen_sin_exif_no_da_ubicacion_ni_rompe() {
+        let dir = std::env::temp_dir().join(format!("vasak-gallery-gps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sin-gps.png");
+        let img = image::ImageBuffer::from_fn(8, 8, |_, _| image::Rgb([10u8, 20, 30]));
+        image::DynamicImage::ImageRgb8(img).save(&path).unwrap();
+
+        assert_eq!(read_gps(&path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn un_archivo_inexistente_o_corrupto_no_da_ubicacion_ni_rompe() {
+        assert_eq!(read_gps(Path::new("/no/existe/foto.jpg")), None);
+
+        let dir =
+            std::env::temp_dir().join(format!("vasak-gallery-gps-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roto.jpg");
+        std::fs::write(&path, b"esto no es una imagen").unwrap();
+        assert_eq!(read_gps(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
