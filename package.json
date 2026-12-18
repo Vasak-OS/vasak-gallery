@@ -1,7 +1,7 @@
 {
   "name": "vasak-gallery",
   "private": true,
-  "version": "0.13.0",
+  "version": "0.14.0",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -25,7 +25,7 @@
     "@vasakgroup/vue-libvasak": "^2.24.1",
     "leaflet": "^1.9.4",
     "pinia": "^3.0.4",
-    "vue": "^3.5.47",
+    "vue": "^3.5.48",
     "vue-router": "^4.6.5"
   },
   "devDependencies": {
@@ -35,7 +35,7 @@
     "@tauri-apps/cli": "~2.12.6",
     "@types/leaflet": "^1.9.23",
     "@types/node": "^26.6.12",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@vitejs/plugin-vue": "^6.1.2",
     "@vue/test-utils": "^2.6.0",
     "happy-dom": "^20.14.6",
     "postcss": "^8.5.35",

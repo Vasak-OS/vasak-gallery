@@ -2,8 +2,8 @@ use crate::indexer::database::{Database, MediaItem};
 use crate::indexer::gps::{self, Coordinates};
 use crate::indexer::phash::is_reliable;
 use crate::indexer::thumbnail::{
-    generate_image_thumbnail, generate_image_thumbnail_in, generate_video_thumbnail, is_image,
-    is_video,
+    generate_image_thumbnail_in, generate_video_thumbnail, is_image, is_video,
+    regenerate_image_thumbnail, regenerate_image_thumbnail_in,
 };
 use chrono::Local;
 use log::info;
@@ -45,6 +45,28 @@ pub fn get_media_directories() -> Vec<PathBuf> {
     }
 
     dirs_list
+}
+
+/// La firma barata de un archivo para detectar una edición in situ: su fecha de
+/// modificación (en nanosegundos con signo desde el epoch) y su tamaño. No lee el
+/// contenido —sólo un `stat`—, así que comparar la firma guardada con la del
+/// disco cuesta casi nada en cada escaneo. Dos ediciones que dejaran el mismo
+/// mtime y el mismo tamaño no se distinguirían, pero una edición real cambia al
+/// menos el mtime. `None` si no se pueden leer los metadatos del archivo.
+fn file_signature(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let size = meta.len() as i64;
+    let modified = meta.modified().ok()?;
+    // El mtime se guarda con signo relativo al epoch: positivo después, negativo
+    // antes. Aplastar todo lo anterior al epoch a 0 haría que dos ediciones con
+    // mtime pre-epoch distinto quedaran con la misma firma y una no se detectara.
+    let mtime = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+        Err(e) => i64::try_from(e.duration().as_nanos())
+            .map(|n| -n)
+            .unwrap_or(i64::MIN),
+    };
+    Some((mtime, size))
 }
 
 fn mtime_datetime(path: &Path) -> String {
@@ -126,6 +148,248 @@ fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
     exif_datetime.unwrap_or_else(|| mtime_datetime(path))
 }
 
+/// Refresca el puntaje y los tags de una imagen ya indexada desde su sidecar
+/// XMP —la fuente de verdad, que viaja con la foto—, sin tocar la miniatura. Es
+/// lo barato que se hace en cada escaneo para una foto que no cambió: así una
+/// edición de puntaje/tags hecha desde otra app se refleja aunque la imagen en sí
+/// no se reindexe. Sin sidecar (o si no se lee) se conserva lo que haya en la
+/// cache; sólo se escribe si algo cambió. Los videos no llevan sidecar.
+fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, existing: &MediaItem) {
+    if media_type != "image" {
+        return;
+    }
+    if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
+        if meta.rating != existing.rating || meta.tags != existing.tags {
+            let key = path.to_str().unwrap_or("");
+            let _ = db.set_rating(key, meta.rating);
+            let _ = db.set_tags(key, &meta.tags);
+        }
+    }
+}
+
+/// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
+/// la firma del disco (mtime+size) con la guardada, y devuelve si hay que
+/// (re)procesarlo (generar miniatura, hash, metadatos). Centraliza la regla de
+/// invalidación por firma —lo que arregla la edición in situ— en una función
+/// testeable sin un escaneo real.
+///
+/// - **No indexado** → `true`: es nuevo, va a la cola de procesamiento.
+/// - **Firma guardada igual a la del disco** → `false`: no cambió; sólo se
+///   refresca el sidecar (barato).
+/// - **Sin firma guardada** (`mtime` NULL, fila anterior a esta función) →
+///   `false`: se rellena la firma con la del disco y se conserva lo ya derivado,
+///   sin reprocesar; así una biblioteca grande no se reindexa entera de golpe al
+///   actualizar. Una edición in situ hecha *antes* de esta función no se detecta
+///   —queda como estaba—; desde acá en adelante sí.
+/// - **Firma distinta** → `true`: la foto se editó in situ; se reencola para
+///   reprocesarla entera y que nada quede a medias. La miniatura no se borra acá:
+///   `process_candidate` la regenera siempre desde el original y la reemplaza de
+///   forma atómica, así nunca hay una ventana sin miniatura si algo falla.
+/// - **No se puede leer la firma del disco** (archivo inaccesible un momento) →
+///   `false`: no se reprocesa a ciegas; se refresca el sidecar y se reintenta en
+///   el próximo escaneo.
+fn reconcile_entry(db: &Database, path: &Path, media_type: &str) -> bool {
+    let key = path.to_str().unwrap_or("");
+    let Ok(Some((existing, stored_mtime))) = db.entry_with_mtime(key) else {
+        // No indexado (o error de lectura): tratarlo como nuevo. Un error de base
+        // real se vuelve a ver al insertar, donde se cuenta como error del escaneo.
+        return true;
+    };
+    let Some((cur_mtime, cur_size)) = file_signature(path) else {
+        // No se pudo leer la firma: no decidir a ciegas, refrescar el sidecar.
+        refresh_sidecar(db, path, media_type, &existing);
+        return false;
+    };
+    match stored_mtime {
+        Some(mtime) if mtime == cur_mtime && existing.file_size == cur_size => {
+            // Sin cambios: sólo el refresco barato del sidecar.
+            refresh_sidecar(db, path, media_type, &existing);
+            false
+        }
+        None => {
+            // Relleno de la firma de una fila vieja, sin reprocesar.
+            let _ = db.set_signature(key, cur_mtime, cur_size);
+            refresh_sidecar(db, path, media_type, &existing);
+            false
+        }
+        _ => {
+            // Firma distinta: edición in situ. Se refresca el sidecar acá mismo
+            // —el XMP legible es autoritativo, incluso vaciando puntaje y tags—
+            // para que ese cambio se aplique aunque después el reproceso de
+            // contenido falle (EXIF o miniatura ilegibles) y `process_candidate`
+            // salga antes de leer el sidecar. Después se reencola: la firma sigue
+            // pendiente hasta que el reproceso termine bien. `process_candidate`
+            // regenera la miniatura desde el original (no se reusa la cacheada) y
+            // la reemplaza de forma atómica. No se borra nada acá: si el reproceso
+            // falla, la miniatura vieja sigue mostrándose y se reintenta luego.
+            refresh_sidecar(db, path, media_type, &existing);
+            true
+        }
+    }
+}
+
+/// Procesa un candidato —una ruta nueva o editada in situ— de punta a punta:
+/// genera la miniatura y el hash, lee el EXIF y el sidecar, y escribe la fila con
+/// sus datos derivados y su firma. La invariante que sostiene toda la feature es
+/// que **la firma guardada nunca diga «al día» sobre datos derivados que no se
+/// llegaron a actualizar**, así que:
+///
+/// - La firma se captura ANTES de leer el contenido: si el archivo se edita
+///   durante el procesamiento, la firma guardada es la del estado indexado y el
+///   próximo escaneo ve la diferencia y reprocesa (en vez de certificar una
+///   mezcla con una firma nueva).
+/// - Si la imagen se vuelve ilegible al leer su EXIF (error de E/S, distinto de
+///   «sin EXIF»), no se indexa ni se avanza la firma: queda pendiente para el
+///   próximo escaneo (una fila existente conserva su firma vieja).
+/// - La firma es lo ÚLTIMO que se escribe, y sólo si la ubicación y el hash se
+///   guardaron bien. Si algún derivado falla, la firma no avanza: en una fila
+///   existente se reprocesa, y una fila nueva completa GPS/hash por el relleno.
+///
+/// `thumbnails_dir` se recibe como parámetro —en vez de resolverlo contra la
+/// cache del sistema— para poder probar la función sobre una carpeta temporal.
+/// Devuelve `false` si la entrada no se pudo procesar (para contarla como error
+/// del escaneo).
+fn process_candidate(
+    db: &Database,
+    path: &Path,
+    media_type: &str,
+    thumbnails_dir: Option<&Path>,
+) -> bool {
+    // La firma (mtime+size) se toma antes de leer el contenido. Sin un `stat`
+    // legible no se indexa: el archivo está fuera de alcance, se reintenta luego.
+    let Some((mtime, file_size)) = file_signature(path) else {
+        return false;
+    };
+
+    // De las imágenes se lee el EXIF primero —antes de generar la miniatura—: de
+    // ahí salen la fecha de captura y la ubicación GPS. `None` significa que la
+    // imagen se volvió ilegible (error de E/S), no «sin EXIF»: se sale sin indexar
+    // ni escribir nada, para no dejar una miniatura huérfana que un escaneo
+    // posterior reutilizaría para un contenido ya cambiado. Si se generara la
+    // miniatura antes y después fallara el EXIF, esa miniatura vieja quedaría en
+    // disco y la próxima pasada la daría por buena. Una imagen legible sin EXIF da
+    // `Some((None, None))` y sí se indexa.
+    let (exif_dt, coords): (Option<String>, Option<Option<Coordinates>>) = if media_type == "image"
+    {
+        match read_image_exif(path) {
+            Some((dt, coords)) => (dt, Some(coords)),
+            None => return false,
+        }
+    } else {
+        (None, None)
+    };
+
+    // Las imágenes traen además su hash perceptual (para agrupar duplicados),
+    // calculado de la misma decodificación que la miniatura; los videos no. La
+    // miniatura se REGENERA siempre desde el original: un candidato es una ruta
+    // nueva o editada, nunca una sin cambios, así que reusar la cacheada
+    // devolvería el contenido viejo de una edición o una miniatura huérfana de un
+    // intento anterior fallido. El guardado es atómico, así que no hay ventana sin
+    // miniatura si algo falla.
+    let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match media_type {
+        "image" => match thumbnails_dir {
+            Some(dir) => regenerate_image_thumbnail_in(path, dir)
+                .map(|fp| (fp.thumbnail_path, Some(fp.phash))),
+            None => regenerate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
+        },
+        "video" => generate_video_thumbnail(path).map(|p| (p, None)),
+        _ => return false,
+    };
+    let (thumbnail_path, phash) = match thumbnail_result {
+        Ok(value) => value,
+        Err(e) => {
+            info!("Skipped {:?}: {}", path.file_name().unwrap_or_default(), e);
+            return false;
+        }
+    };
+
+    // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
+    // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
+    // autoritativo más abajo (puede limpiar); `None` —sin sidecar o ilegible—
+    // conserva lo que haya en la cache.
+    let sidecar = if media_type == "image" {
+        crate::indexer::xmp::read_sidecar(path)
+    } else {
+        None
+    };
+    let (rating, tags) = match &sidecar {
+        Some(meta) => (meta.rating, meta.tags.clone()),
+        None => (None, Vec::new()),
+    };
+
+    let item = MediaItem {
+        id: 0,
+        original_path: path.to_string_lossy().to_string(),
+        thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
+        media_type: media_type.to_string(),
+        created_at: capture_datetime(exif_dt, path),
+        file_size,
+        rating,
+        tags,
+    };
+    if let Err(e) = db.insert_or_update_media(&item) {
+        info!("Error inserting media item: {}", e);
+        return false;
+    }
+
+    // Todos los derivados tienen que quedar al día ANTES de avanzar la firma; si
+    // alguno falla, `derived_ok` queda en `false` y la firma no se escribe, así la
+    // foto se reprocesa en el próximo escaneo en vez de quedar certificada con
+    // datos a medias.
+    let mut derived_ok = true;
+
+    // Puntaje y tags: si hubo sidecar legible, se aplican autoritativos (incluso
+    // vaciándolos), para que una edición que los borró se refleje en el mismo
+    // escaneo y no quede el valor viejo que preserva el COALESCE del alta. Sin
+    // sidecar no se tocan. Un fallo acá también frena la firma: si no, una
+    // limpieza de puntaje o tags que falló quedaría certificada como al día con el
+    // valor viejo.
+    if sidecar.is_some() {
+        if let Err(e) = db.set_rating(&item.original_path, item.rating) {
+            info!("Error saving rating: {}", e);
+            derived_ok = false;
+        }
+        if let Err(e) = db.set_tags(&item.original_path, &item.tags) {
+            info!("Error saving tags: {}", e);
+            derived_ok = false;
+        }
+    }
+
+    // La ubicación y el hash. La ubicación se guarda para toda imagen que se pudo
+    // leer —con coordenadas o sin ellas—, lo que de paso la marca comprobada. El
+    // hash se guarda si es fiable; si no (p. ej. una foto editada hasta quedar
+    // casi plana) se limpia el viejo, para no agrupar con datos obsoletos.
+    if let Some(c) = coords {
+        if let Err(e) = db.set_coordinates(&item.original_path, c) {
+            info!("Error saving GPS coordinates: {}", e);
+            derived_ok = false;
+        }
+    }
+    if let Some(ph) = phash {
+        let result = if is_reliable(ph) {
+            db.set_phash(&item.original_path, ph)
+        } else {
+            db.clear_phash(&item.original_path)
+        };
+        if let Err(e) = result {
+            info!("Error saving perceptual hash: {}", e);
+            derived_ok = false;
+        }
+    }
+
+    // La firma es lo ÚLTIMO, y sólo si los derivados quedaron escritos: así nunca
+    // dice «al día» sobre datos que no se actualizaron. Si algo falló, no avanza
+    // y la foto se reconsidera en el próximo escaneo.
+    if !derived_ok {
+        return false;
+    }
+    if let Err(e) = db.set_signature(&item.original_path, mtime, file_size) {
+        info!("Error saving file signature: {}", e);
+        return false;
+    }
+    true
+}
+
 pub async fn scan_media_directories(
     db: &Database,
     window: &Window,
@@ -133,7 +397,15 @@ pub async fn scan_media_directories(
     let media_dirs = get_media_directories();
     info!("Scanning media directories: {:?}", media_dirs);
 
-    // Collect not-yet-indexed media files first (sequential, cheap).
+    // La carpeta de miniaturas se resuelve una vez: la usan la invalidación por
+    // firma (abajo) y el relleno de hashes (al final).
+    let thumbnails_dir = crate::indexer::thumbnail::get_thumbnails_dir().ok();
+
+    // Collect the media files that need (re)processing first (sequential, cheap).
+    // Una ruta ya vista no se saltea sin más: se compara su firma (mtime+size)
+    // con la del disco. Si no cambió, se la refresca barato y se sigue; si se
+    // editó in situ, se la reencola para reindexarla; las anteriores a la firma
+    // se rellenan. Todo eso vive en `reconcile_entry`.
     let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
     for dir in &media_dirs {
         for entry in WalkDir::new(dir)
@@ -150,25 +422,9 @@ pub async fn scan_media_directories(
             } else {
                 continue;
             };
-            // Ya indexada: no se rehace la miniatura (lo caro), pero sí se
-            // refresca el puntaje y los tags desde el sidecar, que es la fuente
-            // de verdad. Así se reflejan las ediciones hechas desde otra app y
-            // se pueblan las bases anteriores a esta función. Sin sidecar (o si
-            // no se lee) se conserva lo que haya en la cache; un sidecar legible
-            // vacío sí limpia. Sólo se escribe si algo cambió.
-            if let Ok(Some(existing)) = db.get_by_path(path.to_str().unwrap_or("")) {
-                if media_type == "image" {
-                    if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
-                        if meta.rating != existing.rating || meta.tags != existing.tags {
-                            let key = path.to_str().unwrap_or("");
-                            let _ = db.set_rating(key, meta.rating);
-                            let _ = db.set_tags(key, &meta.tags);
-                        }
-                    }
-                }
-                continue;
+            if reconcile_entry(db, path, media_type) {
+                candidates.push((path.to_path_buf(), media_type));
             }
-            candidates.push((path.to_path_buf(), media_type));
         }
     }
 
@@ -179,85 +435,8 @@ pub async fn scan_media_directories(
     // Generate thumbnails in parallel (CPU/IO bound). DB writes serialise on the
     // connection mutex; progress is emitted throttled to the UI.
     candidates.par_iter().for_each(|(path, media_type)| {
-        // Las imágenes traen además su hash perceptual (para agrupar
-        // duplicados), calculado de la misma decodificación que la miniatura;
-        // los videos no llevan hash.
-        let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match *media_type {
-            "image" => generate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
-            "video" => generate_video_thumbnail(path).map(|p| (p, None)),
-            _ => return,
-        };
-
-        match thumbnail_result {
-            Ok((thumbnail_path, phash)) => {
-                let file_size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
-                // De las imágenes se lee el EXIF una sola vez: de ahí salen la
-                // fecha de captura y la ubicación GPS. Los videos no llevan EXIF.
-                // `gps` queda en `None` sólo si la imagen se volvió ilegible entre
-                // la miniatura y acá: en ese caso no se marca comprobada (se
-                // reintenta), a diferencia de una imagen legible sin GPS, que sí.
-                let mut exif_dt = None;
-                let mut gps: Option<Option<Coordinates>> = None;
-                if *media_type == "image" {
-                    if let Some((dt, coords)) = read_image_exif(path) {
-                        exif_dt = dt;
-                        gps = Some(coords);
-                    }
-                }
-                // El puntaje y los tags viajan en el sidecar XMP junto a la foto;
-                // al indexar una imagen se recuperan de ahí (los videos no llevan).
-                let (rating, tags) = if *media_type == "image" {
-                    match crate::indexer::xmp::read_sidecar(path) {
-                        Some(meta) => (meta.rating, meta.tags),
-                        None => (None, Vec::new()),
-                    }
-                } else {
-                    (None, Vec::new())
-                };
-                let item = MediaItem {
-                    id: 0,
-                    original_path: path.to_string_lossy().to_string(),
-                    thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
-                    media_type: media_type.to_string(),
-                    created_at: capture_datetime(exif_dt, path),
-                    file_size,
-                    rating,
-                    tags,
-                };
-                if let Err(e) = db.insert_or_update_media(&item) {
-                    info!("Error inserting media item: {}", e);
-                    errors.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    // La ubicación va en un UPDATE aparte, después del alta (la
-                    // fila ya existe por la ruta). Se guarda para toda imagen que
-                    // se pudo leer —con coordenadas o sin ellas—, lo que de paso
-                    // la marca como comprobada para que el relleno no la vuelva a
-                    // leer. Si no se pudo abrir (`gps` es `None`), se deja
-                    // pendiente: el próximo escaneo la reintenta.
-                    if let Some(coords) = gps {
-                        if let Err(e) = db.set_coordinates(&item.original_path, coords) {
-                            info!("Error saving GPS coordinates: {}", e);
-                        }
-                    }
-                    // El hash también va en un UPDATE aparte: así no hay que
-                    // meterlo en el upsert (que concilia puntaje y tags del
-                    // sidecar). Un fallo acá sólo deja la imagen sin agrupar por
-                    // duplicados, no rompe el escaneo. No se guarda el hash de una
-                    // imagen casi plana: no sirve para agrupar y junta cosas que
-                    // no tienen relación.
-                    if let Some(ph) = phash {
-                        if is_reliable(ph) {
-                            if let Err(e) = db.set_phash(&item.original_path, ph) {
-                                info!("Error saving perceptual hash: {}", e);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                info!("Skipped {:?}: {}", path.file_name().unwrap_or_default(), e);
-                errors.fetch_add(1, Ordering::Relaxed);
-            }
+        if !process_candidate(db, path, media_type, thumbnails_dir.as_deref()) {
+            errors.fetch_add(1, Ordering::Relaxed);
         }
 
         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -277,8 +456,8 @@ pub async fn scan_media_directories(
     // `continue`), así que las anteriores a esta versión no pasaron por el
     // cálculo del hash. Se les completa ahora, una vez, para que la detección de
     // duplicados valga también sobre una biblioteca ya armada.
-    if let Ok(thumbnails_dir) = crate::indexer::thumbnail::get_thumbnails_dir() {
-        backfill_missing_phash(db, &thumbnails_dir);
+    if let Some(dir) = &thumbnails_dir {
+        backfill_missing_phash(db, dir);
     }
 
     // Lo mismo con la ubicación GPS: las imágenes que ya estaban en el índice no
@@ -598,5 +777,453 @@ mod tests {
         backfill_missing_gps(&db);
 
         assert!(db.geolocated().unwrap().is_empty());
+    }
+
+    // --- Invalidación por firma (mtime + size) ------------------------------
+
+    /// Indexa `path` como lo haría el escaneo: fila con el tamaño real del disco
+    /// y la firma (mtime, size) guardada. Devuelve la firma guardada.
+    fn indexar_con_firma(db: &Database, path: &Path) -> (i64, i64) {
+        let (mtime, size) = file_signature(path).unwrap();
+        let ruta = path.to_string_lossy().to_string();
+        db.insert_or_update_media(&MediaItem {
+            id: 0,
+            original_path: ruta.clone(),
+            thumbnail_path: format!("{ruta}.thumb"),
+            media_type: "image".to_string(),
+            created_at: "2024-01-01 10:00:00".to_string(),
+            file_size: size,
+            rating: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        db.set_signature(&ruta, mtime, size).unwrap();
+        (mtime, size)
+    }
+
+    fn mtime_guardado(db: &Database, path: &Path) -> Option<i64> {
+        db.entry_with_mtime(path.to_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn una_foto_no_indexada_se_encola_para_procesar() {
+        let tmp = Temp::new("firma-nueva");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn una_foto_sin_cambios_no_se_reprocesa() {
+        let tmp = Temp::new("firma-igual");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        let firma = indexar_con_firma(&db, &foto);
+
+        assert!(!reconcile_entry(&db, &foto, "image"));
+
+        // Y la firma guardada queda intacta.
+        assert_eq!(mtime_guardado(&db, &foto), Some(firma.0));
+    }
+
+    #[test]
+    fn una_edicion_in_situ_que_cambia_el_tamano_se_reindexa() {
+        let tmp = Temp::new("firma-size");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        indexar_con_firma(&db, &foto);
+
+        // Misma ruta, contenido distinto y de otro tamaño.
+        guardar(&tmp.0, "a.png", true, 0.0);
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn una_edicion_in_situ_que_solo_cambia_el_tamano_se_reindexa() {
+        let tmp = Temp::new("firma-solo-size");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        let (mtime, size) = indexar_con_firma(&db, &foto);
+
+        // El mtime guardado coincide con el del disco; sólo el tamaño guardado
+        // difiere (como si el archivo hubiera cambiado de tamaño y conservado el
+        // mtime).
+        db.set_signature(foto.to_str().unwrap(), mtime, size + 1)
+            .unwrap();
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn una_edicion_in_situ_que_solo_cambia_el_mtime_se_reindexa() {
+        let tmp = Temp::new("firma-mtime");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        let (mtime, size) = indexar_con_firma(&db, &foto);
+
+        // Mismo contenido y mismo tamaño, pero con un mtime posterior.
+        let archivo = std::fs::OpenOptions::new().write(true).open(&foto).unwrap();
+        let despues = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_nanos(mtime as u64)
+            + std::time::Duration::from_secs(60);
+        archivo.set_modified(despues).unwrap();
+        drop(archivo);
+        let (nuevo_mtime, nuevo_size) = file_signature(&foto).unwrap();
+        assert_ne!(nuevo_mtime, mtime);
+        assert_eq!(nuevo_size, size);
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn una_fila_sin_firma_se_rellena_sin_reprocesar() {
+        let tmp = Temp::new("firma-backfill");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        // Fila anterior a la columna: indexada pero con mtime NULL.
+        alta(&db, &foto, "image");
+        assert_eq!(mtime_guardado(&db, &foto), None);
+
+        assert!(!reconcile_entry(&db, &foto, "image"));
+
+        let (mtime, size) = file_signature(&foto).unwrap();
+        let (fila, guardado) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(guardado, Some(mtime));
+        assert_eq!(fila.file_size, size);
+        // Con la firma ya guardada, el siguiente escaneo tampoco reprocesa.
+        assert!(!reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn si_no_se_puede_leer_la_firma_del_disco_no_se_reprocesa() {
+        let tmp = Temp::new("firma-ilegible");
+        let db = Database::in_memory().unwrap();
+        // Fila presente, archivo inexistente en disco.
+        let fantasma = tmp.0.join("fantasma.png");
+        alta(&db, &fantasma, "image");
+
+        assert!(!reconcile_entry(&db, &fantasma, "image"));
+        // No inventa una firma.
+        assert_eq!(mtime_guardado(&db, &fantasma), None);
+    }
+
+    #[test]
+    fn dos_mtimes_anteriores_al_epoch_distintos_se_detectan_como_cambio() {
+        let tmp = Temp::new("firma-pre-epoch");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        let fijar = |segundos: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(&foto).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(segundos))
+        };
+        if fijar(2).is_err() {
+            eprintln!("el FS de pruebas no admite mtimes anteriores al epoch: se omite");
+            return;
+        }
+        let (mtime, _) = indexar_con_firma(&db, &foto);
+        assert!(mtime < 0, "el mtime pre-epoch se guarda con signo");
+
+        // Mismo tamaño, un segundo más cerca del epoch (también anterior).
+        fijar(1).unwrap();
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+    }
+
+    // --- process_candidate: el procesamiento de un candidato del escaneo ----
+
+    /// Escribe el sidecar XMP de `foto` con el puntaje y las etiquetas dados, como
+    /// lo haría otra app: parte de un documento vacío y aplica las ediciones.
+    fn escribir_sidecar(foto: &Path, rating: Option<u8>, tags: &[&str]) {
+        use crate::indexer::xmp::{update_xmp, write_sidecar_atomic, SidecarEdit};
+        let xml = update_xmp("", &SidecarEdit::Rating(rating));
+        let xml = update_xmp(
+            &xml,
+            &SidecarEdit::Tags(tags.iter().map(|t| t.to_string()).collect()),
+        );
+        write_sidecar_atomic(foto, &xml).unwrap();
+    }
+
+    fn puntaje(db: &Database, foto: &Path) -> Option<u8> {
+        db.get_by_path(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .rating
+    }
+
+    #[test]
+    fn procesar_una_imagen_nueva_la_indexa_con_hash_y_firma() {
+        let tmp = Temp::new("proc-nueva");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let (fila, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let (disco_mtime, disco_size) = file_signature(&foto).unwrap();
+        assert_eq!(mtime, Some(disco_mtime));
+        assert_eq!(fila.file_size, disco_size);
+        assert!(db.images_missing_phash().unwrap().is_empty());
+        // Con la firma guardada, el siguiente escaneo no la reprocesa.
+        assert!(!reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn reprocesar_una_foto_editada_actualiza_la_firma_guardada() {
+        let tmp = Temp::new("proc-reprocesa");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        let antes = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+
+        // Edición in situ: otro contenido y tamaño, y un mtime posterior firme.
+        guardar(&tmp.0, "a.png", true, 0.0);
+        let archivo = std::fs::OpenOptions::new().write(true).open(&foto).unwrap();
+        archivo
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(archivo);
+        assert!(reconcile_entry(&db, &foto, "image"));
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let despues = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let (disco_mtime, disco_size) = file_signature(&foto).unwrap();
+        assert_ne!(despues.1, antes.1);
+        assert_eq!(despues.1, Some(disco_mtime));
+        assert_eq!(despues.0.file_size, disco_size);
+        assert!(!reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn un_sidecar_sin_puntaje_limpia_el_puntaje_viejo_al_reprocesar() {
+        let tmp = Temp::new("proc-sidecar-borra");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
+        db.set_tags(foto.to_str().unwrap(), &["viejo".to_string()])
+            .unwrap();
+        // Otra app borró puntaje y etiquetas: sidecar legible pero vacío.
+        escribir_sidecar(&foto, None, &[]);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let fila = db.get_by_path(foto.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(fila.rating, None);
+        assert!(fila.tags.is_empty());
+    }
+
+    #[test]
+    fn un_sidecar_con_puntaje_lo_aplica_al_reprocesar() {
+        let tmp = Temp::new("proc-sidecar-aplica");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
+        escribir_sidecar(&foto, Some(3), &["playa"]);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let fila = db.get_by_path(foto.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(fila.rating, Some(3));
+        assert_eq!(fila.tags, vec!["playa".to_string()]);
+    }
+
+    #[test]
+    fn sin_sidecar_reprocesar_conserva_el_puntaje_de_la_cache() {
+        let tmp = Temp::new("proc-sin-sidecar");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(4)).unwrap();
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        assert_eq!(puntaje(&db, &foto), Some(4));
+    }
+
+    #[test]
+    fn un_archivo_que_no_es_imagen_legible_no_se_indexa_ni_guarda_firma() {
+        let tmp = Temp::new("proc-ilegible");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let rota = tmp.0.join("rota.png");
+        std::fs::write(&rota, b"no es una imagen").unwrap();
+
+        assert!(!process_candidate(&db, &rota, "image", Some(&thumbs)));
+
+        assert!(db
+            .entry_with_mtime(rota.to_str().unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn reprocesar_una_foto_editada_regenera_su_miniatura_y_su_hash() {
+        let tmp = Temp::new("proc-regenera");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
+        let antes = std::fs::read(&miniatura).unwrap();
+        // Una copia con el contenido nuevo, para comparar el hash guardado.
+        let copia = guardar(&tmp.0, "copia.png", false, 3.0);
+
+        // Edición in situ: la foto pasa a tener el contenido de la copia.
+        std::fs::copy(&copia, &foto).unwrap();
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        assert!(process_candidate(&db, &copia, "image", Some(&thumbs)));
+
+        // La miniatura se rehízo desde el original (no se reusó la vieja)...
+        assert_ne!(std::fs::read(&miniatura).unwrap(), antes);
+        // ...y el hash guardado es el del contenido nuevo: ahora son duplicados.
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+    }
+
+    /// Procesa una imagen nueva con un trigger que hace fallar el `UPDATE` de
+    /// `columna` (el alta, un INSERT, no lo dispara) y comprueba la invariante:
+    /// la función devuelve `false`, la fila existe y la firma NO avanzó.
+    fn la_firma_no_avanza_si_falla_el_guardado_de(columna: &str, nombre: &str, sidecar: bool) {
+        let tmp = Temp::new(nombre);
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        if sidecar {
+            escribir_sidecar(&foto, Some(4), &[]);
+        }
+        db.exec_for_test(&format!(
+            "CREATE TEMP TRIGGER falla_{nombre} BEFORE UPDATE OF {columna} ON media_items \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;"
+        ))
+        .unwrap();
+
+        assert!(!process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let (_, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .expect("el alta corrió: la fila existe");
+        assert_eq!(mtime, None, "la firma no debe avanzar");
+    }
+
+    #[test]
+    fn si_falla_guardar_el_hash_la_firma_no_avanza() {
+        la_firma_no_avanza_si_falla_el_guardado_de("phash", "phash", false);
+    }
+
+    #[test]
+    fn si_falla_guardar_el_puntaje_del_sidecar_la_firma_no_avanza() {
+        la_firma_no_avanza_si_falla_el_guardado_de("rating", "rating", true);
+    }
+
+    #[test]
+    fn si_falla_guardar_la_ubicacion_la_firma_no_avanza() {
+        la_firma_no_avanza_si_falla_el_guardado_de("gps_checked", "gps", false);
+    }
+
+    /// Indexa una foto con puntaje 5, deja un sidecar con `rating`/`tags` dados y
+    /// edita el contenido in situ (la firma del disco pasa a diferir). Devuelve
+    /// lo necesario para llamar a `reconcile_entry`.
+    fn foto_editada_con_sidecar(
+        nombre: &str,
+        rating: Option<u8>,
+        tags: &[&str],
+    ) -> (Temp, Database, PathBuf) {
+        let tmp = Temp::new(nombre);
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
+        escribir_sidecar(&foto, rating, tags);
+        // El sidecar es otro archivo: la firma de la foto sigue igual hasta editarla.
+        guardar(&tmp.0, "a.png", true, 0.0);
+        (tmp, db, foto)
+    }
+
+    #[test]
+    fn una_firma_distinta_con_el_sidecar_vaciado_limpia_el_puntaje_al_reconciliar() {
+        let (_tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-vacio", None, &[]);
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+
+        assert_eq!(puntaje(&db, &foto), None);
+        // La firma sigue pendiente: la foto se reprocesa igual.
+        assert!(reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn una_firma_distinta_con_un_sidecar_con_puntaje_lo_aplica_al_reconciliar() {
+        let (_tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-tres", Some(3), &[]);
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+
+        assert_eq!(puntaje(&db, &foto), Some(3));
+    }
+
+    /// Fija `XDG_CACHE_HOME` y lo restaura al soltarse (también si la prueba
+    /// entra en pánico).
+    struct CacheHome(Option<std::ffi::OsString>);
+
+    impl CacheHome {
+        fn fijar(dir: &Path) -> Self {
+            let previo = std::env::var_os("XDG_CACHE_HOME");
+            std::env::set_var("XDG_CACHE_HOME", dir);
+            CacheHome(previo)
+        }
+    }
+
+    impl Drop for CacheHome {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+                None => std::env::remove_var("XDG_CACHE_HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn sin_carpeta_de_miniaturas_resuelta_reprocesar_tambien_regenera() {
+        // Es la única prueba que lee XDG_CACHE_HOME (las demás pasan su carpeta
+        // de miniaturas), así que fijarla no choca con otra en paralelo.
+        let tmp = Temp::new("proc-regenera-none");
+        let cache = tmp.0.join("cache");
+        let _env = CacheHome::fijar(&cache);
+        let thumbs = crate::indexer::thumbnail::get_thumbnails_dir().unwrap();
+        assert!(thumbs.starts_with(&cache));
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        // Miniatura vieja en la cache del sistema (la de este XDG_CACHE_HOME).
+        crate::indexer::thumbnail::generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
+        let antes = std::fs::read(&miniatura).unwrap();
+
+        // Edición in situ y reproceso sin carpeta explícita (`None`).
+        guardar(&tmp.0, "a.png", false, 3.0);
+        assert!(process_candidate(&db, &foto, "image", None));
+
+        assert_ne!(std::fs::read(&miniatura).unwrap(), antes);
     }
 }

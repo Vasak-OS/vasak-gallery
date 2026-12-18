@@ -26,9 +26,39 @@ pub fn get_thumbnails_dir() -> Result<PathBuf, String> {
         .map(|cache_dir| cache_dir.join("vasak-gallery").join("thumbnails"))
 }
 
+/// El nombre de la miniatura de un archivo: un hash de su **ruta** (no de su
+/// contenido). Imágenes y videos usan la misma fórmula; centralizarla evita que
+/// las dos se desincronicen.
+fn path_hash(media_path: &Path) -> String {
+    format!(
+        "{:x}",
+        fxhash::hash64(media_path.to_string_lossy().as_ref())
+    )
+}
+
+/// La ruta de la miniatura que le corresponde a un archivo dentro de
+/// `thumbnails_dir`, derivada de su ruta. Como la miniatura se cachea por ruta y
+/// no por contenido, una foto editada in situ conserva este nombre: el reindexado
+/// la regenera siempre desde el original ([`regenerate_image_thumbnail_in`]) para
+/// reflejar el contenido nuevo, en vez de reusar la cacheada.
+pub fn thumbnail_path_for(media_path: &Path, thumbnails_dir: &Path) -> PathBuf {
+    thumbnails_dir.join(format!("{}.jpg", path_hash(media_path)))
+}
+
 pub fn generate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
     let thumbnails_dir = get_thumbnails_dir()?;
     generate_image_thumbnail_in(image_path, &thumbnails_dir)
+}
+
+/// Como `generate_image_thumbnail`, pero resolviendo la carpeta de cache contra
+/// el sistema y **regenerando siempre** desde el original (`regenerate_image_thumbnail_in`),
+/// sin reusar la miniatura cacheada. Es el camino sin carpeta explícita para
+/// reprocesar un candidato editado in situ: una cacheada por ruta puede ser de
+/// una edición anterior o huérfana de un alta fallida, y reusarla guardaría una
+/// firma nueva junto a una miniatura y un hash viejos.
+pub fn regenerate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
+    let thumbnails_dir = get_thumbnails_dir()?;
+    regenerate_image_thumbnail_in(image_path, &thumbnails_dir)
 }
 
 /// Genera la miniatura de una imagen dentro de `thumbnails_dir` y devuelve su
@@ -43,10 +73,7 @@ pub fn generate_image_thumbnail_in(
     std::fs::create_dir_all(thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!(
-        "{:x}",
-        fxhash::hash64(image_path.to_string_lossy().as_ref())
-    );
+    let hash = path_hash(image_path);
     let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
 
     // Si la miniatura ya está en disco no se rehace (es lo caro), pero igual se
@@ -64,6 +91,41 @@ pub fn generate_image_thumbnail_in(
         }
     }
 
+    render_image_thumbnail(image_path, thumbnails_dir, &hash, thumbnail_path)
+}
+
+/// Regenera la miniatura SIEMPRE desde el original, sin reusar la que haya en
+/// cache. Es lo que usa el escaneo al procesar un candidato (una ruta nueva o
+/// editada in situ): esas rutas siempre necesitan la miniatura fresca. Reusar la
+/// cacheada devolvería el contenido viejo de una foto editada, o la miniatura
+/// huérfana que dejó un intento anterior que generó la miniatura pero falló
+/// después (al leer el EXIF o al insertar la fila). Al no borrar nada antes y
+/// guardar de forma atómica (temporal + `rename`), si la regeneración falla la
+/// miniatura anterior queda intacta y la foto se reintenta en el próximo
+/// escaneo; si tiene éxito, reemplaza a la vieja en una sola operación, sin una
+/// ventana en la que la foto se quede sin miniatura.
+pub fn regenerate_image_thumbnail_in(
+    image_path: &Path,
+    thumbnails_dir: &Path,
+) -> Result<ImageFingerprint, String> {
+    std::fs::create_dir_all(thumbnails_dir)
+        .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
+
+    let hash = path_hash(image_path);
+    let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
+
+    render_image_thumbnail(image_path, thumbnails_dir, &hash, thumbnail_path)
+}
+
+/// Decodifica el original, lo redimensiona, lo guarda de forma atómica y
+/// devuelve la huella. No mira la cache: siempre (re)genera. `hash` y
+/// `thumbnail_path` los calcula quien llama (los dos caminos públicos de arriba).
+fn render_image_thumbnail(
+    image_path: &Path,
+    thumbnails_dir: &Path,
+    hash: &str,
+    thumbnail_path: PathBuf,
+) -> Result<ImageFingerprint, String> {
     let img = image::open(image_path)
         .map_err(|e| format!("Error reading image '{}': {}", image_path.display(), e))?
         .to_rgb8();
@@ -144,11 +206,7 @@ pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!(
-        "{:x}",
-        fxhash::hash64(video_path.to_string_lossy().as_ref())
-    );
-    let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
+    let thumbnail_path = thumbnail_path_for(video_path, &thumbnails_dir);
 
     if thumbnail_path.exists() {
         return Ok(thumbnail_path);
@@ -362,5 +420,58 @@ mod tests {
         assert!(!is_image(Path::new("/x/a.mp4")));
         assert!(is_video(Path::new("/x/a.MKV")));
         assert!(!is_video(Path::new("/x/a.png")));
+    }
+
+    #[test]
+    fn la_miniatura_se_nombra_por_la_ruta_y_no_por_el_contenido() {
+        let dir = Path::new("/cache/thumbs");
+        let a = thumbnail_path_for(Path::new("/fotos/a.jpg"), dir);
+        // Misma ruta, mismo nombre (aunque el contenido cambie).
+        assert_eq!(a, thumbnail_path_for(Path::new("/fotos/a.jpg"), dir));
+        // Otra ruta, otro nombre.
+        assert_ne!(a, thumbnail_path_for(Path::new("/fotos/b.jpg"), dir));
+        assert_eq!(a.parent(), Some(dir));
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("jpg"));
+    }
+
+    #[test]
+    fn regenerar_refleja_la_edicion_in_situ_y_generar_reusa_la_miniatura_vieja() {
+        // La causa raíz del bug: la miniatura se cachea por ruta, así que
+        // `generate_*` devuelve la vieja tras una edición in situ; sólo el camino
+        // forzado la refleja.
+        let tmp = Temp::new("regenerar");
+        let foto = guardar(&tmp.0, "a.png", 200, 150, false);
+        let thumbs = tmp.0.join("thumbs");
+        let vieja = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+
+        // Edición in situ: mismo path, contenido invertido.
+        guardar(&tmp.0, "a.png", 200, 150, true);
+        let reusada = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        assert_eq!(reusada.phash, vieja.phash, "generate reusa la cacheada");
+
+        let nueva = regenerate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        assert_eq!(nueva.thumbnail_path, vieja.thumbnail_path);
+        assert_ne!(
+            nueva.phash, vieja.phash,
+            "regenerate rehace desde el original"
+        );
+        // Y lo cacheado ahora es lo nuevo.
+        let tras = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        assert_eq!(tras.phash, nueva.phash);
+    }
+
+    #[test]
+    fn una_regeneracion_fallida_conserva_la_miniatura_previa() {
+        let tmp = Temp::new("regenerar-falla");
+        let foto = guardar(&tmp.0, "a.png", 200, 150, false);
+        let thumbs = tmp.0.join("thumbs");
+        let previa = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        let bytes = std::fs::read(&previa.thumbnail_path).unwrap();
+
+        // El original se vuelve ilegible.
+        std::fs::write(&foto, b"ya no es una imagen").unwrap();
+
+        assert!(regenerate_image_thumbnail_in(&foto, &thumbs).is_err());
+        assert_eq!(std::fs::read(&previa.thumbnail_path).unwrap(), bytes);
     }
 }

@@ -229,6 +229,15 @@ impl Database {
         if !existing.contains("gps_checked") {
             conn.execute("ALTER TABLE media_items ADD COLUMN gps_checked INTEGER", [])?;
         }
+        // Fecha de modificación del archivo (nanosegundos desde el epoch, INTEGER),
+        // la otra mitad de la firma que detecta una edición in situ: junto con
+        // `file_size` dice si el contenido de una ruta ya vista cambió, para
+        // reindexarla en vez de confiar en que la ruta basta. `NULL` en las filas
+        // anteriores a esta columna, hasta que el próximo escaneo les guarda la
+        // firma (ver `scanner::reconcile_entry`).
+        if !existing.contains("mtime") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN mtime INTEGER", [])?;
+        }
         Ok(())
     }
 
@@ -238,6 +247,14 @@ impl Database {
     /// Acá, al reindexar, el puntaje y los tags que ya estaban se conservan si el
     /// `MediaItem` entrante no los trae: `rating`/`tags` se pasan como `NULL`
     /// cuando vienen vacíos y el `COALESCE` deja lo que había.
+    ///
+    /// Al reindexar **no** se toca `file_size`: es la mitad «tamaño» de la firma
+    /// de frescura (junto con `mtime`) y la avanza sólo `set_signature`, como
+    /// último paso y únicamente si los datos derivados quedaron actualizados. Si
+    /// se adelantara acá, una edición que sólo cambia el tamaño seguida de un
+    /// fallo al guardar un derivado dejaría el tamaño nuevo junto al `mtime`
+    /// viejo: el próximo escaneo vería la firma «al día» y no reprocesaría la
+    /// foto. En un alta nueva sí se inserta (es su valor inicial).
     pub fn insert_or_update_media(&self, item: &MediaItem) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -247,7 +264,6 @@ impl Database {
                 thumbnail_path = excluded.thumbnail_path,
                 media_type = excluded.media_type,
                 created_at = excluded.created_at,
-                file_size = excluded.file_size,
                 rating = COALESCE(excluded.rating, media_items.rating),
                 tags = COALESCE(excluded.tags, media_items.tags)",
             params![
@@ -269,6 +285,31 @@ impl Database {
             &format!("SELECT {MEDIA_COLUMNS} FROM media_items WHERE original_path = ?1"),
             params![path],
             row_to_item,
+        )
+        .optional()
+    }
+
+    /// Sólo para pruebas: corre SQL crudo (p. ej. un `CREATE TEMP TRIGGER` que
+    /// hace fallar un `UPDATE`) para inyectar fallos de forma determinista.
+    #[cfg(test)]
+    pub(crate) fn exec_for_test(&self, sql: &str) -> SqliteResult<()> {
+        self.conn.lock().unwrap().execute_batch(sql)?;
+        Ok(())
+    }
+
+    /// La fila de una ruta junto con su `mtime` guardado, en una sola consulta:
+    /// el escáner necesita las dos cosas para decidir si la foto cambió in situ
+    /// —el tamaño y el puntaje/tags del `MediaItem`, y la fecha de modificación
+    /// de la firma—. `mtime` es `None` en las filas anteriores a esa columna.
+    /// `None` si la ruta no está indexada. El `mtime` queda fuera del `MediaItem`
+    /// —como el `phash` y las coordenadas— porque es un detalle del índice, no
+    /// algo que la galería muestre.
+    pub fn entry_with_mtime(&self, path: &str) -> SqliteResult<Option<(MediaItem, Option<i64>)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT {MEDIA_COLUMNS}, mtime FROM media_items WHERE original_path = ?1"),
+            params![path],
+            |row| Ok((row_to_item(row)?, row.get::<_, Option<i64>>(8)?)),
         )
         .optional()
     }
@@ -304,6 +345,35 @@ impl Database {
         conn.execute(
             "UPDATE media_items SET phash = ?1 WHERE original_path = ?2",
             params![phash as i64, path],
+        )?;
+        Ok(())
+    }
+
+    /// Pone en `NULL` el hash perceptual de una imagen ya indexada. Se usa al
+    /// reprocesar una foto cuyo hash nuevo no es fiable (p. ej. una imagen casi
+    /// plana): sin esto conservaría el hash viejo y la detección de duplicados la
+    /// seguiría agrupando con datos obsoletos. En una imagen sin hash es un no-op.
+    /// No hace nada si la ruta no está en el índice.
+    pub fn clear_phash(&self, path: &str) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET phash = NULL WHERE original_path = ?1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
+    /// Guarda la firma del archivo —su fecha de modificación (`mtime`, en
+    /// nanosegundos desde el epoch) y su tamaño— de una ruta ya indexada. Es lo
+    /// que, en el próximo escaneo, dice si la foto se editó in situ: una firma
+    /// distinta a la del disco dispara el reindexado. Se escribe al indexar (o
+    /// reindexar) la foto y al rellenar la firma de una fila vieja. No hace nada
+    /// si la ruta no está en el índice.
+    pub fn set_signature(&self, path: &str, mtime: i64, file_size: i64) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET mtime = ?1, file_size = ?2 WHERE original_path = ?3",
+            params![mtime, file_size, path],
         )?;
         Ok(())
     }
@@ -1046,7 +1116,51 @@ mod tests {
         let it = db.get_by_path(RUTA).unwrap().unwrap();
         assert_eq!(it.created_at, "2025-01-01 00:00:00");
         assert_eq!(it.thumbnail_path, "/otra.thumb");
-        assert_eq!(it.file_size, 99);
+    }
+
+    #[test]
+    fn reindexar_no_adelanta_el_tamano_de_una_fila_existente() {
+        let db = una_imagen();
+        let antes = db.get_by_path(RUTA).unwrap().unwrap().file_size;
+        let mut nuevo = item(RUTA, "image", "2025-01-01 00:00:00");
+        nuevo.file_size = 99;
+        db.insert_or_update_media(&nuevo).unwrap();
+
+        // El tamaño es la mitad de la firma y lo avanza sólo set_signature.
+        assert_eq!(db.get_by_path(RUTA).unwrap().unwrap().file_size, antes);
+    }
+
+    #[test]
+    fn un_alta_nueva_si_guarda_el_tamano() {
+        let db = Database::in_memory().unwrap();
+        let mut nuevo = item("/nueva.jpg", "image", "2025-01-01 00:00:00");
+        nuevo.file_size = 99;
+        db.insert_or_update_media(&nuevo).unwrap();
+
+        assert_eq!(db.get_by_path("/nueva.jpg").unwrap().unwrap().file_size, 99);
+    }
+
+    #[test]
+    fn reindexar_no_adelanta_la_firma_hasta_set_signature() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_signature("/a.jpg", 111, 10).unwrap();
+
+        // Reprocesado que reinserta con el tamaño nuevo y luego falla antes de
+        // guardar la firma: ni el mtime ni el tamaño deben avanzar.
+        let mut nuevo = item("/a.jpg", "image", "2024-01-01 10:00:00");
+        nuevo.file_size = 20;
+        db.insert_or_update_media(&nuevo).unwrap();
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(111));
+        assert_eq!(fila.file_size, 10);
+
+        // Recién set_signature, como último paso, adelanta las dos mitades.
+        db.set_signature("/a.jpg", 222, 20).unwrap();
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(222));
+        assert_eq!(fila.file_size, 20);
     }
 
     #[test]
@@ -1567,5 +1681,133 @@ mod tests {
         // Y las columnas nuevas ya se pueden usar.
         db.set_coordinates("/vieja.jpg", punto(7.0, 8.0)).unwrap();
         assert_eq!(db.geolocated().unwrap().len(), 1);
+    }
+
+    // --- Firma del archivo (mtime + size) -----------------------------------
+
+    #[test]
+    fn entry_with_mtime_es_none_si_la_ruta_no_esta_indexada() {
+        let db = Database::in_memory().unwrap();
+        assert!(db.entry_with_mtime("/no-esta.jpg").unwrap().is_none());
+    }
+
+    #[test]
+    fn entry_with_mtime_devuelve_la_fila_y_su_mtime_guardado() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        // Recién indexada, sin firma: la fila está y el mtime es None.
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(fila.original_path, "/a.jpg");
+        assert_eq!(mtime, None);
+
+        // Tras guardar la firma, el mismo método devuelve el mtime.
+        db.set_signature("/a.jpg", 1_700_000_000_123_456_789, 4096)
+            .unwrap();
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(1_700_000_000_123_456_789));
+        assert_eq!(fila.file_size, 4096);
+    }
+
+    #[test]
+    fn set_signature_guarda_el_mtime_y_el_tamano() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        db.set_signature("/a.jpg", 42, 999).unwrap();
+
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(42));
+        assert_eq!(fila.file_size, 999);
+    }
+
+    #[test]
+    fn set_signature_en_una_ruta_desconocida_no_hace_nada() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        db.set_signature("/otra.jpg", 42, 999).unwrap();
+
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.entry_with_mtime("/otra.jpg").unwrap().is_none());
+        assert_eq!(db.entry_with_mtime("/a.jpg").unwrap().unwrap().1, None);
+    }
+
+    #[test]
+    fn una_base_vieja_sin_la_columna_mtime_se_migra_y_conserva_sus_filas() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja.jpg', '/vieja.thumb', 'image', '2023-01-01 00:00:00', 7);",
+        )
+        .unwrap();
+
+        let db = Database::from_connection(conn).unwrap();
+
+        // La fila vieja sigue y no tiene firma todavía.
+        assert_eq!(db.count().unwrap(), 1);
+        let (fila, mtime) = db.entry_with_mtime("/vieja.jpg").unwrap().unwrap();
+        assert_eq!(fila.file_size, 7);
+        assert_eq!(mtime, None);
+
+        // Y la columna nueva ya se puede usar.
+        db.set_signature("/vieja.jpg", 5, 8).unwrap();
+        assert_eq!(
+            db.entry_with_mtime("/vieja.jpg").unwrap().unwrap().1,
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn migrar_dos_veces_la_columna_mtime_no_rompe_ni_borra_la_firma() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_signature("/a.jpg", 77, 3).unwrap();
+
+        db.init_tables().unwrap();
+        db.init_tables().unwrap();
+
+        assert_eq!(db.entry_with_mtime("/a.jpg").unwrap().unwrap().1, Some(77));
+    }
+
+    #[test]
+    fn clear_phash_saca_a_la_imagen_del_grupo_de_duplicados_y_la_vuelve_a_listar() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 9);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 9);
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+        assert!(db.images_missing_phash().unwrap().is_empty());
+
+        db.clear_phash("/a.jpg").unwrap();
+
+        assert!(db.duplicate_groups(0).unwrap().is_empty());
+        assert_eq!(
+            db.images_missing_phash().unwrap(),
+            vec!["/a.jpg".to_string()]
+        );
+    }
+
+    #[test]
+    fn clear_phash_en_una_ruta_desconocida_no_hace_nada() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 9);
+
+        db.clear_phash("/no-esta.jpg").unwrap();
+
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.images_missing_phash().unwrap().is_empty());
     }
 }
