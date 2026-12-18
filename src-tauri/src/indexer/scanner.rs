@@ -889,4 +889,42 @@ mod tests {
         // No inventa una firma.
         assert_eq!(mtime_guardado(&db, &fantasma), None);
     }
+
+    #[test]
+    fn dos_mtimes_anteriores_al_epoch_distintos_se_detectan_como_cambio() {
+        let tmp = Temp::new("firma-pre-epoch");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        let fijar = |segundos: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(&foto).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(segundos))
+        };
+        if fijar(2).is_err() {
+            eprintln!("el FS de pruebas no admite mtimes anteriores al epoch: se omite");
+            return;
+        }
+        let (mtime, _) = indexar_con_firma(&db, &foto);
+        assert!(mtime < 0, "el mtime pre-epoch se guarda con signo");
+
+        // Mismo tamaño, un segundo más cerca del epoch (también anterior).
+        fijar(1).unwrap();
+
+        assert!(reconcile_entry(&db, &foto, "image", None));
+    }
+
+    #[test]
+    fn si_falla_invalidar_la_miniatura_la_foto_queda_pendiente() {
+        let tmp = Temp::new("firma-invalidar-falla");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        indexar_con_firma(&db, &foto);
+        // Un directorio donde va la miniatura: remove_file falla (no es NotFound).
+        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
+        std::fs::create_dir_all(&miniatura).unwrap();
+
+        guardar(&tmp.0, "a.png", true, 0.0);
+
+        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+    }
 }

@@ -1709,4 +1709,32 @@ mod tests {
 
         assert_eq!(db.entry_with_mtime("/a.jpg").unwrap().unwrap().1, Some(77));
     }
+
+    #[test]
+    fn clear_phash_saca_a_la_imagen_del_grupo_de_duplicados_y_la_vuelve_a_listar() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 9);
+        con_hash(&db, "/b.jpg", "2024-01-02 10:00:00", 9);
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
+        assert!(db.images_missing_phash().unwrap().is_empty());
+
+        db.clear_phash("/a.jpg").unwrap();
+
+        assert!(db.duplicate_groups(0).unwrap().is_empty());
+        assert_eq!(
+            db.images_missing_phash().unwrap(),
+            vec!["/a.jpg".to_string()]
+        );
+    }
+
+    #[test]
+    fn clear_phash_en_una_ruta_desconocida_no_hace_nada() {
+        let db = Database::in_memory().unwrap();
+        con_hash(&db, "/a.jpg", "2024-01-01 10:00:00", 9);
+
+        db.clear_phash("/no-esta.jpg").unwrap();
+
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.images_missing_phash().unwrap().is_empty());
+    }
 }
