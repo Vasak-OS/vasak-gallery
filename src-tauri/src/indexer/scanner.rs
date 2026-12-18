@@ -1,5 +1,6 @@
 use crate::indexer::database::{Database, MediaItem};
 use crate::indexer::gps::{self, Coordinates};
+use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash::is_reliable;
 use crate::indexer::thumbnail::{
     generate_image_thumbnail_in, generate_video_thumbnail, is_image, is_video,
@@ -154,17 +155,23 @@ fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
 /// edición de puntaje/tags hecha desde otra app se refleja aunque la imagen en sí
 /// no se reindexe. Sin sidecar (o si no se lee) se conserva lo que haya en la
 /// cache; sólo se escribe si algo cambió. Los videos no llevan sidecar.
-fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, existing: &MediaItem) {
+pub(crate) fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, existing: &MediaItem) {
     if media_type != "image" {
         return;
     }
-    if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
-        if meta.rating != existing.rating || meta.tags != existing.tags {
-            let key = path.to_str().unwrap_or("");
-            let _ = db.set_rating(key, meta.rating);
-            let _ = db.set_tags(key, &meta.tags);
+    // Leer el sidecar y aplicarlo a la cache va bajo el candado por ruta, el mismo
+    // que toma `commit_sidecar_edit`: así este refresco nunca copia al índice el
+    // valor transitorio que una edición en curso dejó en el sidecar entre su
+    // escritura y su reversión. Espera a que la edición termine y lee el definitivo.
+    with_path_lock(path, || {
+        if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
+            if meta.rating != existing.rating || meta.tags != existing.tags {
+                let key = path.to_str().unwrap_or("");
+                let _ = db.set_rating(key, meta.rating);
+                let _ = db.set_tags(key, &meta.tags);
+            }
         }
-    }
+    });
 }
 
 /// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
@@ -303,91 +310,100 @@ fn process_candidate(
         }
     };
 
-    // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
-    // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
-    // autoritativo más abajo (puede limpiar); `None` —sin sidecar o ilegible—
-    // conserva lo que haya en la cache.
-    let sidecar = if media_type == "image" {
-        crate::indexer::xmp::read_sidecar(path)
-    } else {
-        None
-    };
-    let (rating, tags) = match &sidecar {
-        Some(meta) => (meta.rating, meta.tags.clone()),
-        None => (None, Vec::new()),
-    };
-
-    let item = MediaItem {
-        id: 0,
-        original_path: path.to_string_lossy().to_string(),
-        thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
-        media_type: media_type.to_string(),
-        created_at: capture_datetime(exif_dt, path),
-        file_size,
-        rating,
-        tags,
-    };
-    if let Err(e) = db.insert_or_update_media(&item) {
-        info!("Error inserting media item: {}", e);
-        return false;
-    }
-
-    // Todos los derivados tienen que quedar al día ANTES de avanzar la firma; si
-    // alguno falla, `derived_ok` queda en `false` y la firma no se escribe, así la
-    // foto se reprocesa en el próximo escaneo en vez de quedar certificada con
-    // datos a medias.
-    let mut derived_ok = true;
-
-    // Puntaje y tags: si hubo sidecar legible, se aplican autoritativos (incluso
-    // vaciándolos), para que una edición que los borró se refleje en el mismo
-    // escaneo y no quede el valor viejo que preserva el COALESCE del alta. Sin
-    // sidecar no se tocan. Un fallo acá también frena la firma: si no, una
-    // limpieza de puntaje o tags que falló quedaría certificada como al día con el
-    // valor viejo.
-    if sidecar.is_some() {
-        if let Err(e) = db.set_rating(&item.original_path, item.rating) {
-            info!("Error saving rating: {}", e);
-            derived_ok = false;
-        }
-        if let Err(e) = db.set_tags(&item.original_path, &item.tags) {
-            info!("Error saving tags: {}", e);
-            derived_ok = false;
-        }
-    }
-
-    // La ubicación y el hash. La ubicación se guarda para toda imagen que se pudo
-    // leer —con coordenadas o sin ellas—, lo que de paso la marca comprobada. El
-    // hash se guarda si es fiable; si no (p. ej. una foto editada hasta quedar
-    // casi plana) se limpia el viejo, para no agrupar con datos obsoletos.
-    if let Some(c) = coords {
-        if let Err(e) = db.set_coordinates(&item.original_path, c) {
-            info!("Error saving GPS coordinates: {}", e);
-            derived_ok = false;
-        }
-    }
-    if let Some(ph) = phash {
-        let result = if is_reliable(ph) {
-            db.set_phash(&item.original_path, ph)
+    // Desde la lectura del sidecar hasta el final se toma el candado por ruta, el
+    // mismo que usa `commit_sidecar_edit`. El trabajo caro (miniatura y hash) ya
+    // quedó afuera, así que el escaneo en paralelo no se serializa salvo con una
+    // edición concurrente de ESTA misma foto: ahí el candado garantiza que el
+    // puntaje y los tags que se aplican a la cache salen del sidecar definitivo, no
+    // del valor transitorio que una edición deja entre su escritura y su reversión.
+    with_path_lock(path, || {
+        // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
+        // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
+        // autoritativo más abajo (puede limpiar); `None` —sin sidecar o ilegible—
+        // conserva lo que haya en la cache.
+        let sidecar = if media_type == "image" {
+            crate::indexer::xmp::read_sidecar(path)
         } else {
-            db.clear_phash(&item.original_path)
+            None
         };
-        if let Err(e) = result {
-            info!("Error saving perceptual hash: {}", e);
-            derived_ok = false;
-        }
-    }
+        let (rating, tags) = match &sidecar {
+            Some(meta) => (meta.rating, meta.tags.clone()),
+            None => (None, Vec::new()),
+        };
 
-    // La firma es lo ÚLTIMO, y sólo si los derivados quedaron escritos: así nunca
-    // dice «al día» sobre datos que no se actualizaron. Si algo falló, no avanza
-    // y la foto se reconsidera en el próximo escaneo.
-    if !derived_ok {
-        return false;
-    }
-    if let Err(e) = db.set_signature(&item.original_path, mtime, file_size) {
-        info!("Error saving file signature: {}", e);
-        return false;
-    }
-    true
+        let item = MediaItem {
+            id: 0,
+            original_path: path.to_string_lossy().to_string(),
+            thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
+            media_type: media_type.to_string(),
+            created_at: capture_datetime(exif_dt, path),
+            file_size,
+            rating,
+            tags,
+        };
+        if let Err(e) = db.insert_or_update_media(&item) {
+            info!("Error inserting media item: {}", e);
+            return false;
+        }
+
+        // Todos los derivados tienen que quedar al día ANTES de avanzar la firma;
+        // si alguno falla, `derived_ok` queda en `false` y la firma no se escribe,
+        // así la foto se reprocesa en el próximo escaneo en vez de quedar
+        // certificada con datos a medias.
+        let mut derived_ok = true;
+
+        // Puntaje y tags: si hubo sidecar legible, se aplican autoritativos (incluso
+        // vaciándolos), para que una edición que los borró se refleje en el mismo
+        // escaneo y no quede el valor viejo que preserva el COALESCE del alta. Sin
+        // sidecar no se tocan. Un fallo acá también frena la firma: si no, una
+        // limpieza de puntaje o tags que falló quedaría certificada como al día con
+        // el valor viejo.
+        if sidecar.is_some() {
+            if let Err(e) = db.set_rating(&item.original_path, item.rating) {
+                info!("Error saving rating: {}", e);
+                derived_ok = false;
+            }
+            if let Err(e) = db.set_tags(&item.original_path, &item.tags) {
+                info!("Error saving tags: {}", e);
+                derived_ok = false;
+            }
+        }
+
+        // La ubicación y el hash. La ubicación se guarda para toda imagen que se
+        // pudo leer —con coordenadas o sin ellas—, lo que de paso la marca
+        // comprobada. El hash se guarda si es fiable; si no (p. ej. una foto editada
+        // hasta quedar casi plana) se limpia el viejo, para no agrupar con datos
+        // obsoletos.
+        if let Some(c) = coords {
+            if let Err(e) = db.set_coordinates(&item.original_path, c) {
+                info!("Error saving GPS coordinates: {}", e);
+                derived_ok = false;
+            }
+        }
+        if let Some(ph) = phash {
+            let result = if is_reliable(ph) {
+                db.set_phash(&item.original_path, ph)
+            } else {
+                db.clear_phash(&item.original_path)
+            };
+            if let Err(e) = result {
+                info!("Error saving perceptual hash: {}", e);
+                derived_ok = false;
+            }
+        }
+
+        // La firma es lo ÚLTIMO, y sólo si los derivados quedaron escritos: así
+        // nunca dice «al día» sobre datos que no se actualizaron. Si algo falló, no
+        // avanza y la foto se reconsidera en el próximo escaneo.
+        if !derived_ok {
+            return false;
+        }
+        if let Err(e) = db.set_signature(&item.original_path, mtime, file_size) {
+            info!("Error saving file signature: {}", e);
+            return false;
+        }
+        true
+    })
 }
 
 pub async fn scan_media_directories(
