@@ -1182,4 +1182,48 @@ mod tests {
 
         assert_eq!(puntaje(&db, &foto), Some(3));
     }
+
+    /// Fija `XDG_CACHE_HOME` y lo restaura al soltarse (también si la prueba
+    /// entra en pánico).
+    struct CacheHome(Option<std::ffi::OsString>);
+
+    impl CacheHome {
+        fn fijar(dir: &Path) -> Self {
+            let previo = std::env::var_os("XDG_CACHE_HOME");
+            std::env::set_var("XDG_CACHE_HOME", dir);
+            CacheHome(previo)
+        }
+    }
+
+    impl Drop for CacheHome {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+                None => std::env::remove_var("XDG_CACHE_HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn sin_carpeta_de_miniaturas_resuelta_reprocesar_tambien_regenera() {
+        // Es la única prueba que lee XDG_CACHE_HOME (las demás pasan su carpeta
+        // de miniaturas), así que fijarla no choca con otra en paralelo.
+        let tmp = Temp::new("proc-regenera-none");
+        let cache = tmp.0.join("cache");
+        let _env = CacheHome::fijar(&cache);
+        let thumbs = crate::indexer::thumbnail::get_thumbnails_dir().unwrap();
+        assert!(thumbs.starts_with(&cache));
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        // Miniatura vieja en la cache del sistema (la de este XDG_CACHE_HOME).
+        crate::indexer::thumbnail::generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
+        let antes = std::fs::read(&miniatura).unwrap();
+
+        // Edición in situ y reproceso sin carpeta explícita (`None`).
+        guardar(&tmp.0, "a.png", false, 3.0);
+        assert!(process_candidate(&db, &foto, "image", None));
+
+        assert_ne!(std::fs::read(&miniatura).unwrap(), antes);
+    }
 }
