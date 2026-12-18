@@ -213,11 +213,16 @@ fn reconcile_entry(db: &Database, path: &Path, media_type: &str) -> bool {
             false
         }
         _ => {
-            // Firma distinta: edición in situ. Se reencola; `process_candidate`
+            // Firma distinta: edición in situ. Se refresca el sidecar acá mismo
+            // —el XMP legible es autoritativo, incluso vaciando puntaje y tags—
+            // para que ese cambio se aplique aunque después el reproceso de
+            // contenido falle (EXIF o miniatura ilegibles) y `process_candidate`
+            // salga antes de leer el sidecar. Después se reencola: la firma sigue
+            // pendiente hasta que el reproceso termine bien. `process_candidate`
             // regenera la miniatura desde el original (no se reusa la cacheada) y
-            // la reemplaza de forma atómica al final, sólo con los datos derivados
-            // al día. No se borra nada acá: si el reproceso falla, la miniatura
-            // vieja sigue mostrándose y la foto se reintenta en el próximo escaneo.
+            // la reemplaza de forma atómica. No se borra nada acá: si el reproceso
+            // falla, la miniatura vieja sigue mostrándose y se reintenta luego.
+            refresh_sidecar(db, path, media_type, &existing);
             true
         }
     }
