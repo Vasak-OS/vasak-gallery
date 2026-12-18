@@ -50,6 +50,17 @@ pub fn generate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, S
     generate_image_thumbnail_in(image_path, &thumbnails_dir)
 }
 
+/// Como `generate_image_thumbnail`, pero resolviendo la carpeta de cache contra
+/// el sistema y **regenerando siempre** desde el original (`regenerate_image_thumbnail_in`),
+/// sin reusar la miniatura cacheada. Es el camino sin carpeta explícita para
+/// reprocesar un candidato editado in situ: una cacheada por ruta puede ser de
+/// una edición anterior o huérfana de un alta fallida, y reusarla guardaría una
+/// firma nueva junto a una miniatura y un hash viejos.
+pub fn regenerate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
+    let thumbnails_dir = get_thumbnails_dir()?;
+    regenerate_image_thumbnail_in(image_path, &thumbnails_dir)
+}
+
 /// Genera la miniatura de una imagen dentro de `thumbnails_dir` y devuelve su
 /// ruta y su hash perceptual. La carpeta se recibe como parámetro —en vez de
 /// resolverla contra la cache del sistema— para poder probar todo el camino

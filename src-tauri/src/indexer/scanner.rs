@@ -2,8 +2,8 @@ use crate::indexer::database::{Database, MediaItem};
 use crate::indexer::gps::{self, Coordinates};
 use crate::indexer::phash::is_reliable;
 use crate::indexer::thumbnail::{
-    generate_image_thumbnail, generate_image_thumbnail_in, generate_video_thumbnail, is_image,
-    is_video, regenerate_image_thumbnail_in,
+    generate_image_thumbnail_in, generate_video_thumbnail, is_image, is_video,
+    regenerate_image_thumbnail, regenerate_image_thumbnail_in,
 };
 use chrono::Local;
 use log::info;
@@ -290,7 +290,7 @@ fn process_candidate(
         "image" => match thumbnails_dir {
             Some(dir) => regenerate_image_thumbnail_in(path, dir)
                 .map(|fp| (fp.thumbnail_path, Some(fp.phash))),
-            None => generate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
+            None => regenerate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
         },
         "video" => generate_video_thumbnail(path).map(|p| (p, None)),
         _ => return false,
