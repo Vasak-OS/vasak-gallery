@@ -1101,7 +1101,51 @@ mod tests {
         let it = db.get_by_path(RUTA).unwrap().unwrap();
         assert_eq!(it.created_at, "2025-01-01 00:00:00");
         assert_eq!(it.thumbnail_path, "/otra.thumb");
-        assert_eq!(it.file_size, 99);
+    }
+
+    #[test]
+    fn reindexar_no_adelanta_el_tamano_de_una_fila_existente() {
+        let db = una_imagen();
+        let antes = db.get_by_path(RUTA).unwrap().unwrap().file_size;
+        let mut nuevo = item(RUTA, "image", "2025-01-01 00:00:00");
+        nuevo.file_size = 99;
+        db.insert_or_update_media(&nuevo).unwrap();
+
+        // El tamaño es la mitad de la firma y lo avanza sólo set_signature.
+        assert_eq!(db.get_by_path(RUTA).unwrap().unwrap().file_size, antes);
+    }
+
+    #[test]
+    fn un_alta_nueva_si_guarda_el_tamano() {
+        let db = Database::in_memory().unwrap();
+        let mut nuevo = item("/nueva.jpg", "image", "2025-01-01 00:00:00");
+        nuevo.file_size = 99;
+        db.insert_or_update_media(&nuevo).unwrap();
+
+        assert_eq!(db.get_by_path("/nueva.jpg").unwrap().unwrap().file_size, 99);
+    }
+
+    #[test]
+    fn reindexar_no_adelanta_la_firma_hasta_set_signature() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_signature("/a.jpg", 111, 10).unwrap();
+
+        // Reprocesado que reinserta con el tamaño nuevo y luego falla antes de
+        // guardar la firma: ni el mtime ni el tamaño deben avanzar.
+        let mut nuevo = item("/a.jpg", "image", "2024-01-01 10:00:00");
+        nuevo.file_size = 20;
+        db.insert_or_update_media(&nuevo).unwrap();
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(111));
+        assert_eq!(fila.file_size, 10);
+
+        // Recién set_signature, como último paso, adelanta las dos mitades.
+        db.set_signature("/a.jpg", 222, 20).unwrap();
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(222));
+        assert_eq!(fila.file_size, 20);
     }
 
     #[test]
