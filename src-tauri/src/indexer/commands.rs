@@ -643,4 +643,84 @@ mod tests {
 
         assert_eq!(r, Err("boom".to_string()));
     }
+
+    // ── carrera escaneo ↔ guardado (#74) ──
+
+    /// Reproduce la carrera: la edición escribe el sidecar nuevo (5 estrellas) y la
+    /// cache falla; mientras el cierre `cache_update` está corriendo —el sidecar ya
+    /// tiene el valor sin confirmar— un escaneo de fondo (en otro hilo) intenta
+    /// refrescar la foto desde el sidecar. Devuelve el puntaje que quedó en la
+    /// cache al terminar todo. Con el candado por ruta el escaneo espera a la
+    /// reversión; sin él, lee el 5 transitorio y lo deja pegado en la cache.
+    fn puntaje_en_cache_tras_un_escaneo_durante_un_guardado_fallido(
+        nombre: &str,
+        sidecar_previo: Option<&str>,
+        cache_inicial: Option<u8>,
+    ) -> Option<u8> {
+        let dir = DirTemporal::nuevo(nombre);
+        let img = dir.imagen();
+        if let Some(xml) = sidecar_previo {
+            std::fs::write(xmp::sidecar_path(&img), xml).unwrap();
+        }
+        let ruta = img.to_str().unwrap().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(&ruta, "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_rating(&ruta, cache_inicial).unwrap();
+
+        let r = std::thread::scope(|s| {
+            let mut escaneo = None;
+            let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+                let (arranco_tx, arranco_rx) = std::sync::mpsc::channel();
+                let (db, ruta, img) = (&db, &ruta, &img);
+                escaneo = Some(s.spawn(move || {
+                    arranco_tx.send(()).unwrap();
+                    let existente = db.get_by_path(ruta).unwrap().unwrap();
+                    crate::indexer::scanner::refresh_sidecar(db, img, "image", &existente);
+                }));
+                // Se espera a que el escaneo arranque y se le da margen para que,
+                // sin candado, alcance a leer el sidecar transitorio y escribir la
+                // cache antes de que el guardado revierta.
+                arranco_rx.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Err("boom".into())
+            });
+            // El join va afuera del cierre: adentro, con el candado, sería un
+            // interbloqueo.
+            escaneo.unwrap().join().unwrap();
+            r
+        });
+
+        assert_eq!(r, Err("boom".to_string()));
+        db.get_by_path(&ruta).unwrap().unwrap().rating
+    }
+
+    #[test]
+    fn un_escaneo_durante_un_guardado_fallido_no_deja_el_valor_sin_confirmar_con_sidecar_previo() {
+        let rating = puntaje_en_cache_tras_un_escaneo_durante_un_guardado_fallido(
+            "carrera-previo",
+            Some(PREVIO),
+            Some(2),
+        );
+
+        assert_eq!(
+            rating,
+            Some(2),
+            "la cache debe conservar el valor confirmado"
+        );
+    }
+
+    #[test]
+    fn un_escaneo_durante_un_guardado_fallido_no_deja_el_valor_sin_confirmar_sin_sidecar_previo() {
+        let rating = puntaje_en_cache_tras_un_escaneo_durante_un_guardado_fallido(
+            "carrera-sin-previo",
+            None,
+            None,
+        );
+
+        assert_eq!(
+            rating, None,
+            "sin sidecar previo el valor transitorio quedaría pegado para siempre"
+        );
+    }
 }

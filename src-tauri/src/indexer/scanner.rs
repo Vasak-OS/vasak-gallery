@@ -974,6 +974,61 @@ mod tests {
             .rating
     }
 
+    /// Un guardado en curso deja un sidecar transitorio (5 estrellas) y lo revierte
+    /// (`sidecar_previo`). Mientras tiene el candado, otro hilo procesa la foto como
+    /// lo haría el escaneo. Devuelve el puntaje que quedó en la cache.
+    fn puntaje_tras_procesar_durante_un_guardado_fallido(
+        nombre: &str,
+        sidecar_previo: Option<u8>,
+    ) -> Option<u8> {
+        let tmp = Temp::new(nombre);
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        if sidecar_previo.is_some() {
+            escribir_sidecar(&foto, sidecar_previo, &[]);
+        }
+
+        std::thread::scope(|s| {
+            let mut escaneo = None;
+            with_path_lock(&foto, || {
+                // Ventana de la edición: sidecar nuevo escrito, aún sin confirmar.
+                escribir_sidecar(&foto, Some(5), &[]);
+                escaneo = Some(s.spawn(|| process_candidate(&db, &foto, "image", Some(&thumbs))));
+                // Margen para que, sin candado, el procesamiento (miniatura incluida)
+                // alcance a leer el sidecar transitorio antes de la reversión.
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                // La cache falló: se revierte el sidecar a su contenido previo.
+                match sidecar_previo {
+                    Some(r) => escribir_sidecar(&foto, Some(r), &[]),
+                    None => std::fs::remove_file(crate::indexer::xmp::sidecar_path(&foto)).unwrap(),
+                }
+            });
+            assert!(escaneo.unwrap().join().unwrap());
+        });
+
+        puntaje(&db, &foto)
+    }
+
+    #[test]
+    fn procesar_durante_un_guardado_fallido_no_copia_el_valor_sin_confirmar_con_sidecar_previo() {
+        let rating =
+            puntaje_tras_procesar_durante_un_guardado_fallido("carrera-proc-prev", Some(2));
+
+        assert_eq!(
+            rating,
+            Some(2),
+            "debe indexar el sidecar revertido, no el 5"
+        );
+    }
+
+    #[test]
+    fn procesar_durante_un_guardado_fallido_no_copia_el_valor_sin_confirmar_sin_sidecar_previo() {
+        let rating = puntaje_tras_procesar_durante_un_guardado_fallido("carrera-proc-sin", None);
+
+        assert_eq!(rating, None, "sin sidecar previo el 5 quedaría pegado");
+    }
+
     #[test]
     fn procesar_una_imagen_nueva_la_indexa_con_hash_y_firma() {
         let tmp = Temp::new("proc-nueva");
