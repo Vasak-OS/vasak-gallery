@@ -39,22 +39,10 @@ fn path_hash(media_path: &Path) -> String {
 /// La ruta de la miniatura que le corresponde a un archivo dentro de
 /// `thumbnails_dir`, derivada de su ruta. Como la miniatura se cachea por ruta y
 /// no por contenido, una foto editada in situ conserva este nombre: el reindexado
-/// tiene que invalidar la miniatura vieja ([`remove_cached_thumbnail`]) para que
-/// se regenere con el contenido nuevo.
+/// la regenera siempre desde el original ([`regenerate_image_thumbnail_in`]) para
+/// reflejar el contenido nuevo, en vez de reusar la cacheada.
 pub fn thumbnail_path_for(media_path: &Path, thumbnails_dir: &Path) -> PathBuf {
     thumbnails_dir.join(format!("{}.jpg", path_hash(media_path)))
-}
-
-/// Borra la miniatura cacheada de un archivo, si está. Se usa al reindexar una
-/// foto editada in situ: sin esto, `generate_*_thumbnail` encontraría la
-/// miniatura vieja en cache (misma ruta → mismo nombre) y la devolvería tal cual,
-/// dejando la miniatura desactualizada. Que no exista no es un error (devuelve
-/// `Ok`): puede no haberse generado todavía.
-pub fn remove_cached_thumbnail(media_path: &Path, thumbnails_dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(thumbnail_path_for(media_path, thumbnails_dir)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
 }
 
 pub fn generate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
@@ -92,6 +80,41 @@ pub fn generate_image_thumbnail_in(
         }
     }
 
+    render_image_thumbnail(image_path, thumbnails_dir, &hash, thumbnail_path)
+}
+
+/// Regenera la miniatura SIEMPRE desde el original, sin reusar la que haya en
+/// cache. Es lo que usa el escaneo al procesar un candidato (una ruta nueva o
+/// editada in situ): esas rutas siempre necesitan la miniatura fresca. Reusar la
+/// cacheada devolvería el contenido viejo de una foto editada, o la miniatura
+/// huérfana que dejó un intento anterior que generó la miniatura pero falló
+/// después (al leer el EXIF o al insertar la fila). Al no borrar nada antes y
+/// guardar de forma atómica (temporal + `rename`), si la regeneración falla la
+/// miniatura anterior queda intacta y la foto se reintenta en el próximo
+/// escaneo; si tiene éxito, reemplaza a la vieja en una sola operación, sin una
+/// ventana en la que la foto se quede sin miniatura.
+pub fn regenerate_image_thumbnail_in(
+    image_path: &Path,
+    thumbnails_dir: &Path,
+) -> Result<ImageFingerprint, String> {
+    std::fs::create_dir_all(thumbnails_dir)
+        .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
+
+    let hash = path_hash(image_path);
+    let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
+
+    render_image_thumbnail(image_path, thumbnails_dir, &hash, thumbnail_path)
+}
+
+/// Decodifica el original, lo redimensiona, lo guarda de forma atómica y
+/// devuelve la huella. No mira la cache: siempre (re)genera. `hash` y
+/// `thumbnail_path` los calcula quien llama (los dos caminos públicos de arriba).
+fn render_image_thumbnail(
+    image_path: &Path,
+    thumbnails_dir: &Path,
+    hash: &str,
+    thumbnail_path: PathBuf,
+) -> Result<ImageFingerprint, String> {
     let img = image::open(image_path)
         .map_err(|e| format!("Error reading image '{}': {}", image_path.display(), e))?
         .to_rgb8();

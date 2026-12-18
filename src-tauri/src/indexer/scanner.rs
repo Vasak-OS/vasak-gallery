@@ -3,7 +3,7 @@ use crate::indexer::gps::{self, Coordinates};
 use crate::indexer::phash::is_reliable;
 use crate::indexer::thumbnail::{
     generate_image_thumbnail, generate_image_thumbnail_in, generate_video_thumbnail, is_image,
-    is_video,
+    is_video, regenerate_image_thumbnail_in,
 };
 use chrono::Local;
 use log::info;
@@ -181,18 +181,14 @@ fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, existing: &Medi
 ///   sin reprocesar; así una biblioteca grande no se reindexa entera de golpe al
 ///   actualizar. Una edición in situ hecha *antes* de esta función no se detecta
 ///   —queda como estaba—; desde acá en adelante sí.
-/// - **Firma distinta** → `true`: la foto se editó in situ; se invalida su
-///   miniatura cacheada (por ruta, no por contenido) y se reencola para
-///   reprocesarla entera y que nada quede a medias.
+/// - **Firma distinta** → `true`: la foto se editó in situ; se reencola para
+///   reprocesarla entera y que nada quede a medias. La miniatura no se borra acá:
+///   `process_candidate` la regenera siempre desde el original y la reemplaza de
+///   forma atómica, así nunca hay una ventana sin miniatura si algo falla.
 /// - **No se puede leer la firma del disco** (archivo inaccesible un momento) →
 ///   `false`: no se reprocesa a ciegas; se refresca el sidecar y se reintenta en
 ///   el próximo escaneo.
-fn reconcile_entry(
-    db: &Database,
-    path: &Path,
-    media_type: &str,
-    thumbnails_dir: Option<&Path>,
-) -> bool {
+fn reconcile_entry(db: &Database, path: &Path, media_type: &str) -> bool {
     let key = path.to_str().unwrap_or("");
     let Ok(Some((existing, stored_mtime))) = db.entry_with_mtime(key) else {
         // No indexado (o error de lectura): tratarlo como nuevo. Un error de base
@@ -217,17 +213,11 @@ fn reconcile_entry(
             false
         }
         _ => {
-            // Firma distinta: edición in situ. Hay que regenerar la miniatura, que
-            // se cachea por ruta y sin esto se devolvería la vieja. Si la
-            // invalidación falla (p. ej. la cache sin permiso de borrado), no se
-            // reencola: reprocesar devolvería la miniatura vieja y se guardaría la
-            // firma nueva, dando por fresca una foto que no lo está. Se deja
-            // pendiente para reintentar en el próximo escaneo.
-            if let Some(dir) = thumbnails_dir {
-                if crate::indexer::thumbnail::remove_cached_thumbnail(path, dir).is_err() {
-                    return false;
-                }
-            }
+            // Firma distinta: edición in situ. Se reencola; `process_candidate`
+            // regenera la miniatura desde el original (no se reusa la cacheada) y
+            // la reemplaza de forma atómica al final, sólo con los datos derivados
+            // al día. No se borra nada acá: si el reproceso falla, la miniatura
+            // vieja sigue mostrándose y la foto se reintenta en el próximo escaneo.
             true
         }
     }
@@ -285,12 +275,16 @@ fn process_candidate(
     };
 
     // Las imágenes traen además su hash perceptual (para agrupar duplicados),
-    // calculado de la misma decodificación que la miniatura; los videos no.
+    // calculado de la misma decodificación que la miniatura; los videos no. La
+    // miniatura se REGENERA siempre desde el original: un candidato es una ruta
+    // nueva o editada, nunca una sin cambios, así que reusar la cacheada
+    // devolvería el contenido viejo de una edición o una miniatura huérfana de un
+    // intento anterior fallido. El guardado es atómico, así que no hay ventana sin
+    // miniatura si algo falla.
     let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match media_type {
         "image" => match thumbnails_dir {
-            Some(dir) => {
-                generate_image_thumbnail_in(path, dir).map(|fp| (fp.thumbnail_path, Some(fp.phash)))
-            }
+            Some(dir) => regenerate_image_thumbnail_in(path, dir)
+                .map(|fp| (fp.thumbnail_path, Some(fp.phash))),
             None => generate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
         },
         "video" => generate_video_thumbnail(path).map(|p| (p, None)),
@@ -333,22 +327,33 @@ fn process_candidate(
         return false;
     }
 
+    // Todos los derivados tienen que quedar al día ANTES de avanzar la firma; si
+    // alguno falla, `derived_ok` queda en `false` y la firma no se escribe, así la
+    // foto se reprocesa en el próximo escaneo en vez de quedar certificada con
+    // datos a medias.
+    let mut derived_ok = true;
+
     // Puntaje y tags: si hubo sidecar legible, se aplican autoritativos (incluso
     // vaciándolos), para que una edición que los borró se refleje en el mismo
     // escaneo y no quede el valor viejo que preserva el COALESCE del alta. Sin
-    // sidecar no se tocan. Su fallo no es crítico —el próximo escaneo reconcilia
-    // desde el sidecar—, así que no bloquea la firma.
+    // sidecar no se tocan. Un fallo acá también frena la firma: si no, una
+    // limpieza de puntaje o tags que falló quedaría certificada como al día con el
+    // valor viejo.
     if sidecar.is_some() {
-        let _ = db.set_rating(&item.original_path, item.rating);
-        let _ = db.set_tags(&item.original_path, &item.tags);
+        if let Err(e) = db.set_rating(&item.original_path, item.rating) {
+            info!("Error saving rating: {}", e);
+            derived_ok = false;
+        }
+        if let Err(e) = db.set_tags(&item.original_path, &item.tags) {
+            info!("Error saving tags: {}", e);
+            derived_ok = false;
+        }
     }
 
-    // Los derivados que tienen que quedar al día ANTES de avanzar la firma: la
-    // ubicación y el hash. La ubicación se guarda para toda imagen que se pudo
+    // La ubicación y el hash. La ubicación se guarda para toda imagen que se pudo
     // leer —con coordenadas o sin ellas—, lo que de paso la marca comprobada. El
     // hash se guarda si es fiable; si no (p. ej. una foto editada hasta quedar
     // casi plana) se limpia el viejo, para no agrupar con datos obsoletos.
-    let mut derived_ok = true;
     if let Some(c) = coords {
         if let Err(e) = db.set_coordinates(&item.original_path, c) {
             info!("Error saving GPS coordinates: {}", e);
@@ -412,7 +417,7 @@ pub async fn scan_media_directories(
             } else {
                 continue;
             };
-            if reconcile_entry(db, path, media_type, thumbnails_dir.as_deref()) {
+            if reconcile_entry(db, path, media_type) {
                 candidates.push((path.to_path_buf(), media_type));
             }
         }
