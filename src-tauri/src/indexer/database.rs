@@ -334,6 +334,20 @@ impl Database {
         Ok(())
     }
 
+    /// Pone en `NULL` el hash perceptual de una imagen ya indexada. Se usa al
+    /// reprocesar una foto cuyo hash nuevo no es fiable (p. ej. una imagen casi
+    /// plana): sin esto conservaría el hash viejo y la detección de duplicados la
+    /// seguiría agrupando con datos obsoletos. En una imagen sin hash es un no-op.
+    /// No hace nada si la ruta no está en el índice.
+    pub fn clear_phash(&self, path: &str) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET phash = NULL WHERE original_path = ?1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
     /// Guarda la firma del archivo —su fecha de modificación (`mtime`, en
     /// nanosegundos desde el epoch) y su tamaño— de una ruta ya indexada. Es lo
     /// que, en el próximo escaneo, dice si la foto se editó in situ: una firma

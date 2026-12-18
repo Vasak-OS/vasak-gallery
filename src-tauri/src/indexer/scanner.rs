@@ -48,7 +48,7 @@ pub fn get_media_directories() -> Vec<PathBuf> {
 }
 
 /// La firma barata de un archivo para detectar una edición in situ: su fecha de
-/// modificación (en nanosegundos desde el epoch) y su tamaño. No lee el
+/// modificación (en nanosegundos con signo desde el epoch) y su tamaño. No lee el
 /// contenido —sólo un `stat`—, así que comparar la firma guardada con la del
 /// disco cuesta casi nada en cada escaneo. Dos ediciones que dejaran el mismo
 /// mtime y el mismo tamaño no se distinguirían, pero una edición real cambia al
@@ -56,14 +56,16 @@ pub fn get_media_directories() -> Vec<PathBuf> {
 fn file_signature(path: &Path) -> Option<(i64, i64)> {
     let meta = std::fs::metadata(path).ok()?;
     let size = meta.len() as i64;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        // Un mtime anterior al epoch (raro) no puede dar una duración: se trata
-        // como 0, un valor estable que igual detecta cambios por el tamaño o por
-        // un mtime posterior.
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    let modified = meta.modified().ok()?;
+    // El mtime se guarda con signo relativo al epoch: positivo después, negativo
+    // antes. Aplastar todo lo anterior al epoch a 0 haría que dos ediciones con
+    // mtime pre-epoch distinto quedaran con la misma firma y una no se detectara.
+    let mtime = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+        Err(e) => i64::try_from(e.duration().as_nanos())
+            .map(|n| -n)
+            .unwrap_or(i64::MIN),
+    };
     Some((mtime, size))
 }
 
@@ -216,13 +218,163 @@ fn reconcile_entry(
         }
         _ => {
             // Firma distinta: edición in situ. Hay que regenerar la miniatura, que
-            // se cachea por ruta y sin esto se devolvería la vieja.
+            // se cachea por ruta y sin esto se devolvería la vieja. Si la
+            // invalidación falla (p. ej. la cache sin permiso de borrado), no se
+            // reencola: reprocesar devolvería la miniatura vieja y se guardaría la
+            // firma nueva, dando por fresca una foto que no lo está. Se deja
+            // pendiente para reintentar en el próximo escaneo.
             if let Some(dir) = thumbnails_dir {
-                let _ = crate::indexer::thumbnail::remove_cached_thumbnail(path, dir);
+                if crate::indexer::thumbnail::remove_cached_thumbnail(path, dir).is_err() {
+                    return false;
+                }
             }
             true
         }
     }
+}
+
+/// Procesa un candidato —una ruta nueva o editada in situ— de punta a punta:
+/// genera la miniatura y el hash, lee el EXIF y el sidecar, y escribe la fila con
+/// sus datos derivados y su firma. La invariante que sostiene toda la feature es
+/// que **la firma guardada nunca diga «al día» sobre datos derivados que no se
+/// llegaron a actualizar**, así que:
+///
+/// - La firma se captura ANTES de leer el contenido: si el archivo se edita
+///   durante el procesamiento, la firma guardada es la del estado indexado y el
+///   próximo escaneo ve la diferencia y reprocesa (en vez de certificar una
+///   mezcla con una firma nueva).
+/// - Si la imagen se vuelve ilegible al leer su EXIF (error de E/S, distinto de
+///   «sin EXIF»), no se indexa ni se avanza la firma: queda pendiente para el
+///   próximo escaneo (una fila existente conserva su firma vieja).
+/// - La firma es lo ÚLTIMO que se escribe, y sólo si la ubicación y el hash se
+///   guardaron bien. Si algún derivado falla, la firma no avanza: en una fila
+///   existente se reprocesa, y una fila nueva completa GPS/hash por el relleno.
+///
+/// `thumbnails_dir` se recibe como parámetro —en vez de resolverlo contra la
+/// cache del sistema— para poder probar la función sobre una carpeta temporal.
+/// Devuelve `false` si la entrada no se pudo procesar (para contarla como error
+/// del escaneo).
+fn process_candidate(
+    db: &Database,
+    path: &Path,
+    media_type: &str,
+    thumbnails_dir: Option<&Path>,
+) -> bool {
+    // La firma (mtime+size) se toma antes de leer el contenido. Sin un `stat`
+    // legible no se indexa: el archivo está fuera de alcance, se reintenta luego.
+    let Some((mtime, file_size)) = file_signature(path) else {
+        return false;
+    };
+
+    // Las imágenes traen además su hash perceptual (para agrupar duplicados),
+    // calculado de la misma decodificación que la miniatura; los videos no.
+    let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match media_type {
+        "image" => match thumbnails_dir {
+            Some(dir) => {
+                generate_image_thumbnail_in(path, dir).map(|fp| (fp.thumbnail_path, Some(fp.phash)))
+            }
+            None => generate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
+        },
+        "video" => generate_video_thumbnail(path).map(|p| (p, None)),
+        _ => return false,
+    };
+    let (thumbnail_path, phash) = match thumbnail_result {
+        Ok(value) => value,
+        Err(e) => {
+            info!("Skipped {:?}: {}", path.file_name().unwrap_or_default(), e);
+            return false;
+        }
+    };
+
+    // De las imágenes se lee el EXIF una sola vez: de ahí salen la fecha de
+    // captura y la ubicación GPS. `None` significa que la imagen se volvió
+    // ilegible (error de E/S), no «sin EXIF»: no se indexa, queda pendiente para
+    // no dar por fresca una foto cuyo contenido no se pudo releer entero. Una
+    // imagen legible sin EXIF da `Some((None, None))` y sí se indexa.
+    let (exif_dt, coords): (Option<String>, Option<Option<Coordinates>>) = if media_type == "image"
+    {
+        match read_image_exif(path) {
+            Some((dt, coords)) => (dt, Some(coords)),
+            None => return false,
+        }
+    } else {
+        (None, None)
+    };
+
+    // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
+    // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
+    // autoritativo más abajo (puede limpiar); `None` —sin sidecar o ilegible—
+    // conserva lo que haya en la cache.
+    let sidecar = if media_type == "image" {
+        crate::indexer::xmp::read_sidecar(path)
+    } else {
+        None
+    };
+    let (rating, tags) = match &sidecar {
+        Some(meta) => (meta.rating, meta.tags.clone()),
+        None => (None, Vec::new()),
+    };
+
+    let item = MediaItem {
+        id: 0,
+        original_path: path.to_string_lossy().to_string(),
+        thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
+        media_type: media_type.to_string(),
+        created_at: capture_datetime(exif_dt, path),
+        file_size,
+        rating,
+        tags,
+    };
+    if let Err(e) = db.insert_or_update_media(&item) {
+        info!("Error inserting media item: {}", e);
+        return false;
+    }
+
+    // Puntaje y tags: si hubo sidecar legible, se aplican autoritativos (incluso
+    // vaciándolos), para que una edición que los borró se refleje en el mismo
+    // escaneo y no quede el valor viejo que preserva el COALESCE del alta. Sin
+    // sidecar no se tocan. Su fallo no es crítico —el próximo escaneo reconcilia
+    // desde el sidecar—, así que no bloquea la firma.
+    if sidecar.is_some() {
+        let _ = db.set_rating(&item.original_path, item.rating);
+        let _ = db.set_tags(&item.original_path, &item.tags);
+    }
+
+    // Los derivados que tienen que quedar al día ANTES de avanzar la firma: la
+    // ubicación y el hash. La ubicación se guarda para toda imagen que se pudo
+    // leer —con coordenadas o sin ellas—, lo que de paso la marca comprobada. El
+    // hash se guarda si es fiable; si no (p. ej. una foto editada hasta quedar
+    // casi plana) se limpia el viejo, para no agrupar con datos obsoletos.
+    let mut derived_ok = true;
+    if let Some(c) = coords {
+        if let Err(e) = db.set_coordinates(&item.original_path, c) {
+            info!("Error saving GPS coordinates: {}", e);
+            derived_ok = false;
+        }
+    }
+    if let Some(ph) = phash {
+        let result = if is_reliable(ph) {
+            db.set_phash(&item.original_path, ph)
+        } else {
+            db.clear_phash(&item.original_path)
+        };
+        if let Err(e) = result {
+            info!("Error saving perceptual hash: {}", e);
+            derived_ok = false;
+        }
+    }
+
+    // La firma es lo ÚLTIMO, y sólo si los derivados quedaron escritos: así nunca
+    // dice «al día» sobre datos que no se actualizaron. Si algo falló, no avanza
+    // y la foto se reconsidera en el próximo escaneo.
+    if !derived_ok {
+        return false;
+    }
+    if let Err(e) = db.set_signature(&item.original_path, mtime, file_size) {
+        info!("Error saving file signature: {}", e);
+        return false;
+    }
+    true
 }
 
 pub async fn scan_media_directories(
@@ -270,99 +422,8 @@ pub async fn scan_media_directories(
     // Generate thumbnails in parallel (CPU/IO bound). DB writes serialise on the
     // connection mutex; progress is emitted throttled to the UI.
     candidates.par_iter().for_each(|(path, media_type)| {
-        // Las imágenes traen además su hash perceptual (para agrupar
-        // duplicados), calculado de la misma decodificación que la miniatura;
-        // los videos no llevan hash.
-        let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match *media_type {
-            "image" => generate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
-            "video" => generate_video_thumbnail(path).map(|p| (p, None)),
-            _ => return,
-        };
-
-        match thumbnail_result {
-            Ok((thumbnail_path, phash)) => {
-                // La firma (mtime+size) de un solo `stat`: el tamaño va en la
-                // fila y, tras el alta, se guarda la firma completa para detectar
-                // una futura edición in situ de esta ruta.
-                let signature = file_signature(path);
-                let file_size = signature.map(|(_, size)| size).unwrap_or(0);
-                // De las imágenes se lee el EXIF una sola vez: de ahí salen la
-                // fecha de captura y la ubicación GPS. Los videos no llevan EXIF.
-                // `gps` queda en `None` sólo si la imagen se volvió ilegible entre
-                // la miniatura y acá: en ese caso no se marca comprobada (se
-                // reintenta), a diferencia de una imagen legible sin GPS, que sí.
-                let mut exif_dt = None;
-                let mut gps: Option<Option<Coordinates>> = None;
-                if *media_type == "image" {
-                    if let Some((dt, coords)) = read_image_exif(path) {
-                        exif_dt = dt;
-                        gps = Some(coords);
-                    }
-                }
-                // El puntaje y los tags viajan en el sidecar XMP junto a la foto;
-                // al indexar una imagen se recuperan de ahí (los videos no llevan).
-                let (rating, tags) = if *media_type == "image" {
-                    match crate::indexer::xmp::read_sidecar(path) {
-                        Some(meta) => (meta.rating, meta.tags),
-                        None => (None, Vec::new()),
-                    }
-                } else {
-                    (None, Vec::new())
-                };
-                let item = MediaItem {
-                    id: 0,
-                    original_path: path.to_string_lossy().to_string(),
-                    thumbnail_path: thumbnail_path.to_string_lossy().to_string(),
-                    media_type: media_type.to_string(),
-                    created_at: capture_datetime(exif_dt, path),
-                    file_size,
-                    rating,
-                    tags,
-                };
-                if let Err(e) = db.insert_or_update_media(&item) {
-                    info!("Error inserting media item: {}", e);
-                    errors.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    // La firma del archivo queda guardada junto a la fila (la
-                    // ruta ya existe tras el alta): es lo que el próximo escaneo
-                    // compara para saber si la foto se editó in situ. Un `stat`
-                    // fallido deja la firma sin guardar, y la foto se reconsidera
-                    // en el próximo escaneo.
-                    if let Some((mtime, size)) = signature {
-                        if let Err(e) = db.set_signature(&item.original_path, mtime, size) {
-                            info!("Error saving file signature: {}", e);
-                        }
-                    }
-                    // La ubicación va en un UPDATE aparte, después del alta (la
-                    // fila ya existe por la ruta). Se guarda para toda imagen que
-                    // se pudo leer —con coordenadas o sin ellas—, lo que de paso
-                    // la marca como comprobada para que el relleno no la vuelva a
-                    // leer. Si no se pudo abrir (`gps` es `None`), se deja
-                    // pendiente: el próximo escaneo la reintenta.
-                    if let Some(coords) = gps {
-                        if let Err(e) = db.set_coordinates(&item.original_path, coords) {
-                            info!("Error saving GPS coordinates: {}", e);
-                        }
-                    }
-                    // El hash también va en un UPDATE aparte: así no hay que
-                    // meterlo en el upsert (que concilia puntaje y tags del
-                    // sidecar). Un fallo acá sólo deja la imagen sin agrupar por
-                    // duplicados, no rompe el escaneo. No se guarda el hash de una
-                    // imagen casi plana: no sirve para agrupar y junta cosas que
-                    // no tienen relación.
-                    if let Some(ph) = phash {
-                        if is_reliable(ph) {
-                            if let Err(e) = db.set_phash(&item.original_path, ph) {
-                                info!("Error saving perceptual hash: {}", e);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                info!("Skipped {:?}: {}", path.file_name().unwrap_or_default(), e);
-                errors.fetch_add(1, Ordering::Relaxed);
-            }
+        if !process_candidate(db, path, media_type, thumbnails_dir.as_deref()) {
+            errors.fetch_add(1, Ordering::Relaxed);
         }
 
         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
