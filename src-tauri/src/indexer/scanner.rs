@@ -988,4 +988,146 @@ mod tests {
 
         assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
     }
+
+    // --- process_candidate: el procesamiento de un candidato del escaneo ----
+
+    /// Escribe el sidecar XMP de `foto` con el puntaje y las etiquetas dados, como
+    /// lo haría otra app: parte de un documento vacío y aplica las ediciones.
+    fn escribir_sidecar(foto: &Path, rating: Option<u8>, tags: &[&str]) {
+        use crate::indexer::xmp::{update_xmp, write_sidecar_atomic, SidecarEdit};
+        let xml = update_xmp("", &SidecarEdit::Rating(rating));
+        let xml = update_xmp(
+            &xml,
+            &SidecarEdit::Tags(tags.iter().map(|t| t.to_string()).collect()),
+        );
+        write_sidecar_atomic(foto, &xml).unwrap();
+    }
+
+    fn puntaje(db: &Database, foto: &Path) -> Option<u8> {
+        db.get_by_path(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .rating
+    }
+
+    #[test]
+    fn procesar_una_imagen_nueva_la_indexa_con_hash_y_firma() {
+        let tmp = Temp::new("proc-nueva");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let (fila, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let (disco_mtime, disco_size) = file_signature(&foto).unwrap();
+        assert_eq!(mtime, Some(disco_mtime));
+        assert_eq!(fila.file_size, disco_size);
+        assert!(db.images_missing_phash().unwrap().is_empty());
+        // Con la firma guardada, el siguiente escaneo no la reprocesa.
+        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+    }
+
+    #[test]
+    fn reprocesar_una_foto_editada_actualiza_la_firma_guardada() {
+        let tmp = Temp::new("proc-reprocesa");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        let antes = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+
+        // Edición in situ: otro contenido y tamaño, y un mtime posterior firme.
+        guardar(&tmp.0, "a.png", true, 0.0);
+        let archivo = std::fs::OpenOptions::new().write(true).open(&foto).unwrap();
+        archivo
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(archivo);
+        assert!(reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let despues = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let (disco_mtime, disco_size) = file_signature(&foto).unwrap();
+        assert_ne!(despues.1, antes.1);
+        assert_eq!(despues.1, Some(disco_mtime));
+        assert_eq!(despues.0.file_size, disco_size);
+        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+    }
+
+    #[test]
+    fn un_sidecar_sin_puntaje_limpia_el_puntaje_viejo_al_reprocesar() {
+        let tmp = Temp::new("proc-sidecar-borra");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
+        db.set_tags(foto.to_str().unwrap(), &["viejo".to_string()])
+            .unwrap();
+        // Otra app borró puntaje y etiquetas: sidecar legible pero vacío.
+        escribir_sidecar(&foto, None, &[]);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let fila = db.get_by_path(foto.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(fila.rating, None);
+        assert!(fila.tags.is_empty());
+    }
+
+    #[test]
+    fn un_sidecar_con_puntaje_lo_aplica_al_reprocesar() {
+        let tmp = Temp::new("proc-sidecar-aplica");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
+        escribir_sidecar(&foto, Some(3), &["playa"]);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let fila = db.get_by_path(foto.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(fila.rating, Some(3));
+        assert_eq!(fila.tags, vec!["playa".to_string()]);
+    }
+
+    #[test]
+    fn sin_sidecar_reprocesar_conserva_el_puntaje_de_la_cache() {
+        let tmp = Temp::new("proc-sin-sidecar");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(4)).unwrap();
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        assert_eq!(puntaje(&db, &foto), Some(4));
+    }
+
+    #[test]
+    fn un_archivo_que_no_es_imagen_legible_no_se_indexa_ni_guarda_firma() {
+        let tmp = Temp::new("proc-ilegible");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let rota = tmp.0.join("rota.png");
+        std::fs::write(&rota, b"no es una imagen").unwrap();
+
+        assert!(!process_candidate(&db, &rota, "image", Some(&thumbs)));
+
+        assert!(db
+            .entry_with_mtime(rota.to_str().unwrap())
+            .unwrap()
+            .is_none());
+    }
 }
