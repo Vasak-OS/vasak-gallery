@@ -401,29 +401,10 @@ mod tests {
     }
 
     #[test]
-    fn remove_cached_thumbnail_borra_la_miniatura_cacheada() {
-        let tmp = Temp::new("quitar-cache");
-        let foto = tmp.0.join("a.jpg");
-        let miniatura = thumbnail_path_for(&foto, &tmp.0);
-        std::fs::write(&miniatura, b"vieja").unwrap();
-
-        remove_cached_thumbnail(&foto, &tmp.0).unwrap();
-
-        assert!(!miniatura.exists());
-    }
-
-    #[test]
-    fn remove_cached_thumbnail_sin_miniatura_no_es_un_error() {
-        let tmp = Temp::new("quitar-cache-vacia");
-        let foto = tmp.0.join("nunca-indexada.jpg");
-
-        assert!(remove_cached_thumbnail(&foto, &tmp.0).is_ok());
-    }
-
-    #[test]
-    fn regenerar_tras_borrar_la_cache_refleja_el_contenido_nuevo() {
-        // La causa raíz del bug: la miniatura se cachea por ruta, así que sin
-        // invalidarla una edición in situ devolvía la miniatura vieja.
+    fn regenerar_refleja_la_edicion_in_situ_y_generar_reusa_la_miniatura_vieja() {
+        // La causa raíz del bug: la miniatura se cachea por ruta, así que
+        // `generate_*` devuelve la vieja tras una edición in situ; sólo el camino
+        // forzado la refleja.
         let tmp = Temp::new("regenerar");
         let foto = guardar(&tmp.0, "a.png", 200, 150, false);
         let thumbs = tmp.0.join("thumbs");
@@ -431,15 +412,32 @@ mod tests {
 
         // Edición in situ: mismo path, contenido invertido.
         guardar(&tmp.0, "a.png", 200, 150, true);
-        let sin_invalidar = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
-        assert_eq!(
-            sin_invalidar.phash, vieja.phash,
-            "la cache por ruta devuelve lo viejo"
-        );
+        let reusada = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        assert_eq!(reusada.phash, vieja.phash, "generate reusa la cacheada");
 
-        remove_cached_thumbnail(&foto, &thumbs).unwrap();
-        let nueva = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        let nueva = regenerate_image_thumbnail_in(&foto, &thumbs).unwrap();
         assert_eq!(nueva.thumbnail_path, vieja.thumbnail_path);
-        assert_ne!(nueva.phash, vieja.phash);
+        assert_ne!(
+            nueva.phash, vieja.phash,
+            "regenerate rehace desde el original"
+        );
+        // Y lo cacheado ahora es lo nuevo.
+        let tras = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        assert_eq!(tras.phash, nueva.phash);
+    }
+
+    #[test]
+    fn una_regeneracion_fallida_conserva_la_miniatura_previa() {
+        let tmp = Temp::new("regenerar-falla");
+        let foto = guardar(&tmp.0, "a.png", 200, 150, false);
+        let thumbs = tmp.0.join("thumbs");
+        let previa = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        let bytes = std::fs::read(&previa.thumbnail_path).unwrap();
+
+        // El original se vuelve ilegible.
+        std::fs::write(&foto, b"ya no es una imagen").unwrap();
+
+        assert!(regenerate_image_thumbnail_in(&foto, &thumbs).is_err());
+        assert_eq!(std::fs::read(&previa.thumbnail_path).unwrap(), bytes);
     }
 }

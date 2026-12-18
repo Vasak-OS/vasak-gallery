@@ -804,7 +804,7 @@ mod tests {
         let db = Database::in_memory().unwrap();
         let foto = guardar(&tmp.0, "a.png", false, 0.0);
 
-        assert!(reconcile_entry(&db, &foto, "image", None));
+        assert!(reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
@@ -814,7 +814,7 @@ mod tests {
         let foto = guardar(&tmp.0, "a.png", false, 0.0);
         let firma = indexar_con_firma(&db, &foto);
 
-        assert!(!reconcile_entry(&db, &foto, "image", None));
+        assert!(!reconcile_entry(&db, &foto, "image"));
 
         // Y la firma guardada queda intacta.
         assert_eq!(mtime_guardado(&db, &foto), Some(firma.0));
@@ -830,7 +830,7 @@ mod tests {
         // Misma ruta, contenido distinto y de otro tamaño.
         guardar(&tmp.0, "a.png", true, 0.0);
 
-        assert!(reconcile_entry(&db, &foto, "image", None));
+        assert!(reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
@@ -846,7 +846,7 @@ mod tests {
         db.set_signature(foto.to_str().unwrap(), mtime, size + 1)
             .unwrap();
 
-        assert!(reconcile_entry(&db, &foto, "image", None));
+        assert!(reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
@@ -867,40 +867,7 @@ mod tests {
         assert_ne!(nuevo_mtime, mtime);
         assert_eq!(nuevo_size, size);
 
-        assert!(reconcile_entry(&db, &foto, "image", None));
-    }
-
-    #[test]
-    fn una_firma_distinta_invalida_la_miniatura_cacheada() {
-        let tmp = Temp::new("firma-invalida-cache");
-        let thumbs = tmp.0.join("thumbs");
-        std::fs::create_dir_all(&thumbs).unwrap();
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        indexar_con_firma(&db, &foto);
-        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
-        std::fs::write(&miniatura, b"vieja").unwrap();
-
-        guardar(&tmp.0, "a.png", true, 0.0);
-        assert!(reconcile_entry(&db, &foto, "image", Some(&thumbs)));
-
-        assert!(!miniatura.exists(), "la miniatura vieja debe borrarse");
-    }
-
-    #[test]
-    fn una_foto_sin_cambios_conserva_su_miniatura_cacheada() {
-        let tmp = Temp::new("firma-conserva-cache");
-        let thumbs = tmp.0.join("thumbs");
-        std::fs::create_dir_all(&thumbs).unwrap();
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        indexar_con_firma(&db, &foto);
-        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
-        std::fs::write(&miniatura, b"vigente").unwrap();
-
-        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
-
-        assert!(miniatura.exists());
+        assert!(reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
@@ -912,7 +879,7 @@ mod tests {
         alta(&db, &foto, "image");
         assert_eq!(mtime_guardado(&db, &foto), None);
 
-        assert!(!reconcile_entry(&db, &foto, "image", None));
+        assert!(!reconcile_entry(&db, &foto, "image"));
 
         let (mtime, size) = file_signature(&foto).unwrap();
         let (fila, guardado) = db
@@ -922,23 +889,7 @@ mod tests {
         assert_eq!(guardado, Some(mtime));
         assert_eq!(fila.file_size, size);
         // Con la firma ya guardada, el siguiente escaneo tampoco reprocesa.
-        assert!(!reconcile_entry(&db, &foto, "image", None));
-    }
-
-    #[test]
-    fn una_fila_sin_firma_no_borra_la_miniatura_ni_se_reprocesa() {
-        let tmp = Temp::new("firma-backfill-cache");
-        let thumbs = tmp.0.join("thumbs");
-        std::fs::create_dir_all(&thumbs).unwrap();
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        alta(&db, &foto, "image");
-        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
-        std::fs::write(&miniatura, b"vigente").unwrap();
-
-        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
-
-        assert!(miniatura.exists());
+        assert!(!reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
@@ -949,7 +900,7 @@ mod tests {
         let fantasma = tmp.0.join("fantasma.png");
         alta(&db, &fantasma, "image");
 
-        assert!(!reconcile_entry(&db, &fantasma, "image", None));
+        assert!(!reconcile_entry(&db, &fantasma, "image"));
         // No inventa una firma.
         assert_eq!(mtime_guardado(&db, &fantasma), None);
     }
@@ -973,23 +924,7 @@ mod tests {
         // Mismo tamaño, un segundo más cerca del epoch (también anterior).
         fijar(1).unwrap();
 
-        assert!(reconcile_entry(&db, &foto, "image", None));
-    }
-
-    #[test]
-    fn si_falla_invalidar_la_miniatura_la_foto_queda_pendiente() {
-        let tmp = Temp::new("firma-invalidar-falla");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        indexar_con_firma(&db, &foto);
-        // Un directorio donde va la miniatura: remove_file falla (no es NotFound).
-        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
-        std::fs::create_dir_all(&miniatura).unwrap();
-
-        guardar(&tmp.0, "a.png", true, 0.0);
-
-        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+        assert!(reconcile_entry(&db, &foto, "image"));
     }
 
     // --- process_candidate: el procesamiento de un candidato del escaneo ----
@@ -1031,7 +966,7 @@ mod tests {
         assert_eq!(fila.file_size, disco_size);
         assert!(db.images_missing_phash().unwrap().is_empty());
         // Con la firma guardada, el siguiente escaneo no la reprocesa.
-        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+        assert!(!reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
@@ -1053,7 +988,7 @@ mod tests {
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
             .unwrap();
         drop(archivo);
-        assert!(reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+        assert!(reconcile_entry(&db, &foto, "image"));
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
         let despues = db
@@ -1064,7 +999,7 @@ mod tests {
         assert_ne!(despues.1, antes.1);
         assert_eq!(despues.1, Some(disco_mtime));
         assert_eq!(despues.0.file_size, disco_size);
-        assert!(!reconcile_entry(&db, &foto, "image", Some(&thumbs)));
+        assert!(!reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
@@ -1132,5 +1067,28 @@ mod tests {
             .entry_with_mtime(rota.to_str().unwrap())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn reprocesar_una_foto_editada_regenera_su_miniatura_y_su_hash() {
+        let tmp = Temp::new("proc-regenera");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        let miniatura = crate::indexer::thumbnail::thumbnail_path_for(&foto, &thumbs);
+        let antes = std::fs::read(&miniatura).unwrap();
+        // Una copia con el contenido nuevo, para comparar el hash guardado.
+        let copia = guardar(&tmp.0, "copia.png", false, 3.0);
+
+        // Edición in situ: la foto pasa a tener el contenido de la copia.
+        std::fs::copy(&copia, &foto).unwrap();
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        assert!(process_candidate(&db, &copia, "image", Some(&thumbs)));
+
+        // La miniatura se rehízo desde el original (no se reusó la vieja)...
+        assert_ne!(std::fs::read(&miniatura).unwrap(), antes);
+        // ...y el hash guardado es el del contenido nuevo: ahora son duplicados.
+        assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
     }
 }
