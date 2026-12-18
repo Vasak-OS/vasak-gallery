@@ -229,6 +229,15 @@ impl Database {
         if !existing.contains("gps_checked") {
             conn.execute("ALTER TABLE media_items ADD COLUMN gps_checked INTEGER", [])?;
         }
+        // Fecha de modificación del archivo (nanosegundos desde el epoch, INTEGER),
+        // la otra mitad de la firma que detecta una edición in situ: junto con
+        // `file_size` dice si el contenido de una ruta ya vista cambió, para
+        // reindexarla en vez de confiar en que la ruta basta. `NULL` en las filas
+        // anteriores a esta columna, hasta que el próximo escaneo les guarda la
+        // firma (ver `scanner::reconcile_entry`).
+        if !existing.contains("mtime") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN mtime INTEGER", [])?;
+        }
         Ok(())
     }
 
@@ -273,6 +282,23 @@ impl Database {
         .optional()
     }
 
+    /// La fila de una ruta junto con su `mtime` guardado, en una sola consulta:
+    /// el escáner necesita las dos cosas para decidir si la foto cambió in situ
+    /// —el tamaño y el puntaje/tags del `MediaItem`, y la fecha de modificación
+    /// de la firma—. `mtime` es `None` en las filas anteriores a esa columna.
+    /// `None` si la ruta no está indexada. El `mtime` queda fuera del `MediaItem`
+    /// —como el `phash` y las coordenadas— porque es un detalle del índice, no
+    /// algo que la galería muestre.
+    pub fn entry_with_mtime(&self, path: &str) -> SqliteResult<Option<(MediaItem, Option<i64>)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT {MEDIA_COLUMNS}, mtime FROM media_items WHERE original_path = ?1"),
+            params![path],
+            |row| Ok((row_to_item(row)?, row.get::<_, Option<i64>>(8)?)),
+        )
+        .optional()
+    }
+
     /// Fija el puntaje de una imagen ya indexada, sin tocar sus tags. No hace
     /// nada si la ruta no está en el índice.
     pub fn set_rating(&self, path: &str, rating: Option<u8>) -> SqliteResult<()> {
@@ -304,6 +330,21 @@ impl Database {
         conn.execute(
             "UPDATE media_items SET phash = ?1 WHERE original_path = ?2",
             params![phash as i64, path],
+        )?;
+        Ok(())
+    }
+
+    /// Guarda la firma del archivo —su fecha de modificación (`mtime`, en
+    /// nanosegundos desde el epoch) y su tamaño— de una ruta ya indexada. Es lo
+    /// que, en el próximo escaneo, dice si la foto se editó in situ: una firma
+    /// distinta a la del disco dispara el reindexado. Se escribe al indexar (o
+    /// reindexar) la foto y al rellenar la firma de una fila vieja. No hace nada
+    /// si la ruta no está en el índice.
+    pub fn set_signature(&self, path: &str, mtime: i64, file_size: i64) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET mtime = ?1, file_size = ?2 WHERE original_path = ?3",
+            params![mtime, file_size, path],
         )?;
         Ok(())
     }

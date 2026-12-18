@@ -47,6 +47,26 @@ pub fn get_media_directories() -> Vec<PathBuf> {
     dirs_list
 }
 
+/// La firma barata de un archivo para detectar una edición in situ: su fecha de
+/// modificación (en nanosegundos desde el epoch) y su tamaño. No lee el
+/// contenido —sólo un `stat`—, así que comparar la firma guardada con la del
+/// disco cuesta casi nada en cada escaneo. Dos ediciones que dejaran el mismo
+/// mtime y el mismo tamaño no se distinguirían, pero una edición real cambia al
+/// menos el mtime. `None` si no se pueden leer los metadatos del archivo.
+fn file_signature(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let size = meta.len() as i64;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        // Un mtime anterior al epoch (raro) no puede dar una duración: se trata
+        // como 0, un valor estable que igual detecta cambios por el tamaño o por
+        // un mtime posterior.
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    Some((mtime, size))
+}
+
 fn mtime_datetime(path: &Path) -> String {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -126,6 +146,85 @@ fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
     exif_datetime.unwrap_or_else(|| mtime_datetime(path))
 }
 
+/// Refresca el puntaje y los tags de una imagen ya indexada desde su sidecar
+/// XMP —la fuente de verdad, que viaja con la foto—, sin tocar la miniatura. Es
+/// lo barato que se hace en cada escaneo para una foto que no cambió: así una
+/// edición de puntaje/tags hecha desde otra app se refleja aunque la imagen en sí
+/// no se reindexe. Sin sidecar (o si no se lee) se conserva lo que haya en la
+/// cache; sólo se escribe si algo cambió. Los videos no llevan sidecar.
+fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, existing: &MediaItem) {
+    if media_type != "image" {
+        return;
+    }
+    if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
+        if meta.rating != existing.rating || meta.tags != existing.tags {
+            let key = path.to_str().unwrap_or("");
+            let _ = db.set_rating(key, meta.rating);
+            let _ = db.set_tags(key, &meta.tags);
+        }
+    }
+}
+
+/// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
+/// la firma del disco (mtime+size) con la guardada, y devuelve si hay que
+/// (re)procesarlo (generar miniatura, hash, metadatos). Centraliza la regla de
+/// invalidación por firma —lo que arregla la edición in situ— en una función
+/// testeable sin un escaneo real.
+///
+/// - **No indexado** → `true`: es nuevo, va a la cola de procesamiento.
+/// - **Firma guardada igual a la del disco** → `false`: no cambió; sólo se
+///   refresca el sidecar (barato).
+/// - **Sin firma guardada** (`mtime` NULL, fila anterior a esta función) →
+///   `false`: se rellena la firma con la del disco y se conserva lo ya derivado,
+///   sin reprocesar; así una biblioteca grande no se reindexa entera de golpe al
+///   actualizar. Una edición in situ hecha *antes* de esta función no se detecta
+///   —queda como estaba—; desde acá en adelante sí.
+/// - **Firma distinta** → `true`: la foto se editó in situ; se invalida su
+///   miniatura cacheada (por ruta, no por contenido) y se reencola para
+///   reprocesarla entera y que nada quede a medias.
+/// - **No se puede leer la firma del disco** (archivo inaccesible un momento) →
+///   `false`: no se reprocesa a ciegas; se refresca el sidecar y se reintenta en
+///   el próximo escaneo.
+fn reconcile_entry(
+    db: &Database,
+    path: &Path,
+    media_type: &str,
+    thumbnails_dir: Option<&Path>,
+) -> bool {
+    let key = path.to_str().unwrap_or("");
+    let Ok(Some((existing, stored_mtime))) = db.entry_with_mtime(key) else {
+        // No indexado (o error de lectura): tratarlo como nuevo. Un error de base
+        // real se vuelve a ver al insertar, donde se cuenta como error del escaneo.
+        return true;
+    };
+    let Some((cur_mtime, cur_size)) = file_signature(path) else {
+        // No se pudo leer la firma: no decidir a ciegas, refrescar el sidecar.
+        refresh_sidecar(db, path, media_type, &existing);
+        return false;
+    };
+    match stored_mtime {
+        Some(mtime) if mtime == cur_mtime && existing.file_size == cur_size => {
+            // Sin cambios: sólo el refresco barato del sidecar.
+            refresh_sidecar(db, path, media_type, &existing);
+            false
+        }
+        None => {
+            // Relleno de la firma de una fila vieja, sin reprocesar.
+            let _ = db.set_signature(key, cur_mtime, cur_size);
+            refresh_sidecar(db, path, media_type, &existing);
+            false
+        }
+        _ => {
+            // Firma distinta: edición in situ. Hay que regenerar la miniatura, que
+            // se cachea por ruta y sin esto se devolvería la vieja.
+            if let Some(dir) = thumbnails_dir {
+                let _ = crate::indexer::thumbnail::remove_cached_thumbnail(path, dir);
+            }
+            true
+        }
+    }
+}
+
 pub async fn scan_media_directories(
     db: &Database,
     window: &Window,
@@ -133,7 +232,15 @@ pub async fn scan_media_directories(
     let media_dirs = get_media_directories();
     info!("Scanning media directories: {:?}", media_dirs);
 
-    // Collect not-yet-indexed media files first (sequential, cheap).
+    // La carpeta de miniaturas se resuelve una vez: la usan la invalidación por
+    // firma (abajo) y el relleno de hashes (al final).
+    let thumbnails_dir = crate::indexer::thumbnail::get_thumbnails_dir().ok();
+
+    // Collect the media files that need (re)processing first (sequential, cheap).
+    // Una ruta ya vista no se saltea sin más: se compara su firma (mtime+size)
+    // con la del disco. Si no cambió, se la refresca barato y se sigue; si se
+    // editó in situ, se la reencola para reindexarla; las anteriores a la firma
+    // se rellenan. Todo eso vive en `reconcile_entry`.
     let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
     for dir in &media_dirs {
         for entry in WalkDir::new(dir)
@@ -150,25 +257,9 @@ pub async fn scan_media_directories(
             } else {
                 continue;
             };
-            // Ya indexada: no se rehace la miniatura (lo caro), pero sí se
-            // refresca el puntaje y los tags desde el sidecar, que es la fuente
-            // de verdad. Así se reflejan las ediciones hechas desde otra app y
-            // se pueblan las bases anteriores a esta función. Sin sidecar (o si
-            // no se lee) se conserva lo que haya en la cache; un sidecar legible
-            // vacío sí limpia. Sólo se escribe si algo cambió.
-            if let Ok(Some(existing)) = db.get_by_path(path.to_str().unwrap_or("")) {
-                if media_type == "image" {
-                    if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
-                        if meta.rating != existing.rating || meta.tags != existing.tags {
-                            let key = path.to_str().unwrap_or("");
-                            let _ = db.set_rating(key, meta.rating);
-                            let _ = db.set_tags(key, &meta.tags);
-                        }
-                    }
-                }
-                continue;
+            if reconcile_entry(db, path, media_type, thumbnails_dir.as_deref()) {
+                candidates.push((path.to_path_buf(), media_type));
             }
-            candidates.push((path.to_path_buf(), media_type));
         }
     }
 
@@ -190,7 +281,11 @@ pub async fn scan_media_directories(
 
         match thumbnail_result {
             Ok((thumbnail_path, phash)) => {
-                let file_size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+                // La firma (mtime+size) de un solo `stat`: el tamaño va en la
+                // fila y, tras el alta, se guarda la firma completa para detectar
+                // una futura edición in situ de esta ruta.
+                let signature = file_signature(path);
+                let file_size = signature.map(|(_, size)| size).unwrap_or(0);
                 // De las imágenes se lee el EXIF una sola vez: de ahí salen la
                 // fecha de captura y la ubicación GPS. Los videos no llevan EXIF.
                 // `gps` queda en `None` sólo si la imagen se volvió ilegible entre
@@ -228,6 +323,16 @@ pub async fn scan_media_directories(
                     info!("Error inserting media item: {}", e);
                     errors.fetch_add(1, Ordering::Relaxed);
                 } else {
+                    // La firma del archivo queda guardada junto a la fila (la
+                    // ruta ya existe tras el alta): es lo que el próximo escaneo
+                    // compara para saber si la foto se editó in situ. Un `stat`
+                    // fallido deja la firma sin guardar, y la foto se reconsidera
+                    // en el próximo escaneo.
+                    if let Some((mtime, size)) = signature {
+                        if let Err(e) = db.set_signature(&item.original_path, mtime, size) {
+                            info!("Error saving file signature: {}", e);
+                        }
+                    }
                     // La ubicación va en un UPDATE aparte, después del alta (la
                     // fila ya existe por la ruta). Se guarda para toda imagen que
                     // se pudo leer —con coordenadas o sin ellas—, lo que de paso
@@ -277,8 +382,8 @@ pub async fn scan_media_directories(
     // `continue`), así que las anteriores a esta versión no pasaron por el
     // cálculo del hash. Se les completa ahora, una vez, para que la detección de
     // duplicados valga también sobre una biblioteca ya armada.
-    if let Ok(thumbnails_dir) = crate::indexer::thumbnail::get_thumbnails_dir() {
-        backfill_missing_phash(db, &thumbnails_dir);
+    if let Some(dir) = &thumbnails_dir {
+        backfill_missing_phash(db, dir);
     }
 
     // Lo mismo con la ubicación GPS: las imágenes que ya estaban en el índice no

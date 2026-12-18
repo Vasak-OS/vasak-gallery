@@ -26,6 +26,37 @@ pub fn get_thumbnails_dir() -> Result<PathBuf, String> {
         .map(|cache_dir| cache_dir.join("vasak-gallery").join("thumbnails"))
 }
 
+/// El nombre de la miniatura de un archivo: un hash de su **ruta** (no de su
+/// contenido). Imágenes y videos usan la misma fórmula; centralizarla evita que
+/// las dos se desincronicen.
+fn path_hash(media_path: &Path) -> String {
+    format!(
+        "{:x}",
+        fxhash::hash64(media_path.to_string_lossy().as_ref())
+    )
+}
+
+/// La ruta de la miniatura que le corresponde a un archivo dentro de
+/// `thumbnails_dir`, derivada de su ruta. Como la miniatura se cachea por ruta y
+/// no por contenido, una foto editada in situ conserva este nombre: el reindexado
+/// tiene que invalidar la miniatura vieja ([`remove_cached_thumbnail`]) para que
+/// se regenere con el contenido nuevo.
+pub fn thumbnail_path_for(media_path: &Path, thumbnails_dir: &Path) -> PathBuf {
+    thumbnails_dir.join(format!("{}.jpg", path_hash(media_path)))
+}
+
+/// Borra la miniatura cacheada de un archivo, si está. Se usa al reindexar una
+/// foto editada in situ: sin esto, `generate_*_thumbnail` encontraría la
+/// miniatura vieja en cache (misma ruta → mismo nombre) y la devolvería tal cual,
+/// dejando la miniatura desactualizada. Que no exista no es un error (devuelve
+/// `Ok`): puede no haberse generado todavía.
+pub fn remove_cached_thumbnail(media_path: &Path, thumbnails_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(thumbnail_path_for(media_path, thumbnails_dir)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 pub fn generate_image_thumbnail(image_path: &Path) -> Result<ImageFingerprint, String> {
     let thumbnails_dir = get_thumbnails_dir()?;
     generate_image_thumbnail_in(image_path, &thumbnails_dir)
@@ -43,10 +74,7 @@ pub fn generate_image_thumbnail_in(
     std::fs::create_dir_all(thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!(
-        "{:x}",
-        fxhash::hash64(image_path.to_string_lossy().as_ref())
-    );
+    let hash = path_hash(image_path);
     let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
 
     // Si la miniatura ya está en disco no se rehace (es lo caro), pero igual se
@@ -144,11 +172,7 @@ pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&thumbnails_dir)
         .map_err(|e| format!("Error creating thumbnails dir: {}", e))?;
 
-    let hash = format!(
-        "{:x}",
-        fxhash::hash64(video_path.to_string_lossy().as_ref())
-    );
-    let thumbnail_path = thumbnails_dir.join(format!("{}.jpg", hash));
+    let thumbnail_path = thumbnail_path_for(video_path, &thumbnails_dir);
 
     if thumbnail_path.exists() {
         return Ok(thumbnail_path);
