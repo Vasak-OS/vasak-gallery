@@ -1091,4 +1091,45 @@ mod tests {
         // ...y el hash guardado es el del contenido nuevo: ahora son duplicados.
         assert_eq!(db.duplicate_groups(0).unwrap().len(), 1);
     }
+
+    /// Procesa una imagen nueva con un trigger que hace fallar el `UPDATE` de
+    /// `columna` (el alta, un INSERT, no lo dispara) y comprueba la invariante:
+    /// la función devuelve `false`, la fila existe y la firma NO avanzó.
+    fn la_firma_no_avanza_si_falla_el_guardado_de(columna: &str, nombre: &str, sidecar: bool) {
+        let tmp = Temp::new(nombre);
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        if sidecar {
+            escribir_sidecar(&foto, Some(4), &[]);
+        }
+        db.exec_for_test(&format!(
+            "CREATE TEMP TRIGGER falla_{nombre} BEFORE UPDATE OF {columna} ON media_items \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;"
+        ))
+        .unwrap();
+
+        assert!(!process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let (_, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .expect("el alta corrió: la fila existe");
+        assert_eq!(mtime, None, "la firma no debe avanzar");
+    }
+
+    #[test]
+    fn si_falla_guardar_el_hash_la_firma_no_avanza() {
+        la_firma_no_avanza_si_falla_el_guardado_de("phash", "phash", false);
+    }
+
+    #[test]
+    fn si_falla_guardar_el_puntaje_del_sidecar_la_firma_no_avanza() {
+        la_firma_no_avanza_si_falla_el_guardado_de("rating", "rating", true);
+    }
+
+    #[test]
+    fn si_falla_guardar_la_ubicacion_la_firma_no_avanza() {
+        la_firma_no_avanza_si_falla_el_guardado_de("gps_checked", "gps", false);
+    }
 }

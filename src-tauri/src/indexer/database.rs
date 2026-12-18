@@ -289,6 +289,14 @@ impl Database {
         .optional()
     }
 
+    /// Sólo para pruebas: corre SQL crudo (p. ej. un `CREATE TEMP TRIGGER` que
+    /// hace fallar un `UPDATE`) para inyectar fallos de forma determinista.
+    #[cfg(test)]
+    pub(crate) fn exec_for_test(&self, sql: &str) -> SqliteResult<()> {
+        self.conn.lock().unwrap().execute_batch(sql)?;
+        Ok(())
+    }
+
     /// La fila de una ruta junto con su `mtime` guardado, en una sola consulta:
     /// el escáner necesita las dos cosas para decidir si la foto cambió in situ
     /// —el tamaño y el puntaje/tags del `MediaItem`, y la fecha de modificación
