@@ -1137,4 +1137,44 @@ mod tests {
     fn si_falla_guardar_la_ubicacion_la_firma_no_avanza() {
         la_firma_no_avanza_si_falla_el_guardado_de("gps_checked", "gps", false);
     }
+
+    /// Indexa una foto con puntaje 5, deja un sidecar con `rating`/`tags` dados y
+    /// edita el contenido in situ (la firma del disco pasa a diferir). Devuelve
+    /// lo necesario para llamar a `reconcile_entry`.
+    fn foto_editada_con_sidecar(
+        nombre: &str,
+        rating: Option<u8>,
+        tags: &[&str],
+    ) -> (Temp, Database, PathBuf) {
+        let tmp = Temp::new(nombre);
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
+        escribir_sidecar(&foto, rating, tags);
+        // El sidecar es otro archivo: la firma de la foto sigue igual hasta editarla.
+        guardar(&tmp.0, "a.png", true, 0.0);
+        (tmp, db, foto)
+    }
+
+    #[test]
+    fn una_firma_distinta_con_el_sidecar_vaciado_limpia_el_puntaje_al_reconciliar() {
+        let (_tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-vacio", None, &[]);
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+
+        assert_eq!(puntaje(&db, &foto), None);
+        // La firma sigue pendiente: la foto se reprocesa igual.
+        assert!(reconcile_entry(&db, &foto, "image"));
+    }
+
+    #[test]
+    fn una_firma_distinta_con_un_sidecar_con_puntaje_lo_aplica_al_reconciliar() {
+        let (_tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-tres", Some(3), &[]);
+
+        assert!(reconcile_entry(&db, &foto, "image"));
+
+        assert_eq!(puntaje(&db, &foto), Some(3));
+    }
 }
