@@ -27,13 +27,31 @@ use std::sync::{Arc, Mutex};
 static PATH_LOCKS: Lazy<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// El candado de `path`, creándolo si no existía. El dato guardado es `()`: sólo
-/// importa la exclusión mutua, no hay estado que un panic pueda corromper, así que
-/// un candado envenenado se recupera con `into_inner`.
-fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+/// La clave del candado de una foto: su directorio padre canonicalizado más el
+/// nombre del archivo. Canonicalizar resuelve los symlinks y los segmentos `..`,
+/// así que dos grafías de la misma foto —`a/b.jpg` y `a/../a/b.jpg`, o un symlink
+/// de la carpeta— caen en la MISMA clave y comparten candado. Sin esto, un escaneo
+/// por la grafía alias tomaría otro candado y la carrera que cierra este módulo
+/// volvería a abrirse por aliasing de ruta. Las rutas crudas se siguen usando para
+/// la cache SQLite: esto sólo elige el mutex. Si el padre no se puede canonicalizar
+/// (no existe, sin permiso), se cae al padre crudo —no peor que indexar por la ruta
+/// cruda— sin romper nada.
+fn lock_key(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or(path);
+    let canonical = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match path.file_name() {
+        Some(name) => canonical.join(name),
+        None => canonical,
+    }
+}
+
+/// El candado de una clave ya resuelta (`lock_key`), creándolo si no existía. El
+/// dato guardado es `()`: sólo importa la exclusión mutua, no hay estado que un
+/// panic pueda corromper, así que un candado envenenado se recupera con `into_inner`.
+fn path_lock(key: &Path) -> Arc<Mutex<()>> {
     let mut registry = PATH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     registry
-        .entry(path.to_path_buf())
+        .entry(key.to_path_buf())
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
 }
@@ -44,12 +62,17 @@ fn path_lock(path: &Path) -> Arc<Mutex<()>> {
 ///
 /// La poda compara `strong_count == 2`: una referencia es la del mapa y la otra es
 /// `lock` acá; que no haya una tercera significa que ningún otro hilo está dentro
-/// de `path_lock` ni esperando el guard, y ambas comprobaciones —el clon en
-/// `path_lock` y esta poda— ocurren bajo el candado del registro, así que no hay
-/// carrera. (Un panic dentro de `f` saltea la poda y deja colgada una entrada por
-/// ruta: acotado y recuperable; no está en el camino caliente.)
+/// de `path_lock` ni esperando el guard, y las dos operaciones del registro —el
+/// clon en `path_lock` y esta poda— ocurren bajo su candado, así que no hay
+/// carrera. La referencia local se suelta TAMBIÉN bajo ese candado, antes de
+/// liberarlo: si se liberara el registro con `lock` todavía vivo, otra llamada
+/// podría consultar `strong_count` en ese hueco, contar esta referencia de más y
+/// saltear la poda igual que nosotros, dejando una entrada ociosa en el mapa. (Un
+/// panic dentro de `f` saltea la poda y deja colgada una entrada por ruta: acotado
+/// y recuperable; no está en el camino caliente.)
 pub(crate) fn with_path_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
-    let lock = path_lock(path);
+    let key = lock_key(path);
+    let lock = path_lock(&key);
     let out = {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         f()
@@ -58,8 +81,12 @@ pub(crate) fn with_path_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
     };
     let mut registry = PATH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     if Arc::strong_count(&lock) == 2 {
-        registry.remove(path);
+        registry.remove(&key);
     }
+    // Soltar la referencia local con el registro todavía tomado (ver doc): recién
+    // después se libera el candado del registro.
+    drop(lock);
+    drop(registry);
     out
 }
 
@@ -99,18 +126,22 @@ mod tests {
 
         // Cada hilo avisa que está dentro de su candado y espera al otro: sólo
         // terminan si ambos candados se sostienen a la vez. Si las rutas se
-        // bloquearan, la prueba se colgaría (y el runner la corta por tiempo).
+        // bloquearan, el `recv_timeout` falla limpio en vez de colgar la prueba.
         std::thread::scope(|s| {
             s.spawn(move || {
                 with_path_lock(a, || {
                     a_dentro_tx.send(()).unwrap();
-                    b_dentro_rx.recv().unwrap();
+                    b_dentro_rx.recv_timeout(Duration::from_secs(10)).expect(
+                        "rutas distintas no deberían bloquearse: regresión de candado compartido",
+                    );
                 });
             });
             s.spawn(move || {
                 with_path_lock(b, || {
                     b_dentro_tx.send(()).unwrap();
-                    a_dentro_rx.recv().unwrap();
+                    a_dentro_rx.recv_timeout(Duration::from_secs(10)).expect(
+                        "rutas distintas no deberían bloquearse: regresión de candado compartido",
+                    );
                 });
             });
         });
@@ -171,5 +202,96 @@ mod tests {
         assert_eq!(with_path_lock(ruta, || 1), 1);
         // El panic salteó la poda; se limpia a mano para no dejar rastro.
         PATH_LOCKS.lock().unwrap().remove(ruta);
+    }
+
+    /// Directorio temporal real que se borra al salir del alcance.
+    struct Temporal(PathBuf);
+
+    impl Temporal {
+        fn nuevo(nombre: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-path-locks-{nombre}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("subdir")).unwrap();
+            std::fs::write(dir.join("foto.jpg"), b"x").unwrap();
+            Temporal(dir)
+        }
+    }
+
+    impl Drop for Temporal {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dos_grafias_de_la_misma_foto_con_punto_punto_comparten_la_clave() {
+        let dir = Temporal::nuevo("punto-punto");
+        let directa = dir.0.join("foto.jpg");
+        let con_punto_punto = dir.0.join("subdir").join("..").join("foto.jpg");
+
+        assert_eq!(lock_key(&directa), lock_key(&con_punto_punto));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn una_grafia_por_un_symlink_de_la_carpeta_comparte_la_clave() {
+        let dir = Temporal::nuevo("symlink");
+        let enlace = dir.0.join("enlace");
+        std::os::unix::fs::symlink(&dir.0, &enlace).unwrap();
+
+        assert_eq!(
+            lock_key(&dir.0.join("foto.jpg")),
+            lock_key(&enlace.join("foto.jpg"))
+        );
+    }
+
+    #[test]
+    fn dos_grafias_de_la_misma_foto_se_excluyen_entre_si() {
+        let dir = Temporal::nuevo("exclusion");
+        let directa = dir.0.join("foto.jpg");
+        let con_punto_punto = dir.0.join("subdir").join("..").join("foto.jpg");
+        let contador = AtomicU32::new(0);
+
+        std::thread::scope(|s| {
+            for ruta in [&directa, &con_punto_punto] {
+                let contador = &contador;
+                s.spawn(move || {
+                    with_path_lock(ruta, || {
+                        let leido = contador.load(Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        contador.store(leido + 1, Ordering::SeqCst);
+                    });
+                });
+            }
+        });
+
+        assert_eq!(contador.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fotos_distintas_de_la_misma_carpeta_tienen_claves_distintas() {
+        let dir = Temporal::nuevo("distintas");
+
+        assert_ne!(
+            lock_key(&dir.0.join("foto.jpg")),
+            lock_key(&dir.0.join("otra.jpg"))
+        );
+    }
+
+    #[test]
+    fn si_la_carpeta_no_existe_la_clave_cae_a_la_ruta_cruda() {
+        let ruta = Path::new("/prueba/path_locks/no-existe/foto.jpg");
+
+        assert_eq!(lock_key(ruta), ruta.to_path_buf());
+    }
+
+    #[test]
+    fn una_ruta_sin_nombre_de_archivo_da_una_clave_sin_romperse() {
+        let raiz = Path::new("/");
+
+        assert_eq!(lock_key(raiz), PathBuf::from("/"));
     }
 }
