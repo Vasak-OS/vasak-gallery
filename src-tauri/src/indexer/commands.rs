@@ -1,4 +1,5 @@
 use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
+use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::xmp::{self, normalize_tags, SidecarEdit};
@@ -70,6 +71,13 @@ pub fn list_folders() -> Result<Vec<String>, String> {
 /// La edición preserva el resto del árbol XMP (`update_xmp`): poner estrellas no
 /// borra las etiquetas ni las regiones de caras de digiKam, y viceversa.
 ///
+/// Toda la secuencia —escribir el sidecar, actualizar la cache y, si hace falta,
+/// revertir— corre bajo el candado por ruta de [`with_path_lock`], el mismo que
+/// toma el escaneo al aplicar un sidecar a la cache. Así el escaneo nunca lee el
+/// sidecar transitorio (el valor sin confirmar que existe entre la escritura y la
+/// reversión) para copiarlo al índice: espera a que la reversión termine y ve el
+/// valor revertido.
+///
 /// `cache_update` se recibe como cierre para poder probar el camino de fallo sin
 /// una base que falle de verdad.
 fn commit_sidecar_edit(
@@ -77,48 +85,44 @@ fn commit_sidecar_edit(
     edit: SidecarEdit,
     cache_update: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
-    // lectura: un sidecar ilegible no se pisa, se propaga el error.
-    let previous = xmp::read_sidecar_raw(image_path)
-        .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
+    with_path_lock(image_path, || {
+        // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
+        // lectura: un sidecar ilegible no se pisa, se propaga el error.
+        let previous = xmp::read_sidecar_raw(image_path)
+            .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
 
-    let new_xml = xmp::update_xmp(previous.as_deref().unwrap_or(""), &edit);
-    xmp::write_sidecar_atomic(image_path, &new_xml)
-        .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
+        let new_xml = xmp::update_xmp(previous.as_deref().unwrap_or(""), &edit);
+        xmp::write_sidecar_atomic(image_path, &new_xml)
+            .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
 
-    if let Err(cache_err) = cache_update() {
-        // La cache falló: se restaura el sidecar para no dejar el par
-        // desincronizado. (El próximo escaneo también reconcilia desde el
-        // sidecar, pero revertir cierra la ventana de inmediato.)
-        //
-        // Carrera conocida, acotada y diferida: un escaneo de fondo que alcanzó a
-        // leer el sidecar nuevo entre la escritura y esta reversión puede dejar en
-        // la cache el valor que el usuario no llegó a confirmar; si no había
-        // sidecar previo, un sidecar ausente ya no dispara reconciliación y el
-        // valor persiste. Cerrarlo bien pide serializar escaneo y guardado (o un
-        // contador de generación), que excede el alcance de este PR. El disparador
-        // es rarísimo (la cache SQLite tiene que fallar justo con un escaneo en
-        // curso leyendo esa foto en la ventana sub-milisegundo) y el daño es un
-        // valor que el usuario quiso poner. Queda anotado para un follow-up.
-        let rollback = match previous {
-            Some(xml) => xmp::write_sidecar_atomic(image_path, &xml),
-            None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
-                // Que ya no esté es el resultado buscado.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            },
-        };
-        return match rollback {
-            Ok(()) => Err(cache_err),
-            // Falló la cache y además la reversión: el sidecar quedó con el valor
-            // nuevo y la cache con el viejo. Se reporta junto, para que no pase por
-            // un fallo limpio que dejó todo como estaba.
-            Err(rollback_err) => Err(format!(
-                "{cache_err}; además no se pudo revertir el sidecar: {rollback_err}"
-            )),
-        };
-    }
-    Ok(())
+        if let Err(cache_err) = cache_update() {
+            // La cache falló: se restaura el sidecar para no dejar el par
+            // desincronizado. El candado por ruta mantiene toda esta ventana
+            // (escribir → cache → revertir) cerrada al escaneo, que toma el mismo
+            // candado antes de leer el sidecar para aplicarlo a la cache; por eso
+            // nunca copia al índice el valor transitorio que acá se revierte. (El
+            // próximo escaneo también reconcilia desde el sidecar, pero revertir
+            // cierra la ventana de inmediato.)
+            let rollback = match previous {
+                Some(xml) => xmp::write_sidecar_atomic(image_path, &xml),
+                None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
+                    // Que ya no esté es el resultado buscado.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
+            };
+            return match rollback {
+                Ok(()) => Err(cache_err),
+                // Falló la cache y además la reversión: el sidecar quedó con el
+                // valor nuevo y la cache con el viejo. Se reporta junto, para que
+                // no pase por un fallo limpio que dejó todo como estaba.
+                Err(rollback_err) => Err(format!(
+                    "{cache_err}; además no se pudo revertir el sidecar: {rollback_err}"
+                )),
+            };
+        }
+        Ok(())
+    })
 }
 
 /// Fija el puntaje (0–5) de una imagen. Escribe el sidecar XMP preservando el
@@ -638,5 +642,85 @@ mod tests {
         });
 
         assert_eq!(r, Err("boom".to_string()));
+    }
+
+    // ── carrera escaneo ↔ guardado (#74) ──
+
+    /// Reproduce la carrera: la edición escribe el sidecar nuevo (5 estrellas) y la
+    /// cache falla; mientras el cierre `cache_update` está corriendo —el sidecar ya
+    /// tiene el valor sin confirmar— un escaneo de fondo (en otro hilo) intenta
+    /// refrescar la foto desde el sidecar. Devuelve el puntaje que quedó en la
+    /// cache al terminar todo. Con el candado por ruta el escaneo espera a la
+    /// reversión; sin él, lee el 5 transitorio y lo deja pegado en la cache.
+    fn puntaje_en_cache_tras_un_escaneo_durante_un_guardado_fallido(
+        nombre: &str,
+        sidecar_previo: Option<&str>,
+        cache_inicial: Option<u8>,
+    ) -> Option<u8> {
+        let dir = DirTemporal::nuevo(nombre);
+        let img = dir.imagen();
+        if let Some(xml) = sidecar_previo {
+            std::fs::write(xmp::sidecar_path(&img), xml).unwrap();
+        }
+        let ruta = img.to_str().unwrap().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(&ruta, "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_rating(&ruta, cache_inicial).unwrap();
+
+        let r = std::thread::scope(|s| {
+            let mut escaneo = None;
+            let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+                let (arranco_tx, arranco_rx) = std::sync::mpsc::channel();
+                let (db, ruta, img) = (&db, &ruta, &img);
+                escaneo = Some(s.spawn(move || {
+                    arranco_tx.send(()).unwrap();
+                    let existente = db.get_by_path(ruta).unwrap().unwrap();
+                    crate::indexer::scanner::refresh_sidecar(db, img, "image", &existente);
+                }));
+                // Se espera a que el escaneo arranque y se le da margen para que,
+                // sin candado, alcance a leer el sidecar transitorio y escribir la
+                // cache antes de que el guardado revierta.
+                arranco_rx.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Err("boom".into())
+            });
+            // El join va afuera del cierre: adentro, con el candado, sería un
+            // interbloqueo.
+            escaneo.unwrap().join().unwrap();
+            r
+        });
+
+        assert_eq!(r, Err("boom".to_string()));
+        db.get_by_path(&ruta).unwrap().unwrap().rating
+    }
+
+    #[test]
+    fn un_escaneo_durante_un_guardado_fallido_no_deja_el_valor_sin_confirmar_con_sidecar_previo() {
+        let rating = puntaje_en_cache_tras_un_escaneo_durante_un_guardado_fallido(
+            "carrera-previo",
+            Some(PREVIO),
+            Some(2),
+        );
+
+        assert_eq!(
+            rating,
+            Some(2),
+            "la cache debe conservar el valor confirmado"
+        );
+    }
+
+    #[test]
+    fn un_escaneo_durante_un_guardado_fallido_no_deja_el_valor_sin_confirmar_sin_sidecar_previo() {
+        let rating = puntaje_en_cache_tras_un_escaneo_durante_un_guardado_fallido(
+            "carrera-sin-previo",
+            None,
+            None,
+        );
+
+        assert_eq!(
+            rating, None,
+            "sin sidecar previo el valor transitorio quedaría pegado para siempre"
+        );
     }
 }
