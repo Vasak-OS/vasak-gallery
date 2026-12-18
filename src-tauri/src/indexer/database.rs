@@ -247,6 +247,14 @@ impl Database {
     /// Acá, al reindexar, el puntaje y los tags que ya estaban se conservan si el
     /// `MediaItem` entrante no los trae: `rating`/`tags` se pasan como `NULL`
     /// cuando vienen vacíos y el `COALESCE` deja lo que había.
+    ///
+    /// Al reindexar **no** se toca `file_size`: es la mitad «tamaño» de la firma
+    /// de frescura (junto con `mtime`) y la avanza sólo `set_signature`, como
+    /// último paso y únicamente si los datos derivados quedaron actualizados. Si
+    /// se adelantara acá, una edición que sólo cambia el tamaño seguida de un
+    /// fallo al guardar un derivado dejaría el tamaño nuevo junto al `mtime`
+    /// viejo: el próximo escaneo vería la firma «al día» y no reprocesaría la
+    /// foto. En un alta nueva sí se inserta (es su valor inicial).
     pub fn insert_or_update_media(&self, item: &MediaItem) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -256,7 +264,6 @@ impl Database {
                 thumbnail_path = excluded.thumbnail_path,
                 media_type = excluded.media_type,
                 created_at = excluded.created_at,
-                file_size = excluded.file_size,
                 rating = COALESCE(excluded.rating, media_items.rating),
                 tags = COALESCE(excluded.tags, media_items.tags)",
             params![

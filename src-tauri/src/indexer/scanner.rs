@@ -266,6 +266,24 @@ fn process_candidate(
         return false;
     };
 
+    // De las imágenes se lee el EXIF primero —antes de generar la miniatura—: de
+    // ahí salen la fecha de captura y la ubicación GPS. `None` significa que la
+    // imagen se volvió ilegible (error de E/S), no «sin EXIF»: se sale sin indexar
+    // ni escribir nada, para no dejar una miniatura huérfana que un escaneo
+    // posterior reutilizaría para un contenido ya cambiado. Si se generara la
+    // miniatura antes y después fallara el EXIF, esa miniatura vieja quedaría en
+    // disco y la próxima pasada la daría por buena. Una imagen legible sin EXIF da
+    // `Some((None, None))` y sí se indexa.
+    let (exif_dt, coords): (Option<String>, Option<Option<Coordinates>>) = if media_type == "image"
+    {
+        match read_image_exif(path) {
+            Some((dt, coords)) => (dt, Some(coords)),
+            None => return false,
+        }
+    } else {
+        (None, None)
+    };
+
     // Las imágenes traen además su hash perceptual (para agrupar duplicados),
     // calculado de la misma decodificación que la miniatura; los videos no.
     let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match media_type {
@@ -284,21 +302,6 @@ fn process_candidate(
             info!("Skipped {:?}: {}", path.file_name().unwrap_or_default(), e);
             return false;
         }
-    };
-
-    // De las imágenes se lee el EXIF una sola vez: de ahí salen la fecha de
-    // captura y la ubicación GPS. `None` significa que la imagen se volvió
-    // ilegible (error de E/S), no «sin EXIF»: no se indexa, queda pendiente para
-    // no dar por fresca una foto cuyo contenido no se pudo releer entero. Una
-    // imagen legible sin EXIF da `Some((None, None))` y sí se indexa.
-    let (exif_dt, coords): (Option<String>, Option<Option<Coordinates>>) = if media_type == "image"
-    {
-        match read_image_exif(path) {
-            Some((dt, coords)) => (dt, Some(coords)),
-            None => return false,
-        }
-    } else {
-        (None, None)
     };
 
     // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
