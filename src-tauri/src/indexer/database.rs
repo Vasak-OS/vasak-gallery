@@ -1609,4 +1609,104 @@ mod tests {
         db.set_coordinates("/vieja.jpg", punto(7.0, 8.0)).unwrap();
         assert_eq!(db.geolocated().unwrap().len(), 1);
     }
+
+    // --- Firma del archivo (mtime + size) -----------------------------------
+
+    #[test]
+    fn entry_with_mtime_es_none_si_la_ruta_no_esta_indexada() {
+        let db = Database::in_memory().unwrap();
+        assert!(db.entry_with_mtime("/no-esta.jpg").unwrap().is_none());
+    }
+
+    #[test]
+    fn entry_with_mtime_devuelve_la_fila_y_su_mtime_guardado() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        // Recién indexada, sin firma: la fila está y el mtime es None.
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(fila.original_path, "/a.jpg");
+        assert_eq!(mtime, None);
+
+        // Tras guardar la firma, el mismo método devuelve el mtime.
+        db.set_signature("/a.jpg", 1_700_000_000_123_456_789, 4096)
+            .unwrap();
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(1_700_000_000_123_456_789));
+        assert_eq!(fila.file_size, 4096);
+    }
+
+    #[test]
+    fn set_signature_guarda_el_mtime_y_el_tamano() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        db.set_signature("/a.jpg", 42, 999).unwrap();
+
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(mtime, Some(42));
+        assert_eq!(fila.file_size, 999);
+    }
+
+    #[test]
+    fn set_signature_en_una_ruta_desconocida_no_hace_nada() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+
+        db.set_signature("/otra.jpg", 42, 999).unwrap();
+
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.entry_with_mtime("/otra.jpg").unwrap().is_none());
+        assert_eq!(db.entry_with_mtime("/a.jpg").unwrap().unwrap().1, None);
+    }
+
+    #[test]
+    fn una_base_vieja_sin_la_columna_mtime_se_migra_y_conserva_sus_filas() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja.jpg', '/vieja.thumb', 'image', '2023-01-01 00:00:00', 7);",
+        )
+        .unwrap();
+
+        let db = Database::from_connection(conn).unwrap();
+
+        // La fila vieja sigue y no tiene firma todavía.
+        assert_eq!(db.count().unwrap(), 1);
+        let (fila, mtime) = db.entry_with_mtime("/vieja.jpg").unwrap().unwrap();
+        assert_eq!(fila.file_size, 7);
+        assert_eq!(mtime, None);
+
+        // Y la columna nueva ya se puede usar.
+        db.set_signature("/vieja.jpg", 5, 8).unwrap();
+        assert_eq!(
+            db.entry_with_mtime("/vieja.jpg").unwrap().unwrap().1,
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn migrar_dos_veces_la_columna_mtime_no_rompe_ni_borra_la_firma() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.set_signature("/a.jpg", 77, 3).unwrap();
+
+        db.init_tables().unwrap();
+        db.init_tables().unwrap();
+
+        assert_eq!(db.entry_with_mtime("/a.jpg").unwrap().unwrap().1, Some(77));
+    }
 }

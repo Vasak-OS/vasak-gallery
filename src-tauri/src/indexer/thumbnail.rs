@@ -387,4 +387,59 @@ mod tests {
         assert!(is_video(Path::new("/x/a.MKV")));
         assert!(!is_video(Path::new("/x/a.png")));
     }
+
+    #[test]
+    fn la_miniatura_se_nombra_por_la_ruta_y_no_por_el_contenido() {
+        let dir = Path::new("/cache/thumbs");
+        let a = thumbnail_path_for(Path::new("/fotos/a.jpg"), dir);
+        // Misma ruta, mismo nombre (aunque el contenido cambie).
+        assert_eq!(a, thumbnail_path_for(Path::new("/fotos/a.jpg"), dir));
+        // Otra ruta, otro nombre.
+        assert_ne!(a, thumbnail_path_for(Path::new("/fotos/b.jpg"), dir));
+        assert_eq!(a.parent(), Some(dir));
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("jpg"));
+    }
+
+    #[test]
+    fn remove_cached_thumbnail_borra_la_miniatura_cacheada() {
+        let tmp = Temp::new("quitar-cache");
+        let foto = tmp.0.join("a.jpg");
+        let miniatura = thumbnail_path_for(&foto, &tmp.0);
+        std::fs::write(&miniatura, b"vieja").unwrap();
+
+        remove_cached_thumbnail(&foto, &tmp.0).unwrap();
+
+        assert!(!miniatura.exists());
+    }
+
+    #[test]
+    fn remove_cached_thumbnail_sin_miniatura_no_es_un_error() {
+        let tmp = Temp::new("quitar-cache-vacia");
+        let foto = tmp.0.join("nunca-indexada.jpg");
+
+        assert!(remove_cached_thumbnail(&foto, &tmp.0).is_ok());
+    }
+
+    #[test]
+    fn regenerar_tras_borrar_la_cache_refleja_el_contenido_nuevo() {
+        // La causa raíz del bug: la miniatura se cachea por ruta, así que sin
+        // invalidarla una edición in situ devolvía la miniatura vieja.
+        let tmp = Temp::new("regenerar");
+        let foto = guardar(&tmp.0, "a.png", 200, 150, false);
+        let thumbs = tmp.0.join("thumbs");
+        let vieja = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+
+        // Edición in situ: mismo path, contenido invertido.
+        guardar(&tmp.0, "a.png", 200, 150, true);
+        let sin_invalidar = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        assert_eq!(
+            sin_invalidar.phash, vieja.phash,
+            "la cache por ruta devuelve lo viejo"
+        );
+
+        remove_cached_thumbnail(&foto, &thumbs).unwrap();
+        let nueva = generate_image_thumbnail_in(&foto, &thumbs).unwrap();
+        assert_eq!(nueva.thumbnail_path, vieja.thumbnail_path);
+        assert_ne!(nueva.phash, vieja.phash);
+    }
 }
