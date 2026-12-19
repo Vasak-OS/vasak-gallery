@@ -127,6 +127,31 @@ pub struct PaginatedResult {
     pub total_pages: i64,
 }
 
+/// Todo lo que hace falta para dar de alta una entrada del índice en una sola
+/// transacción: la fila y sus datos derivados ya calculados. Agrupa los
+/// parámetros de [`Database::index_entry_atomic`] para no pasarlos sueltos.
+///
+/// La fecha de modificación y el tamaño viajan en `signature` —no en `item`— por
+/// la misma razón que en `insert_or_update_media`: son la firma de frescura y
+/// sólo deben avanzar como último paso, ya con todo lo derivado escrito.
+pub struct IndexEntry<'a> {
+    /// La fila a insertar o actualizar. Su `file_size` es el inicial de un alta
+    /// nueva; al reindexar no se toca (lo avanza la firma).
+    pub item: &'a MediaItem,
+    /// Si el sidecar XMP se pudo leer: se aplican el puntaje y los tags del `item`
+    /// de forma autoritativa, incluso vaciándolos. `false` —sin sidecar o
+    /// ilegible— conserva lo que ya haya en la cache.
+    pub apply_metadata: bool,
+    /// `Some` para una imagen que se pudo leer —con coordenadas o sin ellas, lo
+    /// que de paso la marca comprobada—; `None` para un video (no se toca el GPS).
+    pub coords: Option<Option<Coordinates>>,
+    /// El hash perceptual recién calculado: `Some` en una imagen, `None` en un
+    /// video. Un hash no fiable limpia el anterior en vez de guardarse.
+    pub phash: Option<u64>,
+    /// La firma del archivo `(mtime, size)`, lo ÚLTIMO que escribe la transacción.
+    pub signature: (i64, i64),
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -257,6 +282,14 @@ impl Database {
     /// foto. En un alta nueva sí se inserta (es su valor inicial).
     pub fn insert_or_update_media(&self, item: &MediaItem) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::insert_or_update_media_conn(&conn, item)
+    }
+
+    /// El SQL del alta/actualización, sobre una conexión ya tomada —la conexión
+    /// directa o una transacción—. Lo comparten el método suelto de arriba y el
+    /// alta transaccional [`Database::index_entry_atomic`], para no duplicar la
+    /// sentencia ni su semántica de `COALESCE`.
+    fn insert_or_update_media_conn(conn: &Connection, item: &MediaItem) -> SqliteResult<()> {
         conn.execute(
             "INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size, rating, tags)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -318,6 +351,10 @@ impl Database {
     /// nada si la ruta no está en el índice.
     pub fn set_rating(&self, path: &str, rating: Option<u8>) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::set_rating_conn(&conn, path, rating)
+    }
+
+    fn set_rating_conn(conn: &Connection, path: &str, rating: Option<u8>) -> SqliteResult<()> {
         conn.execute(
             "UPDATE media_items SET rating = ?1 WHERE original_path = ?2",
             params![rating, path],
@@ -329,6 +366,10 @@ impl Database {
     /// lista vacía deja la columna en `NULL` (sin tags).
     pub fn set_tags(&self, path: &str, tags: &[String]) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::set_tags_conn(&conn, path, tags)
+    }
+
+    fn set_tags_conn(conn: &Connection, path: &str, tags: &[String]) -> SqliteResult<()> {
         conn.execute(
             "UPDATE media_items SET tags = ?1 WHERE original_path = ?2",
             params![tags_to_json(tags), path],
@@ -342,6 +383,10 @@ impl Database {
     /// está en el índice.
     pub fn set_phash(&self, path: &str, phash: u64) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::set_phash_conn(&conn, path, phash)
+    }
+
+    fn set_phash_conn(conn: &Connection, path: &str, phash: u64) -> SqliteResult<()> {
         conn.execute(
             "UPDATE media_items SET phash = ?1 WHERE original_path = ?2",
             params![phash as i64, path],
@@ -356,6 +401,10 @@ impl Database {
     /// No hace nada si la ruta no está en el índice.
     pub fn clear_phash(&self, path: &str) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::clear_phash_conn(&conn, path)
+    }
+
+    fn clear_phash_conn(conn: &Connection, path: &str) -> SqliteResult<()> {
         conn.execute(
             "UPDATE media_items SET phash = NULL WHERE original_path = ?1",
             params![path],
@@ -371,6 +420,15 @@ impl Database {
     /// si la ruta no está en el índice.
     pub fn set_signature(&self, path: &str, mtime: i64, file_size: i64) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::set_signature_conn(&conn, path, mtime, file_size)
+    }
+
+    fn set_signature_conn(
+        conn: &Connection,
+        path: &str,
+        mtime: i64,
+        file_size: i64,
+    ) -> SqliteResult<()> {
         conn.execute(
             "UPDATE media_items SET mtime = ?1, file_size = ?2 WHERE original_path = ?3",
             params![mtime, file_size, path],
@@ -385,11 +443,75 @@ impl Database {
     /// archivo en el próximo escaneo. No hace nada si la ruta no está indexada.
     pub fn set_coordinates(&self, path: &str, coords: Option<Coordinates>) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::set_coordinates_conn(&conn, path, coords)
+    }
+
+    fn set_coordinates_conn(
+        conn: &Connection,
+        path: &str,
+        coords: Option<Coordinates>,
+    ) -> SqliteResult<()> {
         conn.execute(
             "UPDATE media_items SET lat = ?1, lon = ?2, gps_checked = 1 WHERE original_path = ?3",
             params![coords.map(|c| c.lat), coords.map(|c| c.lon), path],
         )?;
         Ok(())
+    }
+
+    /// Da de alta (o actualiza) una entrada del índice con todos sus datos
+    /// derivados en una ÚNICA transacción SQLite: la fila, el puntaje y los tags
+    /// del sidecar, la ubicación GPS, el hash perceptual y, al final, la firma de
+    /// frescura. O commitea todo, o revierte y la base no observa nada.
+    ///
+    /// Es lo que cierra la ventana de #77: antes el alta eran sentencias sueltas,
+    /// cada una tomando el `Mutex<Connection>` por su cuenta, y un corte del
+    /// proceso entre medio dejaba una fila a medias —insertada pero sin firma—.
+    /// Esa fila parcial engañaba a `reconcile_entry`: con `mtime` NULL la toma por
+    /// una fila vieja anterior a la firma, le rellena la firma y la da por «al
+    /// día» sin reprocesarla, así que sus derivados nunca se completaban. Con la
+    /// transacción, un corte deja la base sin la fila y el próximo escaneo la trata
+    /// como nueva. El invariante de #75 —la firma es el último dato— sigue vigente;
+    /// ahora lo garantiza el motor, no el orden de los llamados.
+    ///
+    /// El orden de las sentencias y sus condiciones son los mismos que tenía la
+    /// secuencia suelta en `scanner::process_candidate`, para no cambiar el
+    /// comportamiento salvo por la atomicidad. La miniatura NO entra acá: es un
+    /// archivo en disco, no es transaccionable, y se escribe antes (ver #77).
+    pub fn index_entry_atomic(&self, entry: &IndexEntry) -> SqliteResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let path = entry.item.original_path.as_str();
+
+        Self::insert_or_update_media_conn(&tx, entry.item)?;
+
+        // Puntaje y tags autoritativos sólo si hubo sidecar legible (incluso
+        // vaciándolos): el alta los dejó con el `COALESCE` que preserva lo viejo.
+        if entry.apply_metadata {
+            Self::set_rating_conn(&tx, path, entry.item.rating)?;
+            Self::set_tags_conn(&tx, path, &entry.item.tags)?;
+        }
+
+        // Ubicación: toda imagen leída se marca comprobada (con GPS o sin él); un
+        // video no trae `coords` y no toca la columna.
+        if let Some(coords) = entry.coords {
+            Self::set_coordinates_conn(&tx, path, coords)?;
+        }
+
+        // Hash: se guarda si es fiable; si no (una foto casi plana) se limpia el
+        // anterior para no agrupar con datos obsoletos. Un video no trae hash.
+        if let Some(ph) = entry.phash {
+            if phash::is_reliable(ph) {
+                Self::set_phash_conn(&tx, path, ph)?;
+            } else {
+                Self::clear_phash_conn(&tx, path)?;
+            }
+        }
+
+        // La firma, lo último: ya con todo lo derivado escrito dentro de la misma
+        // transacción, nunca dice «al día» sobre datos que no se guardaron.
+        Self::set_signature_conn(&tx, path, entry.signature.0, entry.signature.1)?;
+
+        tx.commit()
     }
 
     /// Quita una fila del índice por su ruta. Se usa al mandar un archivo a la
@@ -1809,5 +1931,187 @@ mod tests {
 
         assert_eq!(db.count().unwrap(), 1);
         assert!(db.images_missing_phash().unwrap().is_empty());
+    }
+
+    // --- Alta transaccional (#77) -------------------------------------------
+
+    const RELIABLE_PHASH: u64 = 0x0F0F_F0F0_1234_5678;
+
+    /// Una entrada completa de imagen con los derivados dados.
+    fn entry_for<'a>(
+        item: &'a MediaItem,
+        apply_metadata: bool,
+        phash: u64,
+        signature: (i64, i64),
+    ) -> IndexEntry<'a> {
+        IndexEntry {
+            item,
+            apply_metadata,
+            coords: Some(punto(10.0, 20.0)),
+            phash: Some(phash),
+            signature,
+        }
+    }
+
+    fn item_with(path: &str, rating: Option<u8>, tags: &[&str]) -> MediaItem {
+        let mut it = item(path, "image", "2024-01-01 10:00:00");
+        it.rating = rating;
+        it.tags = tags.iter().map(|t| t.to_string()).collect();
+        it
+    }
+
+    #[test]
+    fn index_entry_atomic_da_de_alta_la_fila_con_todos_sus_derivados() {
+        let db = Database::in_memory().unwrap();
+        let it = item_with("/a.jpg", Some(4), &["viaje", "playa"]);
+
+        db.index_entry_atomic(&entry_for(&it, true, RELIABLE_PHASH, (1_700, 4096)))
+            .unwrap();
+
+        let (row, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(row.rating, Some(4));
+        assert_eq!(row.tags, vec!["viaje", "playa"]);
+        assert_eq!(row.file_size, 4096);
+        assert_eq!(mtime, Some(1_700));
+        // Ubicación comprobada y guardada.
+        let geo = db.geolocated().unwrap();
+        assert_eq!(geo.len(), 1);
+        assert_eq!((geo[0].lat, geo[0].lon), (10.0, 20.0));
+        assert!(db.images_missing_gps().unwrap().is_empty());
+        // Hash guardado: ya no falta.
+        assert!(db.images_missing_phash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn index_entry_atomic_con_un_hash_no_fiable_no_lo_guarda() {
+        let db = Database::in_memory().unwrap();
+        let it = item_with("/plana.jpg", None, &[]);
+
+        db.index_entry_atomic(&entry_for(&it, false, 0, (1, 1)))
+            .unwrap();
+
+        assert_eq!(db.images_missing_phash().unwrap(), vec!["/plana.jpg"]);
+        assert_eq!(
+            db.entry_with_mtime("/plana.jpg").unwrap().unwrap().1,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn index_entry_atomic_de_un_video_no_toca_ubicacion_ni_hash() {
+        let db = Database::in_memory().unwrap();
+        let it = item("/v.mp4", "video", "2024-01-01 10:00:00");
+        let entry = IndexEntry {
+            item: &it,
+            apply_metadata: false,
+            coords: None,
+            phash: None,
+            signature: (9, 99),
+        };
+
+        db.index_entry_atomic(&entry).unwrap();
+
+        let (_, mtime) = db.entry_with_mtime("/v.mp4").unwrap().unwrap();
+        assert_eq!(mtime, Some(9));
+        assert!(db.geolocated().unwrap().is_empty());
+    }
+
+    #[test]
+    fn si_falla_un_derivado_el_alta_nueva_no_deja_ni_la_fila() {
+        let db = Database::in_memory().unwrap();
+        db.exec_for_test(
+            "CREATE TEMP TRIGGER falla_phash BEFORE UPDATE OF phash ON media_items \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let it = item_with("/a.jpg", Some(3), &["x"]);
+
+        let r = db.index_entry_atomic(&entry_for(&it, true, RELIABLE_PHASH, (1, 1)));
+
+        assert!(r.is_err());
+        assert!(db.get_by_path("/a.jpg").unwrap().is_none());
+        assert_eq!(db.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn si_falla_la_firma_el_alta_nueva_no_deja_ni_la_fila() {
+        let db = Database::in_memory().unwrap();
+        db.exec_for_test(
+            "CREATE TEMP TRIGGER falla_firma BEFORE UPDATE OF mtime ON media_items \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let it = item_with("/a.jpg", None, &[]);
+
+        let r = db.index_entry_atomic(&entry_for(&it, false, RELIABLE_PHASH, (1, 1)));
+
+        assert!(r.is_err());
+        assert!(db.get_by_path("/a.jpg").unwrap().is_none());
+    }
+
+    #[test]
+    fn si_falla_un_derivado_al_reindexar_la_fila_conserva_su_estado_anterior() {
+        let db = Database::in_memory().unwrap();
+        let old = item_with("/a.jpg", Some(2), &["vieja"]);
+        db.index_entry_atomic(&entry_for(&old, true, RELIABLE_PHASH, (100, 10)))
+            .unwrap();
+        db.exec_for_test(
+            "CREATE TEMP TRIGGER falla_phash BEFORE UPDATE OF phash ON media_items \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let mut new_row = item_with("/a.jpg", Some(5), &["nueva"]);
+        new_row.thumbnail_path = "/otra.thumb".to_string();
+        new_row.created_at = "2025-02-02 12:00:00".to_string();
+        let entry = IndexEntry {
+            coords: Some(punto(1.0, 2.0)),
+            ..entry_for(&new_row, true, 0x00FF_00FF_00FF_00FF, (200, 20))
+        };
+
+        assert!(db.index_entry_atomic(&entry).is_err());
+
+        // Nada de lo nuevo se aplicó: ni la fila, ni los derivados, ni la firma.
+        let (row, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+        assert_eq!(row.rating, Some(2));
+        assert_eq!(row.tags, vec!["vieja"]);
+        assert_eq!(row.thumbnail_path, "/a.jpg.thumb");
+        assert_eq!(row.created_at, "2024-01-01 10:00:00");
+        assert_eq!(row.file_size, 10);
+        assert_eq!(mtime, Some(100));
+        let geo = db.geolocated().unwrap();
+        assert_eq!((geo[0].lat, geo[0].lon), (10.0, 20.0));
+    }
+
+    #[test]
+    fn sin_metadata_autoritativa_se_conservan_el_puntaje_y_los_tags_viejos() {
+        let db = Database::in_memory().unwrap();
+        let old = item_with("/a.jpg", Some(5), &["uno"]);
+        db.index_entry_atomic(&entry_for(&old, true, RELIABLE_PHASH, (1, 1)))
+            .unwrap();
+        // Sin sidecar legible: el item viene vacío pero no debe pisar lo guardado.
+        let empty = item_with("/a.jpg", None, &[]);
+
+        db.index_entry_atomic(&entry_for(&empty, false, RELIABLE_PHASH, (2, 1)))
+            .unwrap();
+
+        let row = db.get_by_path("/a.jpg").unwrap().unwrap();
+        assert_eq!(row.rating, Some(5));
+        assert_eq!(row.tags, vec!["uno"]);
+    }
+
+    #[test]
+    fn con_metadata_autoritativa_vacia_se_limpian_el_puntaje_y_los_tags() {
+        let db = Database::in_memory().unwrap();
+        let old = item_with("/a.jpg", Some(5), &["uno"]);
+        db.index_entry_atomic(&entry_for(&old, true, RELIABLE_PHASH, (1, 1)))
+            .unwrap();
+        let empty = item_with("/a.jpg", None, &[]);
+
+        db.index_entry_atomic(&entry_for(&empty, true, RELIABLE_PHASH, (2, 1)))
+            .unwrap();
+
+        let row = db.get_by_path("/a.jpg").unwrap().unwrap();
+        assert_eq!(row.rating, None);
+        assert!(row.tags.is_empty());
     }
 }

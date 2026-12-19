@@ -1,4 +1,4 @@
-use crate::indexer::database::{Database, MediaItem};
+use crate::indexer::database::{Database, IndexEntry, MediaItem};
 use crate::indexer::gps::{self, Coordinates};
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash::is_reliable;
@@ -319,8 +319,8 @@ fn process_candidate(
     with_path_lock(path, || {
         // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
         // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
-        // autoritativo más abajo (puede limpiar); `None` —sin sidecar o ilegible—
-        // conserva lo que haya en la cache.
+        // autoritativo (puede limpiar); `None` —sin sidecar o ilegible— conserva lo
+        // que haya en la cache.
         let sidecar = if media_type == "image" {
             crate::indexer::xmp::read_sidecar(path)
         } else {
@@ -341,65 +341,25 @@ fn process_candidate(
             rating,
             tags,
         };
-        if let Err(e) = db.insert_or_update_media(&item) {
-            info!("Error inserting media item: {}", e);
-            return false;
-        }
 
-        // Todos los derivados tienen que quedar al día ANTES de avanzar la firma;
-        // si alguno falla, `derived_ok` queda en `false` y la firma no se escribe,
-        // así la foto se reprocesa en el próximo escaneo en vez de quedar
-        // certificada con datos a medias.
-        let mut derived_ok = true;
-
-        // Puntaje y tags: si hubo sidecar legible, se aplican autoritativos (incluso
-        // vaciándolos), para que una edición que los borró se refleje en el mismo
-        // escaneo y no quede el valor viejo que preserva el COALESCE del alta. Sin
-        // sidecar no se tocan. Un fallo acá también frena la firma: si no, una
-        // limpieza de puntaje o tags que falló quedaría certificada como al día con
-        // el valor viejo.
-        if sidecar.is_some() {
-            if let Err(e) = db.set_rating(&item.original_path, item.rating) {
-                info!("Error saving rating: {}", e);
-                derived_ok = false;
-            }
-            if let Err(e) = db.set_tags(&item.original_path, &item.tags) {
-                info!("Error saving tags: {}", e);
-                derived_ok = false;
-            }
-        }
-
-        // La ubicación y el hash. La ubicación se guarda para toda imagen que se
-        // pudo leer —con coordenadas o sin ellas—, lo que de paso la marca
-        // comprobada. El hash se guarda si es fiable; si no (p. ej. una foto editada
-        // hasta quedar casi plana) se limpia el viejo, para no agrupar con datos
-        // obsoletos.
-        if let Some(c) = coords {
-            if let Err(e) = db.set_coordinates(&item.original_path, c) {
-                info!("Error saving GPS coordinates: {}", e);
-                derived_ok = false;
-            }
-        }
-        if let Some(ph) = phash {
-            let result = if is_reliable(ph) {
-                db.set_phash(&item.original_path, ph)
-            } else {
-                db.clear_phash(&item.original_path)
-            };
-            if let Err(e) = result {
-                info!("Error saving perceptual hash: {}", e);
-                derived_ok = false;
-            }
-        }
-
-        // La firma es lo ÚLTIMO, y sólo si los derivados quedaron escritos: así
-        // nunca dice «al día» sobre datos que no se actualizaron. Si algo falló, no
-        // avanza y la foto se reconsidera en el próximo escaneo.
-        if !derived_ok {
-            return false;
-        }
-        if let Err(e) = db.set_signature(&item.original_path, mtime, file_size) {
-            info!("Error saving file signature: {}", e);
+        // El alta de la fila, sus datos derivados (puntaje/tags del sidecar,
+        // ubicación, hash) y la firma van en una ÚNICA transacción: o entra todo o
+        // no entra nada. Un corte del proceso en esta ventana ya no deja una fila a
+        // medias (#77). La firma sigue siendo el último dato dentro de la
+        // transacción —el invariante de #75—, ahora garantizado por el motor. La
+        // miniatura ya se escribió ARRIBA, fuera de la transacción: es un archivo en
+        // disco, no es transaccionable; si la transacción revierte queda una
+        // miniatura huérfana sin fila que la referencie, y el próximo escaneo
+        // reprocesa y la sobrescribe (aceptable, lo cubre el invariante de #75).
+        let entry = IndexEntry {
+            item: &item,
+            apply_metadata: sidecar.is_some(),
+            coords,
+            phash,
+            signature: (mtime, file_size),
+        };
+        if let Err(e) = db.index_entry_atomic(&entry) {
+            info!("Error indexing media entry: {}", e);
             return false;
         }
         true
@@ -1174,10 +1134,12 @@ mod tests {
     }
 
     /// Procesa una imagen nueva con un trigger que hace fallar el `UPDATE` de
-    /// `columna` (el alta, un INSERT, no lo dispara) y comprueba la invariante:
-    /// la función devuelve `false`, la fila existe y la firma NO avanzó.
-    fn la_firma_no_avanza_si_falla_el_guardado_de(columna: &str, nombre: &str, sidecar: bool) {
-        let tmp = Temp::new(nombre);
+    /// `column` (el alta, un INSERT, no lo dispara) y comprueba la invariante de
+    /// #77: la función devuelve `false` y la base NO queda con una fila a medias
+    /// —el alta es una sola transacción, así que el fallo de un derivado revierte
+    /// también el INSERT—. El próximo escaneo la ve como nueva y la reprocesa.
+    fn un_fallo_de_un_derivado_revierte_toda_el_alta(column: &str, name: &str, sidecar: bool) {
+        let tmp = Temp::new(name);
         let thumbs = tmp.0.join("thumbs");
         let db = Database::in_memory().unwrap();
         let foto = guardar(&tmp.0, "a.png", false, 0.0);
@@ -1185,33 +1147,34 @@ mod tests {
             escribir_sidecar(&foto, Some(4), &[]);
         }
         db.exec_for_test(&format!(
-            "CREATE TEMP TRIGGER falla_{nombre} BEFORE UPDATE OF {columna} ON media_items \
+            "CREATE TEMP TRIGGER falla_{name} BEFORE UPDATE OF {column} ON media_items \
              BEGIN SELECT RAISE(ABORT, 'boom'); END;"
         ))
         .unwrap();
 
         assert!(!process_candidate(&db, &foto, "image", Some(&thumbs)));
 
-        let (_, mtime) = db
-            .entry_with_mtime(foto.to_str().unwrap())
-            .unwrap()
-            .expect("el alta corrió: la fila existe");
-        assert_eq!(mtime, None, "la firma no debe avanzar");
+        assert!(
+            db.entry_with_mtime(foto.to_str().unwrap())
+                .unwrap()
+                .is_none(),
+            "no debe quedar una fila parcial: el alta se revierte entera"
+        );
     }
 
     #[test]
-    fn si_falla_guardar_el_hash_la_firma_no_avanza() {
-        la_firma_no_avanza_si_falla_el_guardado_de("phash", "phash", false);
+    fn si_falla_guardar_el_hash_no_queda_una_fila_parcial() {
+        un_fallo_de_un_derivado_revierte_toda_el_alta("phash", "phash", false);
     }
 
     #[test]
-    fn si_falla_guardar_el_puntaje_del_sidecar_la_firma_no_avanza() {
-        la_firma_no_avanza_si_falla_el_guardado_de("rating", "rating", true);
+    fn si_falla_guardar_el_puntaje_del_sidecar_no_queda_una_fila_parcial() {
+        un_fallo_de_un_derivado_revierte_toda_el_alta("rating", "rating", true);
     }
 
     #[test]
-    fn si_falla_guardar_la_ubicacion_la_firma_no_avanza() {
-        la_firma_no_avanza_si_falla_el_guardado_de("gps_checked", "gps", false);
+    fn si_falla_guardar_la_ubicacion_no_queda_una_fila_parcial() {
+        un_fallo_de_un_derivado_revierte_toda_el_alta("gps_checked", "gps", false);
     }
 
     /// Indexa una foto con puntaje 5, deja un sidecar con `rating`/`tags` dados y
