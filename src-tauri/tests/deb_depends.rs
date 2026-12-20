@@ -139,6 +139,7 @@ fn linked_libraries_are_declared() {
             "libjavascriptcoregtk-4.1.so.0",
             "libjavascriptcoregtk-4.1-0",
         ),
+        ("libheif.so.1", "libheif1"),
         ("libsoup-3.0.so.0", "libsoup-3.0-0"),
         ("libsqlite3.so.0", "libsqlite3-0"),
         ("libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.1-0"),

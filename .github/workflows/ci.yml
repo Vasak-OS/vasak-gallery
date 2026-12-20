@@ -46,6 +46,9 @@ jobs:
       #                          soup3 y `dbus-1`, que pide `libdbus-sys` por
       #                          `tao`
       #   libsqlite3-dev         `rusqlite` sin `bundled` enlaza la del sistema
+      #   libheif-dev            `libheif-sys` (vía `libheif-rs`, para HEIF/AVIF)
+      #                          busca `libheif` con pkg-config; en noble trae
+      #                          libaom/dav1d/de265, así que AVIF decodifica
       #   lld                    `src-tauri/.cargo/config.toml` enlaza con
       #                          `-fuse-ld=lld`, y la imagen del runner no lo trae
       #   build-essential        el compilador de C de los `-sys`
@@ -53,5 +56,6 @@ jobs:
         libwebkit2gtk-4.1-dev
         libglib2.0-dev
         libsqlite3-dev
+        libheif-dev
         lld
         build-essential
