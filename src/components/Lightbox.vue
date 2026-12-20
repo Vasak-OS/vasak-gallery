@@ -42,6 +42,7 @@ import {
 	removeTag,
 	useMediaMetadata,
 } from '@/composables/useMediaMetadata';
+import { fullViewPath } from '@/tools/image-formats';
 import type { LightboxProps, MediaItem } from '@/types/gallery';
 
 // ─── Props & Emits ────────────────────────────────────────────────────────────
@@ -480,8 +481,15 @@ const fileName = computed(() => props.currentItem?.original_path.split('/').pop(
  * que evita que uno se quede viejo respecto del otro.
  */
 const dialogLabel = computed(() => t('components.lightbox.label').replace('{0}', fileName.value));
+/**
+ * La fuente de la imagen o el video a tamaño completo.
+ *
+ * Para las imágenes cuyo formato WebKitGTK no decodifica (HEIC/AVIF/RAW) cae a
+ * la miniatura ya decodificada por el backend en vez del original crudo, que se
+ * vería roto; el resto usa el original. Lo decide {@link fullViewPath}.
+ */
 const mediaSrc = computed(() =>
-	props.currentItem ? convertFileSrc(props.currentItem.original_path) : ''
+	props.currentItem ? convertFileSrc(fullViewPath(props.currentItem)) : ''
 );
 </script>
 
