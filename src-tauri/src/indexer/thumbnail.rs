@@ -1,4 +1,8 @@
 use crate::indexer::phash;
+use image::DynamicImage;
+use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+use rawler::decoders::{RawDecodeParams, RawLoader};
+use rawler::rawsource::RawSource;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -117,6 +121,105 @@ pub fn regenerate_image_thumbnail_in(
     render_image_thumbnail(image_path, thumbnails_dir, &hash, thumbnail_path)
 }
 
+/// La extensión del archivo en minúsculas, si la tiene y es UTF-8.
+fn ext_lower(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|s| s.to_lowercase())
+}
+
+/// Decodifica el original a un `DynamicImage`, elija el decodificador según la
+/// extensión. El resto del camino de miniatura (redimensionar, guardar, hash)
+/// trabaja sobre ese `DynamicImage` sin saber de dónde salió: las fotos de
+/// celular (HEIF/HEIC/AVIF) y de cámara (RAW) terminan en la misma tubería que
+/// un JPEG. Los formatos que `image` abre nativo (jpg, png, gif, webp, bmp,
+/// tiff) siguen por `image::open`.
+fn decode_image(path: &Path) -> Result<DynamicImage, String> {
+    match ext_lower(path).as_deref() {
+        Some(ext) if HEIF_EXTENSIONS.contains(&ext) => decode_heif(path),
+        Some(ext) if RAW_EXTENSIONS.contains(&ext) => decode_raw_preview(path),
+        _ => image::open(path)
+            .map_err(|e| format!("Error reading image '{}': {}", path.display(), e)),
+    }
+}
+
+/// Decodifica un HEIF/HEIC/AVIF con libheif a RGB de 8 bits. libheif decodifica
+/// las tres (AVIF es el mismo contenedor con códec AV1), así que una sola ruta
+/// las cubre. El plano entrelazado puede venir con relleno al final de cada fila
+/// (`stride` ≥ `width*3`), por eso se copia fila por fila hasta `width*3` en vez
+/// de tomar el buffer entero.
+fn decode_heif(path: &Path) -> Result<DynamicImage, String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("Ruta no UTF-8: '{}'", path.display()))?;
+    let lib_heif = LibHeif::new();
+    let ctx = HeifContext::read_from_file(path_str)
+        .map_err(|e| format!("Error reading HEIF '{}': {}", path.display(), e))?;
+    let handle = ctx
+        .primary_image_handle()
+        .map_err(|e| format!("Error reading HEIF '{}': {}", path.display(), e))?;
+    let decoded = lib_heif
+        .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgb), None)
+        .map_err(|e| format!("Error decoding HEIF '{}': {}", path.display(), e))?;
+    let planes = decoded.planes();
+    let plane = planes
+        .interleaved
+        .ok_or_else(|| format!("HEIF sin plano RGB entrelazado: '{}'", path.display()))?;
+
+    let width = plane.width as usize;
+    let height = plane.height as usize;
+    let stride = plane.stride;
+    let row_bytes = width * 3;
+    if stride < row_bytes {
+        return Err(format!(
+            "HEIF con stride inválido ({} < {}): '{}'",
+            stride,
+            row_bytes,
+            path.display()
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(row_bytes * height);
+    for row in 0..height {
+        let start = row * stride;
+        buf.extend_from_slice(&plane.data[start..start + row_bytes]);
+    }
+
+    image::RgbImage::from_raw(plane.width, plane.height, buf)
+        .map(DynamicImage::ImageRgb8)
+        .ok_or_else(|| format!("HEIF con buffer mal dimensionado: '{}'", path.display()))
+}
+
+/// Saca la imagen embebida de un RAW de cámara (DNG/CR2/NEF/ARW) con rawler. No
+/// se desmosaica el sensor: los RAW traen una imagen JPEG/RGB lista para mostrar,
+/// que es justo lo que necesita la miniatura y evita el trabajo (y las
+/// decisiones de revelado) de reconstruir la imagen desde los datos crudos.
+///
+/// Se prueba primero el preview (el más grande, el que rawler saca de los
+/// SubIFD) y, si no hay, la miniatura reducida embebida (`thumbnail_image`, que
+/// para un DNG sale del IFD raíz): algunos RAW traen sólo una de las dos. Recién
+/// si no hay ninguna imagen embebida se da error y la foto se saltea, como
+/// cualquier archivo que no se puede decodificar.
+fn decode_raw_preview(path: &Path) -> Result<DynamicImage, String> {
+    let loader = RawLoader::new();
+    let source = RawSource::new(path)
+        .map_err(|e| format!("Error reading RAW '{}': {}", path.display(), e))?;
+    let decoder = loader
+        .get_decoder(&source)
+        .map_err(|e| format!("Error reading RAW '{}': {}", path.display(), e))?;
+    let params = RawDecodeParams::default();
+    if let Some(preview) = decoder
+        .preview_image(&source, &params)
+        .map_err(|e| format!("Error decoding RAW '{}': {}", path.display(), e))?
+    {
+        return Ok(preview);
+    }
+    decoder
+        .thumbnail_image(&source, &params)
+        .map_err(|e| format!("Error decoding RAW '{}': {}", path.display(), e))?
+        .ok_or_else(|| format!("RAW sin imagen embebida: '{}'", path.display()))
+}
+
 /// Decodifica el original, lo redimensiona, lo guarda de forma atómica y
 /// devuelve la huella. No mira la cache: siempre (re)genera. `hash` y
 /// `thumbnail_path` los calcula quien llama (los dos caminos públicos de arriba).
@@ -126,9 +229,7 @@ fn render_image_thumbnail(
     hash: &str,
     thumbnail_path: PathBuf,
 ) -> Result<ImageFingerprint, String> {
-    let img = image::open(image_path)
-        .map_err(|e| format!("Error reading image '{}': {}", image_path.display(), e))?
-        .to_rgb8();
+    let img = decode_image(image_path)?.to_rgb8();
 
     let width = img.width();
     let height = img.height();
@@ -241,14 +342,22 @@ pub fn generate_video_thumbnail(video_path: &Path) -> Result<PathBuf, String> {
     Ok(thumbnail_path)
 }
 
+/// Formatos que `image` decodifica nativo.
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff"];
+
+/// Fotos de celular: contenedor HEIF (HEIC) y su variante AV1 (AVIF). Las
+/// decodifica libheif en [`decode_heif`].
+const HEIF_EXTENSIONS: &[&str] = &["heic", "heif", "avif"];
+
+/// RAW de cámara cuyo preview embebido saca rawler en [`decode_raw_preview`].
+const RAW_EXTENSIONS: &[&str] = &["dng", "cr2", "nef", "arw"];
 
 pub fn is_image(path: &Path) -> bool {
     matches!(
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|s| s.to_lowercase()),
+        ext_lower(path),
         Some(ext) if IMAGE_EXTENSIONS.contains(&ext.as_str())
+            || HEIF_EXTENSIONS.contains(&ext.as_str())
+            || RAW_EXTENSIONS.contains(&ext.as_str())
     )
 }
 
@@ -420,6 +529,156 @@ mod tests {
         assert!(!is_image(Path::new("/x/a.mp4")));
         assert!(is_video(Path::new("/x/a.MKV")));
         assert!(!is_video(Path::new("/x/a.png")));
+    }
+
+    #[test]
+    fn reconoce_los_formatos_de_celular_y_de_camara() {
+        for ext in ["heic", "heif", "avif", "dng", "cr2", "nef", "arw"] {
+            assert!(is_image(Path::new(&format!("/x/a.{ext}"))), "{ext}");
+            assert!(
+                is_image(Path::new(&format!("/x/a.{}", ext.to_uppercase()))),
+                "{ext} en mayúsculas"
+            );
+        }
+        assert!(!is_image(Path::new("/x/a.txt")));
+        assert!(!is_image(Path::new("/x/a.mp4")));
+        assert!(!is_video(Path::new("/x/a.heic")));
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")).join(name)
+    }
+
+    /// Las fotos de celular y de cámara llegan a la misma tubería que un JPEG:
+    /// miniatura de 200 px por el lado largo y el hash perceptual de la imagen
+    /// realmente decodificada. Los fixtures son seis bloques de colores con luma
+    /// asimétrica en las dos direcciones, así que el hash tiene bits de los dos
+    /// signos y un intercambio de canales (R y B) lo mueve: un hash que no
+    /// coincide delata una decodificación equivocada, no sólo una que falla.
+    fn comprueba_miniatura_de_fixture(name: &str, test: &str, phash: u64) {
+        let tmp = Temp::new(test);
+        let thumbs = tmp.0.join("t");
+
+        let huella = generate_image_thumbnail_in(&fixture(name), &thumbs)
+            .unwrap_or_else(|e| panic!("{name} no se pudo decodificar: {e}"));
+
+        assert!(huella.thumbnail_path.exists());
+        assert_eq!(huella.phash, phash, "{name}: phash {:#x}", huella.phash);
+        let miniatura = image::open(&huella.thumbnail_path).unwrap();
+        assert_eq!(
+            (miniatura.width(), miniatura.height()),
+            (THUMBNAIL_SIZE, 150),
+            "{name}"
+        );
+    }
+
+    /// Escribe `bytes` en `nombre` dentro de un temporal y comprueba que generar
+    /// la miniatura da error y no deja nada en la carpeta de miniaturas.
+    fn error_sin_miniatura(test: &str, nombre: &str, bytes: &[u8]) -> String {
+        let tmp = Temp::new(test);
+        let original = tmp.0.join(nombre);
+        std::fs::write(&original, bytes).unwrap();
+        let thumbs = tmp.0.join("t");
+
+        let error = generate_image_thumbnail_in(&original, &thumbs)
+            .err()
+            .expect("tenía que fallar");
+
+        assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 0);
+        error
+    }
+
+    #[test]
+    fn un_heic_con_bytes_basura_da_error_y_no_deja_miniatura() {
+        let error = error_sin_miniatura("heic-basura", "rota.heic", b"no soy un heic");
+        assert!(error.contains("HEIF"), "{error}");
+    }
+
+    #[test]
+    fn un_dng_con_bytes_basura_da_error_y_no_deja_miniatura() {
+        let error = error_sin_miniatura("dng-basura", "rota.dng", b"no soy un dng");
+        assert!(error.contains("RAW"), "{error}");
+    }
+
+    #[test]
+    fn un_dng_con_solo_la_miniatura_en_el_ifd_raiz_genera_su_miniatura() {
+        comprueba_miniatura_de_fixture(
+            "sample-thumb-only.dng",
+            "dng-solo-miniatura",
+            0x7e7e_7e7e_7070_7070,
+        );
+    }
+
+    #[test]
+    fn un_dng_valido_sin_preview_embebido_da_error() {
+        let tmp = Temp::new("dng-sin-preview");
+        let thumbs = tmp.0.join("t");
+
+        let error = generate_image_thumbnail_in(&fixture("sample-no-preview.dng"), &thumbs)
+            .err()
+            .expect("tenía que fallar");
+
+        assert!(error.contains("RAW sin imagen embebida"), "{error}");
+        assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn una_foto_heic_genera_su_miniatura() {
+        comprueba_miniatura_de_fixture("sample.heic", "heic", 0x7e7e_7e7e_7070_7070);
+    }
+
+    #[test]
+    fn una_imagen_avif_genera_su_miniatura() {
+        comprueba_miniatura_de_fixture("sample.avif", "avif", 0x7e7e_7e7e_7070_7070);
+    }
+
+    #[test]
+    fn un_raw_dng_genera_su_miniatura_desde_el_preview_embebido() {
+        comprueba_miniatura_de_fixture("sample.dng", "dng", 0x7e7e_7e7e_7070_7070);
+    }
+
+    /// Un patrón de bloques con estructura en las dos direcciones, hecho con
+    /// enteros para que sea idéntico en cualquier máquina. A diferencia del
+    /// degradé de `guardar`, da un hash con bits de los dos signos: un cambio
+    /// de píxeles en la miniatura mueve el hash.
+    fn patron(w: u32, h: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(ImageBuffer::from_fn(w, h, |x, y| {
+            let bloque = ((x / 37) * 53 + (y / 29) * 97) % 211;
+            let r = (bloque + x / 5) as u8;
+            let g = (bloque * 2 + y / 3) as u8;
+            let b = ((x * y) / 400) as u8;
+            Rgb([r, g, b])
+        }))
+    }
+
+    /// Guarda del salto de `image` 0.24 a 0.25: la miniatura de cada formato
+    /// ya soportado tiene que seguir saliendo igual. Si un cambio de la
+    /// biblioteca altera tamaño o píxeles, el hash dorado lo delata.
+    #[test]
+    fn las_miniaturas_de_los_formatos_ya_soportados_no_cambian() {
+        let dorados: [(&str, u64); 6] = [
+            ("jpg", 0xcc32_4929_2929_2964),
+            ("png", 0xcc32_4929_2929_2964),
+            ("webp", 0xcc32_4929_2929_2964),
+            ("gif", 0xcc32_4929_2929_2964),
+            ("bmp", 0xcc32_4929_2929_2964),
+            ("tiff", 0xcc32_4929_2929_2964),
+        ];
+        let tmp = Temp::new("dorados");
+        let thumbs = tmp.0.join("t");
+        for (ext, esperado) in dorados {
+            let original = tmp.0.join(format!("a.{ext}"));
+            patron(400, 300).save(&original).unwrap();
+            let huella = generate_image_thumbnail_in(&original, &thumbs)
+                .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let miniatura = image::open(&huella.thumbnail_path).unwrap();
+            assert_eq!(
+                (miniatura.width(), miniatura.height()),
+                (THUMBNAIL_SIZE, 150),
+                "{ext}"
+            );
+            assert_eq!(huella.phash, esperado, "{ext}: phash {:#x}", huella.phash);
+        }
     }
 
     #[test]

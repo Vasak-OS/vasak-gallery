@@ -46,6 +46,14 @@ jobs:
       #                          soup3 y `dbus-1`, que pide `libdbus-sys` por
       #                          `tao`
       #   libsqlite3-dev         `rusqlite` sin `bundled` enlaza la del sistema
+      #   libheif-dev            `libheif-sys` (vía `libheif-rs`, para HEIF/AVIF)
+      #                          busca `libheif` con pkg-config para compilar
+      #   libheif-plugin-libde265  en noble libheif decodifica por plugins, y el
+      #                          de HEVC (HEIC) es sólo un `Suggests` de libheif1,
+      #                          no una dependencia dura (el de AV1/AVIF sí lo es).
+      #                          Sin este plugin la prueba del HEIC falla en
+      #                          runtime con «Unsupported codec». No se enlaza: lo
+      #                          carga libheif, así que no sale en `readelf`
       #   lld                    `src-tauri/.cargo/config.toml` enlaza con
       #                          `-fuse-ld=lld`, y la imagen del runner no lo trae
       #   build-essential        el compilador de C de los `-sys`
@@ -53,5 +61,7 @@ jobs:
         libwebkit2gtk-4.1-dev
         libglib2.0-dev
         libsqlite3-dev
+        libheif-dev
+        libheif-plugin-libde265
         lld
         build-essential

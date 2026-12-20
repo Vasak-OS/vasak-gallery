@@ -1,6 +1,6 @@
 [package]
 name = "vasak-gallery"
-version = "0.14.2"
+version = "0.15.0"
 description = "A Vasak Application (template)"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -33,7 +33,19 @@ base64 = "0.22"
 rusqlite = { version = "0.31", features = ["functions"] }
 # Sidecars XMP: armar y parsear el documento (ya resuelta 0.42 vía plist).
 quick-xml = "0.42"
-image = "0.24"
+image = "0.25"
+# HEIF/HEIC y AVIF: libheif-rs enlaza la libheif del sistema por pkg-config
+# (única dependencia de sistema nueva; trae libde265/aom/x265 transitivos). Se
+# fija `v1_17` sin el default `latest` (=v1_23) porque el runner del CI
+# (ubuntu-24.04) trae libheif 1.17.6: `latest` pediría símbolos de 1.23 que ahí
+# no existen y la build cortaría. 1.17 es la API mínima documentada y compila
+# igual contra la 1.23 local.
+libheif-rs = { version = "3.1", default-features = false, features = ["v1_17"] }
+# RAW de cámara (DNG/CR2/NEF/ARW): rawler es Rust puro, sin dependencia de
+# sistema. Saca el preview JPEG/RGB embebido de cada RAW (lo que hace falta para
+# la miniatura), sin desmosaicar el sensor. Por eso se eligió sobre `libraw`,
+# que sumaría un segundo binding C de sistema.
+rawler = "0.8"
 kamadak-exif = "0.5"
 rayon = "1"
 ffmpeg-sidecar = "2.5"

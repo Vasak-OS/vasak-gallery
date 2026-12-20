@@ -139,6 +139,7 @@ fn linked_libraries_are_declared() {
             "libjavascriptcoregtk-4.1.so.0",
             "libjavascriptcoregtk-4.1-0",
         ),
+        ("libheif.so.1", "libheif1"),
         ("libsoup-3.0.so.0", "libsoup-3.0-0"),
         ("libsqlite3.so.0", "libsqlite3-0"),
         ("libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.1-0"),
@@ -177,6 +178,19 @@ fn executed_programs_are_declared() {
             "falta {package}: {reason}"
         );
     }
+}
+
+/// libheif carga los códecs como plugins en tiempo de ejecución, así que ningún
+/// `NEEDED` los muestra. En Ubuntu noble el de HEVC (el de los `.heic`) lo trae
+/// `libheif-plugin-libde265`, que `libheif1` sólo sugiere (`Suggests`): sin
+/// declararlo, un `.deb` instalado con `--no-install-recommends` no decodifica
+/// HEIC. El de AVIF (AV1) sí es dependencia dura de `libheif1`: no hace falta.
+#[test]
+fn heif_hevc_plugin_is_declared() {
+    assert!(
+        deb_depends().iter().any(|n| n == "libheif-plugin-libde265"),
+        "falta libheif-plugin-libde265: sin él los .heic no se decodifican en noble"
+    );
 }
 
 /// La biblioteca de SQLite sí, su programa no: nadie lo llama.
