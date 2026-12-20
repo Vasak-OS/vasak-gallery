@@ -48,6 +48,7 @@
           "libglib2.0-0t64",
           "libgtk-3-0t64",
           "libheif1",
+          "libheif-plugin-libde265",
           "hicolor-icon-theme",
           "libjavascriptcoregtk-4.1-0",
           "libsoup-3.0-0",

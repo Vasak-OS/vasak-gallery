@@ -190,12 +190,16 @@ fn decode_heif(path: &Path) -> Result<DynamicImage, String> {
         .ok_or_else(|| format!("HEIF con buffer mal dimensionado: '{}'", path.display()))
 }
 
-/// Saca el preview embebido de un RAW de cámara (DNG/CR2/NEF/ARW) con rawler. No
-/// se desmosaica el sensor: los RAW traen un preview JPEG/RGB listo para mostrar,
+/// Saca la imagen embebida de un RAW de cámara (DNG/CR2/NEF/ARW) con rawler. No
+/// se desmosaica el sensor: los RAW traen una imagen JPEG/RGB lista para mostrar,
 /// que es justo lo que necesita la miniatura y evita el trabajo (y las
-/// decisiones de revelado) de reconstruir la imagen desde los datos crudos. Un
-/// RAW sin preview embebido da error y la foto se saltea, como cualquier archivo
-/// que no se puede decodificar.
+/// decisiones de revelado) de reconstruir la imagen desde los datos crudos.
+///
+/// Se prueba primero el preview (el más grande, el que rawler saca de los
+/// SubIFD) y, si no hay, la miniatura reducida embebida (`thumbnail_image`, que
+/// para un DNG sale del IFD raíz): algunos RAW traen sólo una de las dos. Recién
+/// si no hay ninguna imagen embebida se da error y la foto se saltea, como
+/// cualquier archivo que no se puede decodificar.
 fn decode_raw_preview(path: &Path) -> Result<DynamicImage, String> {
     let loader = RawLoader::new();
     let source = RawSource::new(path)
@@ -203,10 +207,17 @@ fn decode_raw_preview(path: &Path) -> Result<DynamicImage, String> {
     let decoder = loader
         .get_decoder(&source)
         .map_err(|e| format!("Error reading RAW '{}': {}", path.display(), e))?;
-    decoder
-        .preview_image(&source, &RawDecodeParams::default())
+    let params = RawDecodeParams::default();
+    if let Some(preview) = decoder
+        .preview_image(&source, &params)
         .map_err(|e| format!("Error decoding RAW '{}': {}", path.display(), e))?
-        .ok_or_else(|| format!("RAW sin preview embebido: '{}'", path.display()))
+    {
+        return Ok(preview);
+    }
+    decoder
+        .thumbnail_image(&source, &params)
+        .map_err(|e| format!("Error decoding RAW '{}': {}", path.display(), e))?
+        .ok_or_else(|| format!("RAW sin imagen embebida: '{}'", path.display()))
 }
 
 /// Decodifica el original, lo redimensiona, lo guarda de forma atómica y
@@ -590,6 +601,15 @@ mod tests {
     }
 
     #[test]
+    fn un_dng_con_solo_la_miniatura_en_el_ifd_raiz_genera_su_miniatura() {
+        comprueba_miniatura_de_fixture(
+            "sample-thumb-only.dng",
+            "dng-solo-miniatura",
+            0x7e7e_7e7e_7070_7070,
+        );
+    }
+
+    #[test]
     fn un_dng_valido_sin_preview_embebido_da_error() {
         let tmp = Temp::new("dng-sin-preview");
         let thumbs = tmp.0.join("t");
@@ -598,7 +618,7 @@ mod tests {
             .err()
             .expect("tenía que fallar");
 
-        assert!(error.contains("sin preview embebido"), "{error}");
+        assert!(error.contains("RAW sin imagen embebida"), "{error}");
         assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 0);
     }
 
