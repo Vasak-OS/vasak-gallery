@@ -1293,4 +1293,78 @@ mod tests {
 
         assert_ne!(std::fs::read(&miniatura).unwrap(), antes);
     }
+
+    /// Trigger que hace fallar todo `UPDATE` de `thumbnail_path`. El primer pase
+    /// sobre una ruta nueva es un INSERT y no lo dispara; sólo un SEGUNDO pase
+    /// pesado (el `ON CONFLICT DO UPDATE` de la escritura atómica) lo dispara.
+    /// Así, un reproceso duplicado de la misma ruta se vuelve observable: ese
+    /// `process_candidate` devuelve `false`.
+    fn fallar_si_se_reprocesa_la_miniatura(db: &Database, name: &str) {
+        db.exec_for_test(&format!(
+            "CREATE TEMP TRIGGER segundo_pase_{name} AFTER UPDATE OF thumbnail_path ON media_items \
+             BEGIN SELECT RAISE(ABORT, 'segundo procesamiento de la misma ruta'); END;"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn un_segundo_escaneo_de_la_misma_ruta_sin_cambios_no_la_reprocesa() {
+        let tmp = Temp::new("single-flight-secuencial");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        fallar_si_se_reprocesa_la_miniatura(&db, "seq");
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        // Mismo archivo, misma firma: el segundo pase debe reconocer que la fila ya
+        // está al día y salir como procesado sin tocar la miniatura ni la fila.
+        assert!(
+            process_candidate(&db, &foto, "image", Some(&thumbs)),
+            "el segundo pase reprocesó la ruta en vez de reconocer la fila al día"
+        );
+
+        let (item, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .expect("la fila debe existir");
+        assert!(mtime.is_some());
+        assert!(!item.thumbnail_path.is_empty());
+    }
+
+    #[test]
+    fn dos_escaneos_concurrentes_de_la_misma_ruta_solo_procesan_una_vez() {
+        let tmp = Temp::new("single-flight-concurrente");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        fallar_si_se_reprocesa_la_miniatura(&db, "conc");
+        let barrera = std::sync::Barrier::new(2);
+
+        let resultados: Vec<bool> = std::thread::scope(|s| {
+            let hilos: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrera.wait();
+                        process_candidate(&db, &foto, "image", Some(&thumbs))
+                    })
+                })
+                .collect();
+            hilos.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(
+            resultados,
+            vec![true, true],
+            "uno de los dos escaneos reprocesó la ruta ya procesada por el otro"
+        );
+        let (item, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .expect("la fila debe existir");
+        assert!(mtime.is_some(), "la fila debe quedar con su firma");
+        assert!(
+            std::path::Path::new(&item.thumbnail_path).exists(),
+            "la miniatura de la fila debe existir en disco"
+        );
+    }
 }
