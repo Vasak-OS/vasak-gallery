@@ -1,10 +1,11 @@
+use crate::indexer::capture_date;
 use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::xmp::{self, normalize_tags, SidecarEdit};
 use once_cell::sync::Lazy;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::Emitter;
 
@@ -157,6 +158,144 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
     })
 }
 
+/// La fecha de captura a fijar, que puede venir incompleta: sólo el año (copias
+/// escaneadas sin fecha completa) o el año y el mes. La hora es opcional y por
+/// omisión es medianoche.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureDateInput {
+    pub year: i32,
+    pub month: Option<u32>,
+    pub day: Option<u32>,
+    #[serde(default)]
+    pub hour: u32,
+    #[serde(default)]
+    pub minute: u32,
+    #[serde(default)]
+    pub second: u32,
+}
+
+/// El desplazamiento con signo que se le aplica a un lote de fechas (el reloj de
+/// la cámara estaba corrido una constante). Cada componente puede ser negativo.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureOffset {
+    #[serde(default)]
+    pub days: i64,
+    #[serde(default)]
+    pub hours: i64,
+    #[serde(default)]
+    pub minutes: i64,
+    #[serde(default)]
+    pub seconds: i64,
+}
+
+/// Lo que devuelve un desplazamiento en lote: cuántas fotos se movieron y, si se
+/// pidió reflejar en XMP, los errores de los sidecars que no se pudieron escribir
+/// (el índice —la fuente de verdad— ya se actualizó igual).
+#[derive(Debug, Clone, Serialize)]
+pub struct ShiftReport {
+    pub updated: usize,
+    pub xmp_errors: Vec<String>,
+}
+
+/// Fija la fecha de captura de una imagen. Canoniza la fecha —que puede venir
+/// incompleta: sólo año, o año y mes— a `YYYY-MM-DD HH:MM:SS` más su precisión, la
+/// escribe en el índice dejándola **fijada** (el escaneo ya no la vuelve a derivar
+/// del EXIF) y, si `write_xmp`, la refleja además en el sidecar XMP de forma
+/// transaccional ([`commit_sidecar_edit`]: el sidecar y la cache se mueven juntos).
+#[tauri::command]
+pub fn set_capture_date(
+    path: String,
+    date: CaptureDateInput,
+    write_xmp: bool,
+) -> Result<(), String> {
+    let (created_at, precision) = capture_date::canonical(
+        date.year,
+        date.month,
+        date.day,
+        date.hour,
+        date.minute,
+        date.second,
+    )
+    .ok_or_else(|| "La fecha indicada no es válida".to_string())?;
+
+    let db = get_db();
+    let write_cache = || {
+        db.set_capture_date(&path, &created_at, precision.as_str())
+            .map_err(|e| format!("Database error: {e}"))
+    };
+
+    if !write_xmp {
+        return write_cache();
+    }
+
+    let xmp_date = capture_date::xmp_datetime(&created_at, precision)
+        .ok_or_else(|| "No se pudo formatear la fecha para el XMP".to_string())?;
+    commit_sidecar_edit(
+        Path::new(&path),
+        SidecarEdit::CaptureDate(Some(xmp_date)),
+        write_cache,
+    )
+}
+
+/// Desplaza la fecha de captura de varias imágenes por un offset con signo. Aplica
+/// el desplazamiento en el índice en una sola transacción (la fuente de verdad), y
+/// si `write_xmp` refleja cada fecha nueva en su sidecar XMP **best-effort**: un
+/// sidecar que falle NO revierte el desplazamiento ya guardado; se juntan los
+/// errores y se informan. Devuelve cuántas fotos se movieron y esos errores.
+#[tauri::command]
+pub fn shift_capture_dates(
+    paths: Vec<String>,
+    offset: CaptureOffset,
+    write_xmp: bool,
+) -> Result<ShiftReport, String> {
+    let seconds =
+        capture_date::offset_seconds(offset.days, offset.hours, offset.minutes, offset.seconds);
+    if seconds == 0 {
+        return Err("El desplazamiento es cero: no hay nada que cambiar".to_string());
+    }
+
+    let updated = get_db()
+        .shift_capture_dates(&paths, seconds)
+        .map_err(|e| format!("Database error: {e}"))?;
+
+    let mut xmp_errors = Vec::new();
+    if write_xmp {
+        for (path, created_at, precision) in &updated {
+            let precision = capture_date::Precision::from_column(precision);
+            let Some(xmp_date) = capture_date::xmp_datetime(created_at, precision) else {
+                continue;
+            };
+            if let Err(e) = export_capture_date_to_sidecar(Path::new(path), &xmp_date) {
+                xmp_errors.push(format!("{path}: {e}"));
+            }
+        }
+    }
+
+    Ok(ShiftReport {
+        updated: updated.len(),
+        xmp_errors,
+    })
+}
+
+/// Escribe la fecha de captura en el sidecar XMP de una imagen, preservando el
+/// resto del documento, bajo el candado por ruta (como el escaneo). Best-effort:
+/// no toca la cache —el índice ya es la fuente de verdad del desplazamiento en
+/// lote—, sólo exporta la fecha para otras aplicaciones.
+fn export_capture_date_to_sidecar(image_path: &Path, xmp_date: &str) -> Result<(), String> {
+    with_path_lock(image_path, || {
+        let previous = xmp::read_sidecar_raw(image_path)
+            .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
+        let new_xml = xmp::update_xmp(
+            previous.as_deref().unwrap_or(""),
+            &SidecarEdit::CaptureDate(Some(xmp_date.to_string())),
+        );
+        xmp::write_sidecar_atomic(image_path, &new_xml)
+            .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))
+    })
+}
+
 /// Los grupos de candidatos a duplicado del índice: imágenes con hash
 /// perceptual parecido, agrupadas. Cada grupo trae dos o más fotos; la vista de
 /// duplicados las muestra para que la persona elija cuáles descartar.
@@ -270,6 +409,7 @@ mod tests {
             file_size: 1,
             rating: None,
             tags: Vec::new(),
+            date_precision: None,
         }
     }
 

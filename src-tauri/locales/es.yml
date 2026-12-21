@@ -26,6 +26,20 @@ views:
     dateTo: Hasta
     duplicates: Duplicados
     map: Mapa
+    shiftDates: Desplazar fechas
+    shift:
+      title: Desplazar fechas de captura
+      summary: 'Se le aplica el mismo corrimiento a {0} fotos (las que se ven ahora).'
+      days: Días
+      hours: Horas
+      minutes: Minutos
+      seconds: Segundos
+      hint: Usá números negativos para atrasar la fecha.
+      writeXmp: Reflejar también en el XMP
+      apply: Desplazar
+      cancel: Cancelar
+      done: Se desplazaron {0} fechas
+      xmpErrors: 'No se pudo escribir el XMP de {0} fotos'
   duplicates:
     section: Vasak Gallery
     title: Duplicados
@@ -101,6 +115,21 @@ components:
     tagPlaceholder: Agregar etiqueta
     tagLabel: Etiquetas
     removeTag: 'Quitar la etiqueta {0}'
+    date:
+      edit: Editar la fecha
+      precisionLabel: Precisión de la fecha
+      precisionFull: Completa
+      precisionMonth: Mes
+      precisionYear: Año
+      year: Año
+      month: Mes
+      day: Día
+      hour: Hora
+      minute: Minuto
+      second: Segundo
+      writeXmp: Reflejar también en el XMP
+      save: Guardar
+      cancel: Cancelar
     videoUnsupported: El WebView no puede reproducir este video
     openWithSystem: Abrir con reproductor del sistema
     videoErrors:
@@ -147,6 +176,8 @@ notifications:
   openError: 'No se pudo abrir: {0}'
   ratingError: 'No se pudo guardar el puntaje: {0}'
   tagsError: 'No se pudieron guardar las etiquetas: {0}'
+  captureDateError: 'No se pudo guardar la fecha: {0}'
+  shiftDatesError: 'No se pudieron desplazar las fechas: {0}'
 windowControls:
   minimize: Minimizar
   maximize: Maximizar

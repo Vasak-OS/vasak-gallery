@@ -93,6 +93,7 @@ describe('la cabecera', () => {
 			'view-grid',
 			'image-x-generic',
 			'video-x-generic',
+			'document-open-recent',
 			'edit-copy',
 			'mark-location',
 			'x-office-calendar',

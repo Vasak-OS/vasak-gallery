@@ -280,6 +280,11 @@ function updateItem(updated: MediaItem) {
 	if (index !== -1) images.value[index] = { ...images.value[index], ...updated };
 }
 
+/** Las rutas de lo que la grilla muestra ahora, para una acción en lote. */
+function currentPaths(): string[] {
+	return images.value.map((item) => item.original_path);
+}
+
 defineExpose({
 	updateItem,
 	loadImages,
@@ -290,6 +295,7 @@ defineExpose({
 	setDateRange,
 	sortBy,
 	scrollToMonth,
+	currentPaths,
 	isLoading,
 });
 </script>

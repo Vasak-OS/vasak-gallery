@@ -1,16 +1,32 @@
 <script setup lang="ts">
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import { ActionButton, PageHeader, SearchField, SelectField } from '@vasakgroup/vue-libvasak';
-import { onMounted, ref } from 'vue';
+import {
+	ActionButton,
+	Checkbox,
+	Dialog,
+	DialogBody,
+	DialogContent,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+	NumberField,
+	PageHeader,
+	SearchField,
+	SelectField,
+} from '@vasakgroup/vue-libvasak';
+import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
+import { offsetToSeconds, useCaptureDate } from '@/composables/useCaptureDate';
+import { useNotification } from '@/composables/useNotification';
 import type { LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 
 const { t } = useI18n();
 const router = useRouter();
+const { notify } = useNotification();
 
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
 /** Mantiene en sync la grilla y el visor con el puntaje y las etiquetas guardados. */
@@ -91,6 +107,77 @@ function onTimelineJump(key: string) {
 	// Elegido el mes, la barra que tapaba la grilla ya cumplió.
 	timelineOpen.value = false;
 }
+
+// ─── Desplazar fechas en lote ────────────────────────────────────────────────
+// Corrige un desfase constante del reloj de la cámara sobre todo lo que la grilla
+// muestra ahora: se aplica el mismo offset con signo a cada foto filtrada. Reusa
+// los filtros de arriba —carpeta, fechas, tipo, búsqueda— como selección.
+
+const { shiftCaptureDates } = useCaptureDate();
+const shiftOpen = ref(false);
+const shiftDays = ref(0);
+const shiftHours = ref(0);
+const shiftMinutes = ref(0);
+const shiftSeconds = ref(0);
+const shiftWriteXmp = ref(false);
+const shifting = ref(false);
+/** Cuántas fotos abarca el lote, tomadas al abrir el diálogo. */
+const shiftCount = ref(0);
+
+/** El offset total en segundos; cero no cambia nada y el backend lo rechaza. */
+const shiftTotalSeconds = computed(() =>
+	offsetToSeconds({
+		days: shiftDays.value,
+		hours: shiftHours.value,
+		minutes: shiftMinutes.value,
+		seconds: shiftSeconds.value,
+	})
+);
+
+const canApplyShift = computed(() => shiftTotalSeconds.value !== 0 && shiftCount.value > 0);
+
+function openShift() {
+	shiftDays.value = 0;
+	shiftHours.value = 0;
+	shiftMinutes.value = 0;
+	shiftSeconds.value = 0;
+	shiftWriteXmp.value = false;
+	shiftCount.value = gridRef.value?.currentPaths().length ?? 0;
+	shiftOpen.value = true;
+}
+
+async function applyShift() {
+	const paths = gridRef.value?.currentPaths() ?? [];
+	if (!paths.length || !canApplyShift.value || shifting.value) return;
+	shifting.value = true;
+	try {
+		const report = await shiftCaptureDates(
+			paths,
+			{
+				days: shiftDays.value,
+				hours: shiftHours.value,
+				minutes: shiftMinutes.value,
+				seconds: shiftSeconds.value,
+			},
+			shiftWriteXmp.value
+		);
+		// `undefined` = falló el desplazamiento; el composable ya avisó.
+		if (!report) return;
+		shiftOpen.value = false;
+		// Muchas fotos cambian de mes: recargar es más simple y correcto que
+		// reacomodarlas a mano en la grilla.
+		await gridRef.value?.loadImages();
+		notify(t('views.gallery.shift.done').replace('{0}', String(report.updated)));
+		if (report.xmp_errors.length > 0) {
+			notify(
+				t('views.gallery.shift.xmpErrors').replace('{0}', String(report.xmp_errors.length)),
+				'error'
+			);
+		}
+	} finally {
+		shifting.value = false;
+	}
+}
 </script>
 
 <template>
@@ -112,6 +199,7 @@ function onTimelineJump(key: string) {
         <ActionButton variant="secondary" icon="view-grid" :label="t('views.gallery.filterAll')" @click="gridRef?.filterByType('all')" />
         <ActionButton variant="secondary" icon="image-x-generic" :label="t('views.gallery.filterImages')" @click="gridRef?.filterByType('image')" />
         <ActionButton variant="secondary" icon="video-x-generic" :label="t('views.gallery.filterVideos')" @click="gridRef?.filterByType('video')" />
+        <ActionButton variant="secondary" icon="document-open-recent" :label="t('views.gallery.shiftDates')" @click="openShift" />
         <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
         <ActionButton variant="secondary" icon="mark-location" :label="t('views.gallery.map')" @click="router.push({ name: 'map' })" />
         <ActionButton
@@ -213,5 +301,49 @@ function onTimelineJump(key: string) {
       @navigate="lightbox.currentItem = $event"
       @metadata-updated="onMetadataUpdated"
     />
+
+    <!-- Desplazar fechas en lote: el mismo offset con signo a todo lo filtrado,
+         para corregir un desfase del reloj de la cámara. -->
+    <Dialog :open="shiftOpen" @update:open="shiftOpen = $event">
+      <DialogContent size="md" :aria-label="t('views.gallery.shift.title')">
+        <DialogHeader>
+          <DialogTitle>{{ t('views.gallery.shift.title') }}</DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <p class="mb-3 text-body-m text-tx-muted">
+            {{ t('views.gallery.shift.summary').replace('{0}', String(shiftCount)) }}
+          </p>
+          <div class="flex flex-wrap items-end gap-2">
+            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.days') }}</span>
+              <NumberField v-model="shiftDays" class="w-20" :aria-label="t('views.gallery.shift.days')" />
+            </label>
+            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.hours') }}</span>
+              <NumberField v-model="shiftHours" class="w-20" :aria-label="t('views.gallery.shift.hours')" />
+            </label>
+            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.minutes') }}</span>
+              <NumberField v-model="shiftMinutes" class="w-20" :aria-label="t('views.gallery.shift.minutes')" />
+            </label>
+            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.seconds') }}</span>
+              <NumberField v-model="shiftSeconds" class="w-20" :aria-label="t('views.gallery.shift.seconds')" />
+            </label>
+          </div>
+          <p class="mt-2 text-label-s text-tx-muted">{{ t('views.gallery.shift.hint') }}</p>
+          <Checkbox v-model="shiftWriteXmp" class="mt-3" :label="t('views.gallery.shift.writeXmp')" />
+        </DialogBody>
+        <DialogFooter>
+          <ActionButton variant="ghost" :label="t('views.gallery.shift.cancel')" @click="shiftOpen = false" />
+          <ActionButton
+            variant="primary"
+            :label="t('views.gallery.shift.apply')"
+            :disabled="!canApplyShift || shifting"
+            @click="applyShift"
+          />
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </div>
 </template>

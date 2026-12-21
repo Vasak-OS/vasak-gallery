@@ -1,3 +1,4 @@
+pub mod capture_date;
 pub mod commands;
 pub mod database;
 pub mod gps;

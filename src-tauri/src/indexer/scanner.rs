@@ -386,6 +386,9 @@ fn process_candidate(
             file_size,
             rating,
             tags,
+            // El escaneo deriva la fecha del EXIF/mtime: no la fija. Si la foto
+            // ya tiene una fecha corregida, el upsert la conserva (no la pisa).
+            date_precision: None,
         };
 
         // El alta de la fila, sus datos derivados (puntaje/tags del sidecar,
@@ -611,6 +614,7 @@ mod tests {
             file_size: 1,
             rating: None,
             tags: Vec::new(),
+            date_precision: None,
         })
         .unwrap();
     }
@@ -817,6 +821,7 @@ mod tests {
             file_size: size,
             rating: None,
             tags: Vec::new(),
+            date_precision: None,
         })
         .unwrap();
         db.set_signature(&ruta, mtime, size).unwrap();

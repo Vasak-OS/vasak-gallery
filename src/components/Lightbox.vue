@@ -25,15 +25,26 @@ import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
 	Badge,
+	Checkbox,
 	Chip,
 	Dialog,
 	DialogContent,
 	EmptyState,
+	NumberField,
 	SeekBar,
+	SegmentedControl,
 	Slider,
 	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import {
+	type CaptureDateFields,
+	effectiveCreatedAt,
+	isValidDate,
+	isValidTime,
+	parseCreatedAt,
+	useCaptureDate,
+} from '@/composables/useCaptureDate';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
 import {
 	addTag,
@@ -42,8 +53,9 @@ import {
 	removeTag,
 	useMediaMetadata,
 } from '@/composables/useMediaMetadata';
+import { useMonthLabels } from '@/composables/useMonthLabels';
 import { fullViewPath } from '@/tools/image-formats';
-import type { LightboxProps, MediaItem } from '@/types/gallery';
+import type { DatePrecision, LightboxProps, MediaItem } from '@/types/gallery';
 
 // ─── Props & Emits ────────────────────────────────────────────────────────────
 
@@ -370,6 +382,90 @@ function starLabel(star: number) {
 		: t('components.lightbox.stars').replace('{0}', String(star));
 }
 
+// ─── Fecha de captura (solo imágenes) ─────────────────────────────────────────
+// Corregir la fecha de una foto suelta, entera o parcial (sólo el año, o el año y
+// el mes, para copias escaneadas sin fecha completa). El índice es la fuente de
+// verdad; `created_at` sigue siendo la fecha efectiva que agrupa y ordena, y la
+// precisión recuerda qué parte es real.
+
+const { saveCaptureDate } = useCaptureDate();
+const { monthLong } = useMonthLabels();
+
+const editingDate = ref(false);
+const datePrecision = ref<DatePrecision>('full');
+const dateYear = ref(new Date().getFullYear());
+const dateMonth = ref(1);
+const dateDay = ref(1);
+const dateHour = ref(0);
+const dateMinute = ref(0);
+const dateSecond = ref(0);
+const writeXmp = ref(false);
+
+const datePrecisionOptions = computed(() => [
+	{ value: 'full' as DatePrecision, label: t('components.lightbox.date.precisionFull') },
+	{ value: 'month' as DatePrecision, label: t('components.lightbox.date.precisionMonth') },
+	{ value: 'year' as DatePrecision, label: t('components.lightbox.date.precisionYear') },
+]);
+
+/** Carga los campos del editor desde la foto actual y cierra la edición. */
+function syncCaptureDate() {
+	editingDate.value = false;
+	const item = props.currentItem;
+	const fields = item ? parseCreatedAt(item.created_at) : null;
+	datePrecision.value = item?.date_precision ?? 'full';
+	dateYear.value = fields?.year ?? new Date().getFullYear();
+	dateMonth.value = fields?.month ?? 1;
+	dateDay.value = fields?.day ?? 1;
+	dateHour.value = fields?.hour ?? 0;
+	dateMinute.value = fields?.minute ?? 0;
+	dateSecond.value = fields?.second ?? 0;
+}
+
+syncCaptureDate();
+
+/** Los campos tal como los mandará el backend, según la precisión elegida. */
+const captureDateFields = computed<CaptureDateFields>(() => ({
+	year: dateYear.value,
+	month: datePrecision.value === 'year' ? null : dateMonth.value,
+	day: datePrecision.value === 'full' ? dateDay.value : null,
+	hour: datePrecision.value === 'full' ? dateHour.value : 0,
+	minute: datePrecision.value === 'full' ? dateMinute.value : 0,
+	second: datePrecision.value === 'full' ? dateSecond.value : 0,
+}));
+
+/** La fecha es guardable: válida como calendario y, si es completa, como hora. */
+const canSaveDate = computed(() => {
+	const f = captureDateFields.value;
+	if (!isValidDate(f.year, f.month, f.day)) return false;
+	if (datePrecision.value === 'full' && !isValidTime(f.hour, f.minute, f.second)) return false;
+	return true;
+});
+
+/** Cómo se lee la fecha actual de la foto, truncada a lo que es real. */
+const captureDateLabel = computed(() => {
+	const item = props.currentItem;
+	const fields = item ? parseCreatedAt(item.created_at) : null;
+	if (!fields) return '';
+	const precision = item?.date_precision ?? 'full';
+	if (precision === 'year') return String(fields.year);
+	if (precision === 'month') return `${monthLong(fields.month ?? 1)} ${fields.year}`;
+	const date = `${monthLong(fields.month ?? 1)} ${fields.day}, ${fields.year}`;
+	const time = `${String(fields.hour).padStart(2, '0')}:${String(fields.minute).padStart(2, '0')}`;
+	return `${date} · ${time}`;
+});
+
+async function submitCaptureDate() {
+	const target = props.currentItem;
+	if (!target || !canSaveDate.value) return;
+	const fields = captureDateFields.value;
+	const saved = await saveCaptureDate(target.original_path, fields, writeXmp.value);
+	if (saved === undefined) return;
+	// La fecha efectiva nueva y su precisión viajan a la grilla y al visor, que
+	// reagrupan solos; si ya se cambió de foto, igual se actualiza la correcta por id.
+	emitUpdated(target, { created_at: effectiveCreatedAt(fields), date_precision: saved });
+	if (isSamePhoto(props.currentItem, target)) editingDate.value = false;
+}
+
 // ─── Keyboard & lifecycle ─────────────────────────────────────────────────────
 
 function isEditableTarget(target: EventTarget | null) {
@@ -430,6 +526,9 @@ watch(
 		// El borrador de etiqueta se descarta sólo al cambiar de foto, no cuando
 		// llega metadata nueva de la misma.
 		if (!isSamePhoto(item, previous)) newTag.value = '';
+		// La fecha se recarga siempre que cambie el objeto: al navegar, o cuando
+		// vuelve el eco de un guardado con la fecha ya corregida.
+		syncCaptureDate();
 		resetZoom();
 		isPlaying.value = false;
 		currentTime.value = 0;
@@ -655,6 +754,119 @@ const mediaSrc = computed(() =>
               :placeholder="t('components.lightbox.tagPlaceholder')"
               @keydown.enter.prevent="submitTag"
             />
+          </div>
+
+          <!-- ── Fecha de captura ──
+               Cerrada muestra la fecha tal cual es (sólo el año, el año y el mes,
+               o completa); abierta deja corregirla y elegir hasta dónde es real. -->
+          <div class="flex flex-col gap-2 border-t border-ui-line pt-2" data-capture-date>
+            <div v-if="!editingDate" class="flex items-center gap-2">
+              <span class="min-w-0 flex-1 truncate text-label-m text-tx-muted">
+                {{ captureDateLabel }}
+              </span>
+              <ActionButton
+                variant="ghost"
+                size="sm"
+                icon="document-edit"
+                :label="t('components.lightbox.date.edit')"
+                @click="editingDate = true"
+              />
+            </div>
+
+            <template v-else>
+              <SegmentedControl
+                :model-value="datePrecision"
+                :options="datePrecisionOptions"
+                :label="t('components.lightbox.date.precisionLabel')"
+                @update:model-value="(value) => { if (value) datePrecision = value; }"
+              />
+              <div class="flex flex-wrap items-end gap-2">
+                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                  <span>{{ t('components.lightbox.date.year') }}</span>
+                  <NumberField
+                    v-model="dateYear"
+                    class="w-20"
+                    :min="1"
+                    :max="9999"
+                    :aria-label="t('components.lightbox.date.year')"
+                  />
+                </label>
+                <label
+                  v-if="datePrecision !== 'year'"
+                  class="flex flex-col gap-1 text-label-s text-tx-muted"
+                >
+                  <span>{{ t('components.lightbox.date.month') }}</span>
+                  <NumberField
+                    v-model="dateMonth"
+                    class="w-16"
+                    :min="1"
+                    :max="12"
+                    :aria-label="t('components.lightbox.date.month')"
+                  />
+                </label>
+                <label
+                  v-if="datePrecision === 'full'"
+                  class="flex flex-col gap-1 text-label-s text-tx-muted"
+                >
+                  <span>{{ t('components.lightbox.date.day') }}</span>
+                  <NumberField
+                    v-model="dateDay"
+                    class="w-16"
+                    :min="1"
+                    :max="31"
+                    :aria-label="t('components.lightbox.date.day')"
+                  />
+                </label>
+              </div>
+              <div v-if="datePrecision === 'full'" class="flex flex-wrap items-end gap-2">
+                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                  <span>{{ t('components.lightbox.date.hour') }}</span>
+                  <NumberField
+                    v-model="dateHour"
+                    class="w-16"
+                    :min="0"
+                    :max="23"
+                    :aria-label="t('components.lightbox.date.hour')"
+                  />
+                </label>
+                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                  <span>{{ t('components.lightbox.date.minute') }}</span>
+                  <NumberField
+                    v-model="dateMinute"
+                    class="w-16"
+                    :min="0"
+                    :max="59"
+                    :aria-label="t('components.lightbox.date.minute')"
+                  />
+                </label>
+                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                  <span>{{ t('components.lightbox.date.second') }}</span>
+                  <NumberField
+                    v-model="dateSecond"
+                    class="w-16"
+                    :min="0"
+                    :max="59"
+                    :aria-label="t('components.lightbox.date.second')"
+                  />
+                </label>
+              </div>
+              <Checkbox v-model="writeXmp" :label="t('components.lightbox.date.writeXmp')" />
+              <div class="flex items-center justify-end gap-2">
+                <ActionButton
+                  variant="ghost"
+                  size="sm"
+                  :label="t('components.lightbox.date.cancel')"
+                  @click="syncCaptureDate"
+                />
+                <ActionButton
+                  variant="primary"
+                  size="sm"
+                  :label="t('components.lightbox.date.save')"
+                  :disabled="!canSaveDate"
+                  @click="submitCaptureDate"
+                />
+              </div>
+            </template>
           </div>
         </div>
 

@@ -82,6 +82,8 @@ pub fn run() {
             crate::indexer::commands::list_folders,
             crate::indexer::commands::set_rating,
             crate::indexer::commands::set_tags,
+            crate::indexer::commands::set_capture_date,
+            crate::indexer::commands::shift_capture_dates,
             crate::indexer::commands::find_duplicate_groups,
             crate::indexer::commands::geolocated_media,
             crate::indexer::commands::delete_to_trash,
