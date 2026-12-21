@@ -1036,4 +1036,57 @@ mod tests {
         assert_eq!(leido.capture_date.as_deref(), Some("2024-02-01T01:00:00"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn el_candado_mantiene_sidecar_y_indice_consistentes_bajo_concurrencia() {
+        let dir = carpeta_temporal("candado-concurrente");
+        let imagen = dir.join("x.jpg");
+        let ruta = imagen.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha(&ruta, "2024-03-15 10:00:00"))
+            .unwrap();
+
+        for vuelta in 0..100 {
+            // Estado de partida: el índice y el sidecar en V1.
+            db.set_capture_date(&ruta, "2024-03-15 10:00:00", "full")
+                .unwrap();
+            let v1 = xmp::update_xmp(
+                "",
+                &SidecarEdit::CaptureDate(Some("2024-03-15T10:00:00".to_string())),
+            );
+            xmp::write_sidecar_atomic(&imagen, &v1).unwrap();
+
+            std::thread::scope(|s| {
+                // A: edición individual con XMP a V2 (sidecar y índice bajo el candado).
+                let a = s.spawn(|| {
+                    commit_sidecar_edit(
+                        &imagen,
+                        SidecarEdit::CaptureDate(Some("2025-07-20T08:30:00".to_string())),
+                        || {
+                            db.set_capture_date(&ruta, "2025-07-20 08:30:00", "full")
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        },
+                    )
+                });
+                // B: exportación del lote, que relee el índice bajo el mismo candado.
+                let b = s.spawn(|| export_capture_date_to_sidecar(&db, &imagen));
+                a.join().unwrap().unwrap();
+                b.join().unwrap().unwrap();
+            });
+
+            // Sea cual sea el orden, el sidecar dice lo mismo que el índice.
+            let (created_at, precision) = db.capture_date_of(&ruta).unwrap().unwrap();
+            let esperado = capture_date::xmp_datetime(
+                &created_at,
+                capture_date::Precision::from_column(precision.as_deref().unwrap_or("full")),
+            );
+            let sidecar = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+            assert_eq!(
+                sidecar.capture_date, esperado,
+                "vuelta {vuelta}: sidecar e índice se desincronizaron"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
