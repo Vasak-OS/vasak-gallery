@@ -160,7 +160,9 @@ pub(crate) fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, exis
     // que toma `commit_sidecar_edit`: así este refresco nunca copia al índice el
     // valor transitorio que una edición en curso dejó en el sidecar entre su
     // escritura y su reversión. Espera a que la edición termine y lee el definitivo.
-    with_path_lock(path, || {
+    // Un fallo de escritura acá sólo deja la cache sin refrescar hasta el próximo
+    // escaneo —la fila ya estaba indexada—, así que se ignora como antes.
+    let _ = with_path_lock(path, || {
         apply_sidecar_to_cache(db, path, media_type, existing)
     });
 }
@@ -170,17 +172,25 @@ pub(crate) fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, exis
 /// `refresh_sidecar` —que toma el candado— y `process_candidate` cuando otro
 /// escaneo ya reprocesó la ruta y el candado por ruta YA está tomado: volver a
 /// tomarlo ahí trabaría el hilo contra sí mismo, porque el mutex no es reentrante.
-fn apply_sidecar_to_cache(db: &Database, path: &Path, media_type: &str, existing: &MediaItem) {
+/// Devuelve el error de la escritura para que el atajo de `process_candidate` pueda
+/// reportar el fallo igual que el camino de procesamiento completo.
+fn apply_sidecar_to_cache(
+    db: &Database,
+    path: &Path,
+    media_type: &str,
+    existing: &MediaItem,
+) -> rusqlite::Result<()> {
     if media_type != "image" {
-        return;
+        return Ok(());
     }
     if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
         if meta.rating != existing.rating || meta.tags != existing.tags {
             let key = path.to_str().unwrap_or("");
-            let _ = db.set_rating(key, meta.rating);
-            let _ = db.set_tags(key, &meta.tags);
+            db.set_rating(key, meta.rating)?;
+            db.set_tags(key, &meta.tags)?;
         }
     }
+    Ok(())
 }
 
 /// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
@@ -301,8 +311,11 @@ fn process_candidate(
             db.entry_with_mtime(path.to_str().unwrap_or(""))
         {
             if stored_mtime == mtime && existing.file_size == file_size {
-                apply_sidecar_to_cache(db, path, media_type, &existing);
-                return true;
+                // Si el refresco barato del sidecar falla al escribir en la base, se
+                // reporta como error del escaneo —igual que el camino completo cuando
+                // `index_entry_atomic` falla—, en vez de dar éxito con la cache sin
+                // actualizar.
+                return apply_sidecar_to_cache(db, path, media_type, &existing).is_ok();
             }
         }
 
