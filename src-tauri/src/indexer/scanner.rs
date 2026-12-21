@@ -156,22 +156,41 @@ fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
 /// no se reindexe. Sin sidecar (o si no se lee) se conserva lo que haya en la
 /// cache; sólo se escribe si algo cambió. Los videos no llevan sidecar.
 pub(crate) fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, existing: &MediaItem) {
-    if media_type != "image" {
-        return;
-    }
     // Leer el sidecar y aplicarlo a la cache va bajo el candado por ruta, el mismo
     // que toma `commit_sidecar_edit`: así este refresco nunca copia al índice el
     // valor transitorio que una edición en curso dejó en el sidecar entre su
     // escritura y su reversión. Espera a que la edición termine y lee el definitivo.
-    with_path_lock(path, || {
-        if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
-            if meta.rating != existing.rating || meta.tags != existing.tags {
-                let key = path.to_str().unwrap_or("");
-                let _ = db.set_rating(key, meta.rating);
-                let _ = db.set_tags(key, &meta.tags);
-            }
-        }
+    // Un fallo de escritura acá sólo deja la cache sin refrescar hasta el próximo
+    // escaneo —la fila ya estaba indexada—, así que se ignora como antes.
+    let _ = with_path_lock(path, || {
+        apply_sidecar_to_cache(db, path, media_type, existing)
     });
+}
+
+/// El núcleo de [`refresh_sidecar`] sin tomar el candado por ruta: lee el sidecar
+/// y, si difiere de la cache, lo aplica (puede limpiar puntaje y tags). Lo llaman
+/// `refresh_sidecar` —que toma el candado— y `process_candidate` cuando otro
+/// escaneo ya reprocesó la ruta y el candado por ruta YA está tomado: volver a
+/// tomarlo ahí trabaría el hilo contra sí mismo, porque el mutex no es reentrante.
+/// Devuelve el error de la escritura para que el atajo de `process_candidate` pueda
+/// reportar el fallo igual que el camino de procesamiento completo.
+fn apply_sidecar_to_cache(
+    db: &Database,
+    path: &Path,
+    media_type: &str,
+    existing: &MediaItem,
+) -> rusqlite::Result<()> {
+    if media_type != "image" {
+        return Ok(());
+    }
+    if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
+        if meta.rating != existing.rating || meta.tags != existing.tags {
+            let key = path.to_str().unwrap_or("");
+            db.set_rating(key, meta.rating)?;
+            db.set_tags(key, &meta.tags)?;
+        }
+    }
+    Ok(())
 }
 
 /// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
@@ -268,55 +287,82 @@ fn process_candidate(
         return false;
     };
 
-    // De las imágenes se lee el EXIF primero —antes de generar la miniatura—: de
-    // ahí salen la fecha de captura y la ubicación GPS. `None` significa que la
-    // imagen se volvió ilegible (error de E/S), no «sin EXIF»: se sale sin indexar
-    // ni escribir nada, para no dejar una miniatura huérfana que un escaneo
-    // posterior reutilizaría para un contenido ya cambiado. Si se generara la
-    // miniatura antes y después fallara el EXIF, esa miniatura vieja quedaría en
-    // disco y la próxima pasada la daría por buena. Una imagen legible sin EXIF da
-    // `Some((None, None))` y sí se indexa.
-    let (exif_dt, coords): (Option<String>, Option<Option<Coordinates>>) = if media_type == "image"
-    {
-        match read_image_exif(path) {
-            Some((dt, coords)) => (dt, Some(coords)),
-            None => return false,
-        }
-    } else {
-        (None, None)
-    };
-
-    // Las imágenes traen además su hash perceptual (para agrupar duplicados),
-    // calculado de la misma decodificación que la miniatura; los videos no. La
-    // miniatura se REGENERA siempre desde el original: un candidato es una ruta
-    // nueva o editada, nunca una sin cambios, así que reusar la cacheada
-    // devolvería el contenido viejo de una edición o una miniatura huérfana de un
-    // intento anterior fallido. El guardado es atómico, así que no hay ventana sin
-    // miniatura si algo falla.
-    let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match media_type {
-        "image" => match thumbnails_dir {
-            Some(dir) => regenerate_image_thumbnail_in(path, dir)
-                .map(|fp| (fp.thumbnail_path, Some(fp.phash))),
-            None => regenerate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash))),
-        },
-        "video" => generate_video_thumbnail(path).map(|p| (p, None)),
-        _ => return false,
-    };
-    let (thumbnail_path, phash) = match thumbnail_result {
-        Ok(value) => value,
-        Err(e) => {
-            info!("Skipped {:?}: {}", path.file_name().unwrap_or_default(), e);
-            return false;
-        }
-    };
-
-    // Desde la lectura del sidecar hasta el final se toma el candado por ruta, el
-    // mismo que usa `commit_sidecar_edit`. El trabajo caro (miniatura y hash) ya
-    // quedó afuera, así que el escaneo en paralelo no se serializa salvo con una
-    // edición concurrente de ESTA misma foto: ahí el candado garantiza que el
-    // puntaje y los tags que se aplican a la cache salen del sidecar definitivo, no
-    // del valor transitorio que una edición deja entre su escritura y su reversión.
+    // Toda la ventana re-chequear→procesar→escribir va bajo el candado por ruta, el
+    // mismo que usan `commit_sidecar_edit` (#74) y `refresh_sidecar`. Es POR RUTA:
+    // dos rutas distintas usan candados distintos, así que el `par_iter` del escaneo
+    // no se serializa salvo sobre la MISMA foto —y dentro de un escaneo cada ruta
+    // aparece una sola vez, así que en el caso común no hay contención—. Serializa
+    // dos carreras sobre esa foto: contra un guardado de edición concurrente (#74),
+    // para que el puntaje y los tags que se aplican a la cache salgan del sidecar
+    // definitivo y no del transitorio que la edición deja entre su escritura y su
+    // reversión; y contra otro escaneo concurrente sobre la misma ruta (#78), donde
+    // el segundo en entrar ve la firma que ya dejó el primero y no rehace el trabajo.
     with_path_lock(path, || {
+        // Single-flight por ruta (#78): si otro escaneo ya reprocesó esta ruta a esta
+        // misma firma mientras esperábamos el candado, la fila ya quedó al día. No se
+        // regenera la miniatura ni se reescribe la fila —sería trabajo duplicado, y en
+        // el peor caso una escritura pisando a la otra—. Se hace sólo el refresco
+        // barato del sidecar (lo mismo que `reconcile_entry` para una foto sin
+        // cambios), por si llegó una edición de puntaje/tags, y se sale como procesado:
+        // no es un error, la ruta quedó consistente. Se compara contra la firma
+        // capturada arriba, no contra el disco, para que una edición in situ ocurrida
+        // entretanto (firma distinta) sí dispare el reproceso en vez de saltearse.
+        if let Ok(Some((existing, Some(stored_mtime)))) =
+            db.entry_with_mtime(path.to_str().unwrap_or(""))
+        {
+            if stored_mtime == mtime && existing.file_size == file_size {
+                // Si el refresco barato del sidecar falla al escribir en la base, se
+                // reporta como error del escaneo —igual que el camino completo cuando
+                // `index_entry_atomic` falla—, en vez de dar éxito con la cache sin
+                // actualizar.
+                return apply_sidecar_to_cache(db, path, media_type, &existing).is_ok();
+            }
+        }
+
+        // De las imágenes se lee el EXIF primero —antes de generar la miniatura—: de
+        // ahí salen la fecha de captura y la ubicación GPS. `None` significa que la
+        // imagen se volvió ilegible (error de E/S), no «sin EXIF»: se sale sin indexar
+        // ni escribir nada, para no dejar una miniatura huérfana que un escaneo
+        // posterior reutilizaría para un contenido ya cambiado. Si se generara la
+        // miniatura antes y después fallara el EXIF, esa miniatura vieja quedaría en
+        // disco y la próxima pasada la daría por buena. Una imagen legible sin EXIF da
+        // `Some((None, None))` y sí se indexa.
+        let (exif_dt, coords): (Option<String>, Option<Option<Coordinates>>) =
+            if media_type == "image" {
+                match read_image_exif(path) {
+                    Some((dt, coords)) => (dt, Some(coords)),
+                    None => return false,
+                }
+            } else {
+                (None, None)
+            };
+
+        // Las imágenes traen además su hash perceptual (para agrupar duplicados),
+        // calculado de la misma decodificación que la miniatura; los videos no. La
+        // miniatura se REGENERA siempre desde el original: un candidato es una ruta
+        // nueva o editada, nunca una sin cambios, así que reusar la cacheada
+        // devolvería el contenido viejo de una edición o una miniatura huérfana de un
+        // intento anterior fallido. El guardado es atómico, así que no hay ventana sin
+        // miniatura si algo falla.
+        let thumbnail_result: Result<(PathBuf, Option<u64>), String> = match media_type {
+            "image" => match thumbnails_dir {
+                Some(dir) => regenerate_image_thumbnail_in(path, dir)
+                    .map(|fp| (fp.thumbnail_path, Some(fp.phash))),
+                None => {
+                    regenerate_image_thumbnail(path).map(|fp| (fp.thumbnail_path, Some(fp.phash)))
+                }
+            },
+            "video" => generate_video_thumbnail(path).map(|p| (p, None)),
+            _ => return false,
+        };
+        let (thumbnail_path, phash) = match thumbnail_result {
+            Ok(value) => value,
+            Err(e) => {
+                info!("Skipped {:?}: {}", path.file_name().unwrap_or_default(), e);
+                return false;
+            }
+        };
+
         // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
         // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
         // autoritativo (puede limpiar); `None` —sin sidecar o ilegible— conserva lo
@@ -1043,6 +1089,13 @@ mod tests {
         assert!(!reconcile_entry(&db, &foto, "image"));
     }
 
+    /// Deja la firma guardada de `foto` distinta de la del disco, como si el archivo
+    /// hubiera cambiado desde el último pase: así el siguiente `process_candidate`
+    /// NO entra por el atajo single-flight (#78) y recorre el reproceso completo.
+    fn invalidar_firma_guardada(db: &Database, foto: &Path) {
+        db.set_signature(foto.to_str().unwrap(), 0, 0).unwrap();
+    }
+
     #[test]
     fn un_sidecar_sin_puntaje_limpia_el_puntaje_viejo_al_reprocesar() {
         let tmp = Temp::new("proc-sidecar-borra");
@@ -1055,6 +1108,7 @@ mod tests {
             .unwrap();
         // Otra app borró puntaje y etiquetas: sidecar legible pero vacío.
         escribir_sidecar(&foto, None, &[]);
+        invalidar_firma_guardada(&db, &foto);
 
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
@@ -1072,6 +1126,7 @@ mod tests {
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
         db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
         escribir_sidecar(&foto, Some(3), &["playa"]);
+        invalidar_firma_guardada(&db, &foto);
 
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
@@ -1088,6 +1143,7 @@ mod tests {
         let foto = guardar(&tmp.0, "a.png", false, 0.0);
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
         db.set_rating(foto.to_str().unwrap(), Some(4)).unwrap();
+        invalidar_firma_guardada(&db, &foto);
 
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
@@ -1259,5 +1315,79 @@ mod tests {
         assert!(process_candidate(&db, &foto, "image", None));
 
         assert_ne!(std::fs::read(&miniatura).unwrap(), antes);
+    }
+
+    /// Trigger que hace fallar todo `UPDATE` de `thumbnail_path`. El primer pase
+    /// sobre una ruta nueva es un INSERT y no lo dispara; sólo un SEGUNDO pase
+    /// pesado (el `ON CONFLICT DO UPDATE` de la escritura atómica) lo dispara.
+    /// Así, un reproceso duplicado de la misma ruta se vuelve observable: ese
+    /// `process_candidate` devuelve `false`.
+    fn fallar_si_se_reprocesa_la_miniatura(db: &Database, name: &str) {
+        db.exec_for_test(&format!(
+            "CREATE TEMP TRIGGER segundo_pase_{name} AFTER UPDATE OF thumbnail_path ON media_items \
+             BEGIN SELECT RAISE(ABORT, 'segundo procesamiento de la misma ruta'); END;"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn un_segundo_escaneo_de_la_misma_ruta_sin_cambios_no_la_reprocesa() {
+        let tmp = Temp::new("single-flight-secuencial");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        fallar_si_se_reprocesa_la_miniatura(&db, "seq");
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        // Mismo archivo, misma firma: el segundo pase debe reconocer que la fila ya
+        // está al día y salir como procesado sin tocar la miniatura ni la fila.
+        assert!(
+            process_candidate(&db, &foto, "image", Some(&thumbs)),
+            "el segundo pase reprocesó la ruta en vez de reconocer la fila al día"
+        );
+
+        let (item, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .expect("la fila debe existir");
+        assert!(mtime.is_some());
+        assert!(!item.thumbnail_path.is_empty());
+    }
+
+    #[test]
+    fn dos_escaneos_concurrentes_de_la_misma_ruta_solo_procesan_una_vez() {
+        let tmp = Temp::new("single-flight-concurrente");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        fallar_si_se_reprocesa_la_miniatura(&db, "conc");
+        let barrera = std::sync::Barrier::new(2);
+
+        let resultados: Vec<bool> = std::thread::scope(|s| {
+            let hilos: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrera.wait();
+                        process_candidate(&db, &foto, "image", Some(&thumbs))
+                    })
+                })
+                .collect();
+            hilos.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(
+            resultados,
+            vec![true, true],
+            "uno de los dos escaneos reprocesó la ruta ya procesada por el otro"
+        );
+        let (item, mtime) = db
+            .entry_with_mtime(foto.to_str().unwrap())
+            .unwrap()
+            .expect("la fila debe existir");
+        assert!(mtime.is_some(), "la fila debe quedar con su firma");
+        assert!(
+            std::path::Path::new(&item.thumbnail_path).exists(),
+            "la miniatura de la fila debe existir en disco"
+        );
     }
 }

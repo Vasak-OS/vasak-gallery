@@ -14,8 +14,10 @@
 //!
 //! [`commit_sidecar_edit`]: crate::indexer::commands
 //!
-//! La misma pieza sirve para serializar escaneos concurrentes sobre una ruta
-//! (seguimiento #78); acá sólo se usa para la carrera escaneo↔guardado (#74).
+//! La misma pieza cierra dos carreras sobre la MISMA ruta: la del escaneo contra
+//! un guardado de edición (#74) y la de dos escaneos concurrentes entre sí (#78,
+//! single-flight: el segundo en tomar el candado ve la firma que dejó el primero y
+//! no rehace el trabajo). En rutas distintas no hay bloqueo.
 
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
