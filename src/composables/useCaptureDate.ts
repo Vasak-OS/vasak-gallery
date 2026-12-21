@@ -102,9 +102,19 @@ export function editableFields(
 	return fields;
 }
 
+/**
+ * Un `Date` UTC con el año tal cual, incluso de 0 a 99. `Date.UTC(99, …)` toma el
+ * 99 como 1999; `setUTCFullYear` lo fija al año pedido sin ese corrimiento.
+ */
+function utcDate(year: number, month: number, day: number, ms = 0): Date {
+	const date = new Date(ms);
+	date.setUTCFullYear(year, month - 1, day);
+	return date;
+}
+
 /** El día es `>= 1`, el mes `1..12`; distingue días reales de cada mes y año. */
 function isRealCalendarDay(year: number, month: number, day: number): boolean {
-	const date = new Date(Date.UTC(year, month - 1, day));
+	const date = utcDate(year, month, day);
 	return (
 		date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
 	);
@@ -193,18 +203,16 @@ export function offsetToSeconds(offset: CaptureOffset): number {
 export function shiftPreview(createdAt: string, offsetSeconds: number): string | null {
 	const fields = parseCreatedAt(createdAt);
 	if (!fields) return null;
-	const baseMs = Date.UTC(
-		fields.year,
-		(fields.month ?? 1) - 1,
-		fields.day ?? 1,
-		fields.hour,
-		fields.minute,
-		fields.second
-	);
-	const shifted = new Date(baseMs + offsetSeconds * 1000);
+	const base = utcDate(fields.year, fields.month ?? 1, fields.day ?? 1);
+	base.setUTCHours(fields.hour, fields.minute, fields.second, 0);
+	const shifted = new Date(base.getTime() + offsetSeconds * 1000);
 	if (Number.isNaN(shifted.getTime())) return null;
+	const year = shifted.getUTCFullYear();
+	// Como el backend, un año fuera de 1..9999 no se puede representar en el formato
+	// guardado: no hay previsualización válida.
+	if (year < 1 || year > 9999) return null;
 	return (
-		`${shifted.getUTCFullYear()}-${pad2(shifted.getUTCMonth() + 1)}-${pad2(shifted.getUTCDate())} ` +
+		`${String(year).padStart(4, '0')}-${pad2(shifted.getUTCMonth() + 1)}-${pad2(shifted.getUTCDate())} ` +
 		`${pad2(shifted.getUTCHours())}:${pad2(shifted.getUTCMinutes())}:${pad2(shifted.getUTCSeconds())}`
 	);
 }

@@ -201,3 +201,32 @@ describe('shiftPreview', () => {
 		expect(shiftPreview('2024-03-15 10:00:00', 1e15)).toBeNull();
 	});
 });
+
+describe('años de dos dígitos y límites del calendario', () => {
+	test('un año de dos dígitos es una fecha válida y no se corre a 1900', () => {
+		expect(isValidDate(99, 3, 15)).toBe(true);
+		expect(isValidDate(50, 2, 28)).toBe(true);
+	});
+
+	test('el bisiesto de un año de dos dígitos se calcula con el año real', () => {
+		expect(isValidDate(4, 2, 29)).toBe(true);
+		expect(isValidDate(50, 2, 29)).toBe(false);
+	});
+
+	test('el desplazamiento de un año de dos dígitos no pasa por 1900', () => {
+		expect(shiftPreview('0099-03-15 10:00:00', 3600)).toBe('0099-03-15 11:00:00');
+		expect(shiftPreview('0099-12-31 23:59:59', 1)).toBe('0100-01-01 00:00:00');
+	});
+
+	test('un desplazamiento que pasa del año 9999 no tiene previsualización', () => {
+		expect(shiftPreview('9999-12-31 23:59:59', 1)).toBeNull();
+	});
+
+	test('un desplazamiento que baja del año 1 no tiene previsualización', () => {
+		expect(shiftPreview('0001-01-01 00:00:00', -1)).toBeNull();
+	});
+
+	test('en el borde del rango el desplazamiento sigue siendo válido', () => {
+		expect(shiftPreview('9999-12-31 23:59:58', 1)).toBe('9999-12-31 23:59:59');
+	});
+});

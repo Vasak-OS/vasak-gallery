@@ -66,6 +66,12 @@ const emit = defineEmits<{
 	navigate: [item: MediaItem];
 	/** El puntaje o las etiquetas de la imagen cambiaron y ya están guardados. */
 	'metadata-updated': [item: MediaItem];
+	/**
+	 * La fecha de captura cambió y ya está guardada. Es un evento aparte porque la
+	 * fecha efectiva ordena, agrupa y filtra: la grilla tiene que reconsultar, no
+	 * sólo reemplazar el ítem en su lugar como con el puntaje o las etiquetas.
+	 */
+	'capture-date-updated': [item: MediaItem];
 }>();
 
 const { t } = useI18n();
@@ -460,9 +466,15 @@ async function submitCaptureDate() {
 	const fields = captureDateFields.value;
 	const saved = await saveCaptureDate(target.original_path, fields, writeXmp.value);
 	if (saved === undefined) return;
-	// La fecha efectiva nueva y su precisión viajan a la grilla y al visor, que
-	// reagrupan solos; si ya se cambió de foto, igual se actualiza la correcta por id.
-	emitUpdated(target, { created_at: effectiveCreatedAt(fields), date_precision: saved });
+	// La fecha efectiva nueva y su precisión viajan a la grilla y al visor por un
+	// evento propio (la grilla reconsulta); si ya se cambió de foto, igual se
+	// actualiza la correcta por id, partiendo de la última versión del padre.
+	const base = props.items.find((i) => i.id === target.id) ?? target;
+	emit('capture-date-updated', {
+		...base,
+		created_at: effectiveCreatedAt(fields),
+		date_precision: saved,
+	});
 	if (isSamePhoto(props.currentItem, target)) editingDate.value = false;
 }
 
@@ -482,6 +494,10 @@ function isEditableTarget(target: EventTarget | null) {
  */
 function handleKeydown(e: KeyboardEvent) {
 	if (!props.isOpen) return;
+	// Si un control de adentro ya atendió la tecla (el `SegmentedControl` de la
+	// precisión hace `preventDefault` en las flechas), no se navega ni se hace zoom
+	// encima: así elegir la precisión no cambia de foto y pierde el borrador.
+	if (e.defaultPrevented) return;
 	// Escribiendo en un campo (las etiquetas) las teclas son del campo: el
 	// espacio, las flechas y los signos no navegan, no hacen zoom ni play.
 	if (isEditableTarget(e.target)) return;
@@ -526,9 +542,13 @@ watch(
 		// El borrador de etiqueta se descarta sólo al cambiar de foto, no cuando
 		// llega metadata nueva de la misma.
 		if (!isSamePhoto(item, previous)) newTag.value = '';
-		// La fecha se recarga siempre que cambie el objeto: al navegar, o cuando
-		// vuelve el eco de un guardado con la fecha ya corregida.
-		syncCaptureDate();
+		// La fecha se recarga al cambiar de foto o cuando cambió su fecha guardada
+		// (el eco de una corrección). No al llegar sólo puntaje o etiquetas de la
+		// misma foto: eso cerraría el editor y descartaría un borrador en curso.
+		const dateChanged =
+			item?.created_at !== previous?.created_at ||
+			(item?.date_precision ?? null) !== (previous?.date_precision ?? null);
+		if (!isSamePhoto(item, previous) || dateChanged) syncCaptureDate();
 		resetZoom();
 		isPlaying.value = false;
 		currentTime.value = 0;

@@ -481,20 +481,21 @@ impl Database {
     /// Fija la fecha de captura corregida de una imagen ya indexada: escribe
     /// `created_at` con el valor canónico y `date_precision` con su precisión
     /// (`"full"`/`"month"`/`"year"`). Un `date_precision` no nulo deja la fecha
-    /// **fijada**, así el próximo escaneo no la vuelve a derivar del EXIF. No hace
-    /// nada si la ruta no está en el índice.
+    /// **fijada**, así el próximo escaneo no la vuelve a derivar del EXIF.
+    ///
+    /// Devuelve cuántas filas cambió: `0` si la ruta no está en el índice, para que
+    /// quien llama no confirme una corrección que no se guardó.
     pub fn set_capture_date(
         &self,
         path: &str,
         created_at: &str,
         precision: &str,
-    ) -> SqliteResult<()> {
+    ) -> SqliteResult<usize> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE media_items SET created_at = ?1, date_precision = ?2 WHERE original_path = ?3",
             params![created_at, precision, path],
-        )?;
-        Ok(())
+        )
     }
 
     /// Desplaza la fecha de captura de varias imágenes por un offset con signo en
@@ -2354,5 +2355,23 @@ mod tests {
     fn desplazar_una_lista_vacia_no_devuelve_nada() {
         let db = Database::in_memory().unwrap();
         assert!(db.shift_capture_dates(&[], 60).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fijar_la_fecha_informa_cuantas_filas_toco() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(FOTO, "image", "2024-03-15 10:00:00"))
+            .unwrap();
+
+        assert_eq!(
+            db.set_capture_date(FOTO, "1987-01-01 00:00:00", "year")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.set_capture_date("/no/esta.jpg", "1987-01-01 00:00:00", "year")
+                .unwrap(),
+            0
+        );
     }
 }

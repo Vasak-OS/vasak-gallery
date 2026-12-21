@@ -222,8 +222,16 @@ pub fn set_capture_date(
 
     let db = get_db();
     let write_cache = || {
-        db.set_capture_date(&path, &created_at, precision.as_str())
-            .map_err(|e| format!("Database error: {e}"))
+        let rows = db
+            .set_capture_date(&path, &created_at, precision.as_str())
+            .map_err(|e| format!("Database error: {e}"))?;
+        // Un UPDATE que no tocó ninguna fila es una ruta que no está indexada: se
+        // informa como error en vez de confirmar una corrección que no se guardó.
+        // En el camino con XMP esto además revierte el sidecar ya escrito.
+        if rows == 0 {
+            return Err("La imagen no está en el índice".to_string());
+        }
+        Ok(())
     };
 
     if !write_xmp {
@@ -245,7 +253,7 @@ pub fn set_capture_date(
 /// sidecar que falle NO revierte el desplazamiento ya guardado; se juntan los
 /// errores y se informan. Devuelve cuántas fotos se movieron y esos errores.
 #[tauri::command]
-pub fn shift_capture_dates(
+pub async fn shift_capture_dates(
     paths: Vec<String>,
     offset: CaptureOffset,
     write_xmp: bool,
@@ -256,8 +264,26 @@ pub fn shift_capture_dates(
         return Err("El desplazamiento es cero: no hay nada que cambiar".to_string());
     }
 
-    let updated = get_db()
-        .shift_capture_dates(&paths, seconds)
+    // Un comando síncrono corre en el hilo principal de Tauri; el lote recorre
+    // todas las rutas y, con XMP, lee y reescribe cada sidecar, así que podría
+    // clavar la interfaz. Como `find_duplicate_groups`, se corre en un hilo aparte.
+    tauri::async_runtime::spawn_blocking(move || {
+        shift_capture_dates_impl(get_db(), &paths, seconds, write_xmp)
+    })
+    .await
+    .map_err(|e| format!("Error en el hilo de desplazamiento: {e}"))?
+}
+
+/// La lógica de `shift_capture_dates`, con la base como parámetro para poder
+/// probarla sobre una base en memoria sin el singleton global.
+pub fn shift_capture_dates_impl(
+    db: &Database,
+    paths: &[String],
+    seconds: i64,
+    write_xmp: bool,
+) -> Result<ShiftReport, String> {
+    let updated = db
+        .shift_capture_dates(paths, seconds)
         .map_err(|e| format!("Database error: {e}"))?;
 
     let mut xmp_errors = Vec::new();
@@ -862,5 +888,54 @@ mod tests {
             rating, None,
             "sin sidecar previo el valor transitorio quedaría pegado para siempre"
         );
+    }
+
+    fn foto_con_fecha(path: &str, created_at: &str) -> MediaItem {
+        MediaItem {
+            id: 0,
+            original_path: path.to_string(),
+            thumbnail_path: format!("{path}.thumb"),
+            media_type: "image".to_string(),
+            created_at: created_at.to_string(),
+            file_size: 1,
+            rating: None,
+            tags: Vec::new(),
+            date_precision: None,
+        }
+    }
+
+    #[test]
+    fn el_desplazamiento_en_lote_informa_cuantas_movio_y_saltea_las_no_indexadas() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha("/a.jpg", "2024-01-31 23:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&foto_con_fecha("/b.jpg", "2024-03-15 10:00:00"))
+            .unwrap();
+
+        let paths = vec![
+            "/a.jpg".to_string(),
+            "/no-esta.jpg".to_string(),
+            "/b.jpg".to_string(),
+        ];
+        let reporte = shift_capture_dates_impl(&db, &paths, 2 * 3_600, false).unwrap();
+
+        assert_eq!(reporte.updated, 2);
+        assert!(reporte.xmp_errors.is_empty());
+        assert_eq!(
+            db.get_by_path("/a.jpg").unwrap().unwrap().created_at,
+            "2024-02-01 01:00:00"
+        );
+        assert_eq!(
+            db.get_by_path("/b.jpg").unwrap().unwrap().created_at,
+            "2024-03-15 12:00:00"
+        );
+    }
+
+    #[test]
+    fn el_desplazamiento_en_lote_sin_rutas_no_mueve_nada() {
+        let db = Database::in_memory().unwrap();
+        let reporte = shift_capture_dates_impl(&db, &[], 60, false).unwrap();
+        assert_eq!(reporte.updated, 0);
+        assert!(reporte.xmp_errors.is_empty());
     }
 }

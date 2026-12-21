@@ -8,7 +8,7 @@
 //! con 01/01 y 00:00:00, y la [`Precision`] recuerda hasta dónde llega lo real
 //! para no mostrar un mes o un día inventados.
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 
 /// El formato en que la galería guarda `created_at`: fecha y hora naive,
 /// ordenable como texto y sin huso horario.
@@ -104,6 +104,12 @@ pub fn shift(created_at: &str, offset: i64) -> Option<String> {
     let dt = NaiveDateTime::parse_from_str(created_at.trim(), FMT).ok()?;
     let secs = offset.clamp(-MAX_OFFSET_SECONDS, MAX_OFFSET_SECONDS);
     let shifted = dt.checked_add_signed(Duration::seconds(secs))?;
+    // El índice guarda el año con cuatro dígitos y el resto del sistema lo exige
+    // así (`parseCreatedAt`): un resultado fuera de 1..=9999 se formatearía como
+    // `+10000` y no se podría volver a leer, así que se descarta.
+    if !(1..=9999).contains(&shifted.year()) {
+        return None;
+    }
     Some(shifted.format(FMT).to_string())
 }
 
@@ -346,5 +352,28 @@ mod tests {
     fn un_valor_desconocido_de_la_columna_se_toma_como_completo() {
         assert_eq!(Precision::from_column("otra-cosa"), Precision::Full);
         assert_eq!(Precision::from_column(""), Precision::Full);
+    }
+
+    #[test]
+    fn el_desplazamiento_que_pasa_del_anio_9999_es_none() {
+        assert_eq!(shift("9999-12-31 23:59:59", 1), None);
+        assert_eq!(shift("9999-12-31 00:00:00", 2 * 86_400), None);
+    }
+
+    #[test]
+    fn el_desplazamiento_que_baja_del_anio_1_es_none() {
+        assert_eq!(shift("0001-01-01 00:00:00", -1), None);
+    }
+
+    #[test]
+    fn el_desplazamiento_en_el_borde_del_rango_sigue_siendo_valido() {
+        assert_eq!(
+            shift("9999-12-31 23:59:58", 1).as_deref(),
+            Some("9999-12-31 23:59:59")
+        );
+        assert_eq!(
+            shift("0001-01-01 00:00:01", -1).as_deref(),
+            Some("0001-01-01 00:00:00")
+        );
     }
 }

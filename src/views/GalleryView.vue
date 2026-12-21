@@ -39,6 +39,21 @@ function onMetadataUpdated(updated: MediaItem) {
 	if (lightbox.value.currentItem?.id === updated.id) lightbox.value.currentItem = updated;
 }
 
+/**
+ * Tras corregir la fecha de una foto: se refleja en el visor abierto y se vuelve a
+ * consultar la grilla. La fecha efectiva ordena, agrupa y filtra, así que la foto
+ * puede cambiar de mes o salir del filtro activo; reconsultar reacomoda todo y
+ * saca de `currentPaths()` lo que ya no corresponde (a diferencia del puntaje o
+ * las etiquetas, que sólo cambian el ítem en su lugar).
+ */
+function onCaptureDateUpdated(updated: MediaItem) {
+	lightbox.value.items = lightbox.value.items.map((item) =>
+		item.id === updated.id ? { ...item, ...updated } : item
+	);
+	if (lightbox.value.currentItem?.id === updated.id) lightbox.value.currentItem = updated;
+	void gridRef.value?.loadImages();
+}
+
 function openLightbox(payload: { item: MediaItem; items: MediaItem[] }) {
 	lightbox.value = { isOpen: true, currentItem: payload.item, items: payload.items };
 }
@@ -121,8 +136,15 @@ const shiftMinutes = ref(0);
 const shiftSeconds = ref(0);
 const shiftWriteXmp = ref(false);
 const shifting = ref(false);
-/** Cuántas fotos abarca el lote, tomadas al abrir el diálogo. */
-const shiftCount = ref(0);
+/**
+ * Las rutas del lote, congeladas al abrir el diálogo. No se vuelven a leer al
+ * aplicar: entre abrir y aplicar, cambiar de carpeta o de filtro reemplaza lo que
+ * muestra la grilla, y el desplazamiento tiene que caer sobre lo que la persona
+ * vio al confirmar, no sobre otra cosa.
+ */
+const shiftPaths = ref<string[]>([]);
+/** Cuántas fotos abarca el lote: el tamaño de la instantánea. */
+const shiftCount = computed(() => shiftPaths.value.length);
 
 /** El offset total en segundos; cero no cambia nada y el backend lo rechaza. */
 const shiftTotalSeconds = computed(() =>
@@ -137,17 +159,20 @@ const shiftTotalSeconds = computed(() =>
 const canApplyShift = computed(() => shiftTotalSeconds.value !== 0 && shiftCount.value > 0);
 
 function openShift() {
+	// Con la grilla cargando, lo que muestra es de una consulta vieja: no se abre
+	// hasta que termine, para no congelar rutas que están por ser reemplazadas.
+	if (gridRef.value?.isLoading) return;
 	shiftDays.value = 0;
 	shiftHours.value = 0;
 	shiftMinutes.value = 0;
 	shiftSeconds.value = 0;
 	shiftWriteXmp.value = false;
-	shiftCount.value = gridRef.value?.currentPaths().length ?? 0;
+	shiftPaths.value = gridRef.value?.currentPaths() ?? [];
 	shiftOpen.value = true;
 }
 
 async function applyShift() {
-	const paths = gridRef.value?.currentPaths() ?? [];
+	const paths = shiftPaths.value;
 	if (!paths.length || !canApplyShift.value || shifting.value) return;
 	shifting.value = true;
 	try {
@@ -199,7 +224,7 @@ async function applyShift() {
         <ActionButton variant="secondary" icon="view-grid" :label="t('views.gallery.filterAll')" @click="gridRef?.filterByType('all')" />
         <ActionButton variant="secondary" icon="image-x-generic" :label="t('views.gallery.filterImages')" @click="gridRef?.filterByType('image')" />
         <ActionButton variant="secondary" icon="video-x-generic" :label="t('views.gallery.filterVideos')" @click="gridRef?.filterByType('video')" />
-        <ActionButton variant="secondary" icon="document-open-recent" :label="t('views.gallery.shiftDates')" @click="openShift" />
+        <ActionButton variant="secondary" icon="document-open-recent" :label="t('views.gallery.shiftDates')" :disabled="Boolean(gridRef?.isLoading)" @click="openShift" />
         <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
         <ActionButton variant="secondary" icon="mark-location" :label="t('views.gallery.map')" @click="router.push({ name: 'map' })" />
         <ActionButton
@@ -300,6 +325,7 @@ async function applyShift() {
       @close="lightbox.isOpen = false"
       @navigate="lightbox.currentItem = $event"
       @metadata-updated="onMetadataUpdated"
+      @capture-date-updated="onCaptureDateUpdated"
     />
 
     <!-- Desplazar fechas en lote: el mismo offset con signo sobre cada foto de la
