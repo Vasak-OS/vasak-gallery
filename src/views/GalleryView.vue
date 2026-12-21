@@ -159,9 +159,9 @@ const shiftTotalSeconds = computed(() =>
 const canApplyShift = computed(() => shiftTotalSeconds.value !== 0 && shiftCount.value > 0);
 
 function openShift() {
-	// Con la grilla cargando, lo que muestra es de una consulta vieja: no se abre
-	// hasta que termine, para no congelar rutas que están por ser reemplazadas.
-	if (gridRef.value?.isLoading) return;
+	// Con la grilla cargando o con una carga fallida, lo que muestra no es un
+	// conjunto válido: no se abre, para no congelar rutas viejas ni ninguna.
+	if (gridRef.value?.isLoading || gridRef.value?.error) return;
 	shiftDays.value = 0;
 	shiftHours.value = 0;
 	shiftMinutes.value = 0;
@@ -224,7 +224,7 @@ async function applyShift() {
         <ActionButton variant="secondary" icon="view-grid" :label="t('views.gallery.filterAll')" @click="gridRef?.filterByType('all')" />
         <ActionButton variant="secondary" icon="image-x-generic" :label="t('views.gallery.filterImages')" @click="gridRef?.filterByType('image')" />
         <ActionButton variant="secondary" icon="video-x-generic" :label="t('views.gallery.filterVideos')" @click="gridRef?.filterByType('video')" />
-        <ActionButton variant="secondary" icon="document-open-recent" :label="t('views.gallery.shiftDates')" :disabled="Boolean(gridRef?.isLoading)" @click="openShift" />
+        <ActionButton variant="secondary" icon="document-open-recent" :label="t('views.gallery.shiftDates')" :disabled="Boolean(gridRef?.isLoading || gridRef?.error)" @click="openShift" />
         <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
         <ActionButton variant="secondary" icon="mark-location" :label="t('views.gallery.map')" @click="router.push({ name: 'map' })" />
         <ActionButton

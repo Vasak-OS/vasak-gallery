@@ -142,6 +142,11 @@ async function loadImages() {
 	} catch (err) {
 		if (loadId !== latestLoadId) return;
 		error.value = err instanceof Error ? err.message : t('components.imageGrid.loadError');
+		// Una carga que falló no deja resultados de la consulta anterior: si no se
+		// vacían, `currentPaths()` seguiría devolviendo las rutas de la carpeta vieja
+		// y una acción en lote caería sobre ellas aunque ya se eligió otra.
+		images.value = [];
+		emitTimeline();
 	} finally {
 		if (loadId === latestLoadId) isLoading.value = false;
 	}
@@ -297,6 +302,7 @@ defineExpose({
 	scrollToMonth,
 	currentPaths,
 	isLoading,
+	error,
 });
 </script>
 

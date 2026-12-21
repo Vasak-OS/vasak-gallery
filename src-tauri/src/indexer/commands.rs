@@ -288,12 +288,8 @@ pub fn shift_capture_dates_impl(
 
     let mut xmp_errors = Vec::new();
     if write_xmp {
-        for (path, created_at, precision) in &updated {
-            let precision = capture_date::Precision::from_column(precision);
-            let Some(xmp_date) = capture_date::xmp_datetime(created_at, precision) else {
-                continue;
-            };
-            if let Err(e) = export_capture_date_to_sidecar(Path::new(path), &xmp_date) {
+        for (path, _created_at, _precision) in &updated {
+            if let Err(e) = export_capture_date_to_sidecar(db, Path::new(path)) {
                 xmp_errors.push(format!("{path}: {e}"));
             }
         }
@@ -305,17 +301,33 @@ pub fn shift_capture_dates_impl(
     })
 }
 
-/// Escribe la fecha de captura en el sidecar XMP de una imagen, preservando el
-/// resto del documento, bajo el candado por ruta (como el escaneo). Best-effort:
-/// no toca la cache —el índice ya es la fuente de verdad del desplazamiento en
-/// lote—, sólo exporta la fecha para otras aplicaciones.
-fn export_capture_date_to_sidecar(image_path: &Path, xmp_date: &str) -> Result<(), String> {
+/// Exporta al sidecar XMP la fecha que el índice tiene ahora para la imagen,
+/// preservando el resto del documento, bajo el candado por ruta (como el escaneo).
+/// Best-effort: no toca la cache —el índice ya es la fuente de verdad del
+/// desplazamiento en lote—, sólo exporta la fecha para otras aplicaciones.
+/// Re-lee el `created_at` del DB **dentro** del candado por ruta, no el valor que
+/// calculó la transacción del lote: así, si una edición individual cambió la fecha
+/// entre la transacción y esta exportación, el sidecar queda con la fecha vigente
+/// y no se pisa con una más vieja. Si la ruta ya no está indexada, no hace nada.
+fn export_capture_date_to_sidecar(db: &Database, image_path: &Path) -> Result<(), String> {
     with_path_lock(image_path, || {
+        let path = image_path.to_string_lossy();
+        let Some((created_at, precision)) = db
+            .capture_date_of(&path)
+            .map_err(|e| format!("Database error: {e}"))?
+        else {
+            return Ok(());
+        };
+        let precision =
+            capture_date::Precision::from_column(precision.as_deref().unwrap_or("full"));
+        let Some(xmp_date) = capture_date::xmp_datetime(&created_at, precision) else {
+            return Ok(());
+        };
         let previous = xmp::read_sidecar_raw(image_path)
             .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
         let new_xml = xmp::update_xmp(
             previous.as_deref().unwrap_or(""),
-            &SidecarEdit::CaptureDate(Some(xmp_date.to_string())),
+            &SidecarEdit::CaptureDate(Some(xmp_date)),
         );
         xmp::write_sidecar_atomic(image_path, &new_xml)
             .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))
@@ -407,13 +419,38 @@ pub fn geolocated_media_impl(db: &Database) -> Result<Vec<GeolocatedItem>, Strin
 pub fn clear_cache() -> Result<String, String> {
     let db = get_db();
 
-    db.clear_all()
+    // «Limpiar caché» ya NO es un reset total: conserva las filas con fecha
+    // corregida (date_precision no nulo) y sus miniaturas, y borra el resto. El
+    // reescaneo reconstruye lo borrado y el upsert `ON CONFLICT` no vuelve a pisar
+    // la fecha de las fijadas, así que una corrección sobrevive a Limpiar caché +
+    // reescaneo, con o sin exportación a XMP. Antes borraba todo y las correcciones
+    // se perdían (a diferencia del puntaje y las etiquetas, que el escaneo re-lee
+    // del sidecar).
+    let kept_paths = db
+        .clear_unpinned()
         .map_err(|e| format!("Database error: {}", e))?;
 
     if let Ok(thumbnails_dir) = crate::indexer::thumbnail::get_thumbnails_dir() {
         if thumbnails_dir.exists() {
-            std::fs::remove_dir_all(&thumbnails_dir)
-                .map_err(|e| format!("Error removing thumbnails directory: {}", e))?;
+            let keep: std::collections::HashSet<std::ffi::OsString> = kept_paths
+                .iter()
+                .filter_map(|p| {
+                    crate::indexer::thumbnail::thumbnail_path_for(Path::new(p), &thumbnails_dir)
+                        .file_name()
+                        .map(|name| name.to_os_string())
+                })
+                .collect();
+            let entries = std::fs::read_dir(&thumbnails_dir)
+                .map_err(|e| format!("Error reading thumbnails directory: {}", e))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("Error reading thumbnails directory: {}", e))?;
+                if !keep.contains(&entry.file_name()) {
+                    // Best-effort: una miniatura que no se puede borrar no corta la
+                    // limpieza; el reescaneo la regenera igual.
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
         }
     }
 
@@ -937,5 +974,66 @@ mod tests {
         let reporte = shift_capture_dates_impl(&db, &[], 60, false).unwrap();
         assert_eq!(reporte.updated, 0);
         assert!(reporte.xmp_errors.is_empty());
+    }
+
+    fn carpeta_temporal(nombre: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("vasak-gallery-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn el_export_al_sidecar_refleja_la_fecha_vigente_del_indice_y_no_una_vieja() {
+        let dir = carpeta_temporal("export-vigente");
+        let imagen = dir.join("a.jpg");
+        let ruta = imagen.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha(&ruta, "2024-03-15 10:00:00"))
+            .unwrap();
+
+        export_capture_date_to_sidecar(&db, &imagen).unwrap();
+        let primero = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+        assert_eq!(primero.capture_date.as_deref(), Some("2024-03-15T10:00:00"));
+
+        // Una edición individual entra entre la transacción del lote y su export.
+        db.set_capture_date(&ruta, "1987-06-01 00:00:00", "month")
+            .unwrap();
+        export_capture_date_to_sidecar(&db, &imagen).unwrap();
+
+        let segundo = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+        assert_eq!(segundo.capture_date.as_deref(), Some("1987-06"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_export_de_una_ruta_no_indexada_no_hace_nada_ni_crea_sidecar() {
+        let dir = carpeta_temporal("export-sin-fila");
+        let imagen = dir.join("fantasma.jpg");
+        let db = Database::in_memory().unwrap();
+
+        export_capture_date_to_sidecar(&db, &imagen).unwrap();
+
+        assert!(xmp::read_sidecar_raw(&imagen).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_lote_con_xmp_escribe_en_el_sidecar_la_fecha_desplazada() {
+        let dir = carpeta_temporal("lote-xmp");
+        let imagen = dir.join("b.jpg");
+        let ruta = imagen.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha(&ruta, "2024-01-31 23:00:00"))
+            .unwrap();
+
+        let reporte = shift_capture_dates_impl(&db, &[ruta], 2 * 3_600, true).unwrap();
+
+        assert_eq!(reporte.updated, 1);
+        assert!(reporte.xmp_errors.is_empty(), "{:?}", reporte.xmp_errors);
+        let leido = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+        assert_eq!(leido.capture_date.as_deref(), Some("2024-02-01T01:00:00"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

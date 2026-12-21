@@ -498,6 +498,20 @@ impl Database {
         )
     }
 
+    /// La fecha efectiva y su precisión que el índice tiene ahora para una ruta.
+    /// `None` si la ruta no está indexada. La exportación XMP del lote la re-lee
+    /// bajo el candado por ruta para no pisar el sidecar con una fecha vieja si una
+    /// edición individual la cambió entre la transacción del lote y su exportación.
+    pub fn capture_date_of(&self, path: &str) -> SqliteResult<Option<(String, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT created_at, date_precision FROM media_items WHERE original_path = ?1",
+            params![path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    }
+
     /// Desplaza la fecha de captura de varias imágenes por un offset con signo en
     /// segundos, en una única transacción. Para cada ruta lee el `created_at`
     /// actual, le aplica el offset con [`crate::indexer::capture_date::shift`] y lo
@@ -794,6 +808,23 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM media_items", [])?;
         Ok(())
+    }
+
+    /// Borra del índice las filas sin fecha corregida (`date_precision` nulo) y
+    /// devuelve las rutas de las que se conservan (las fijadas). «Limpiar caché» la
+    /// usa para no perder las correcciones: el reescaneo reconstruye lo borrado y el
+    /// upsert `ON CONFLICT` no vuelve a pisar la fecha de las filas fijadas.
+    pub fn clear_unpinned(&self) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let kept = {
+            let mut stmt = conn.prepare(
+                "SELECT original_path FROM media_items WHERE date_precision IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<SqliteResult<Vec<String>>>()?
+        };
+        conn.execute("DELETE FROM media_items WHERE date_precision IS NULL", [])?;
+        Ok(kept)
     }
 }
 
@@ -2373,5 +2404,71 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn la_fecha_vigente_de_una_ruta_indexada_incluye_la_precision() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(FOTO, "image", "2024-03-15 10:00:00"))
+            .unwrap();
+        assert_eq!(
+            db.capture_date_of(FOTO).unwrap(),
+            Some(("2024-03-15 10:00:00".to_string(), None))
+        );
+
+        db.set_capture_date(FOTO, "1987-06-01 00:00:00", "month")
+            .unwrap();
+        assert_eq!(
+            db.capture_date_of(FOTO).unwrap(),
+            Some(("1987-06-01 00:00:00".to_string(), Some("month".to_string())))
+        );
+    }
+
+    #[test]
+    fn la_fecha_vigente_de_una_ruta_no_indexada_es_none() {
+        let db = Database::in_memory().unwrap();
+        assert_eq!(db.capture_date_of("/no/esta.jpg").unwrap(), None);
+    }
+
+    #[test]
+    fn limpiar_la_cache_conserva_la_fecha_corregida_y_el_reescaneo_no_la_pisa() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-03-15 10:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/b.jpg", "image", "2024-03-16 11:00:00"))
+            .unwrap();
+        db.set_capture_date("/a.jpg", "1987-06-01 00:00:00", "month")
+            .unwrap();
+
+        let conservadas = db.clear_unpinned().unwrap();
+
+        assert_eq!(conservadas, vec!["/a.jpg".to_string()]);
+        assert!(db.get_by_path("/b.jpg").unwrap().is_none());
+        let a = db.get_by_path("/a.jpg").unwrap().unwrap();
+        assert_eq!(a.created_at, "1987-06-01 00:00:00");
+        assert_eq!(a.date_precision.as_deref(), Some("month"));
+
+        // El reescaneo vuelve a derivar las fechas del archivo.
+        db.insert_or_update_media(&item("/a.jpg", "image", "2025-01-01 08:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&item("/b.jpg", "image", "2025-02-02 09:00:00"))
+            .unwrap();
+
+        let a = db.get_by_path("/a.jpg").unwrap().unwrap();
+        assert_eq!(a.created_at, "1987-06-01 00:00:00");
+        assert_eq!(a.date_precision.as_deref(), Some("month"));
+        let b = db.get_by_path("/b.jpg").unwrap().unwrap();
+        assert_eq!(b.created_at, "2025-02-02 09:00:00");
+        assert_eq!(b.date_precision, None);
+    }
+
+    #[test]
+    fn limpiar_la_cache_sin_filas_fijadas_las_borra_todas() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a.jpg", "image", "2024-03-15 10:00:00"))
+            .unwrap();
+
+        assert!(db.clear_unpinned().unwrap().is_empty());
+        assert!(db.get_by_path("/a.jpg").unwrap().is_none());
     }
 }
