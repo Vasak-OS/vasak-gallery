@@ -1089,6 +1089,13 @@ mod tests {
         assert!(!reconcile_entry(&db, &foto, "image"));
     }
 
+    /// Deja la firma guardada de `foto` distinta de la del disco, como si el archivo
+    /// hubiera cambiado desde el último pase: así el siguiente `process_candidate`
+    /// NO entra por el atajo single-flight (#78) y recorre el reproceso completo.
+    fn invalidar_firma_guardada(db: &Database, foto: &Path) {
+        db.set_signature(foto.to_str().unwrap(), 0, 0).unwrap();
+    }
+
     #[test]
     fn un_sidecar_sin_puntaje_limpia_el_puntaje_viejo_al_reprocesar() {
         let tmp = Temp::new("proc-sidecar-borra");
@@ -1101,6 +1108,7 @@ mod tests {
             .unwrap();
         // Otra app borró puntaje y etiquetas: sidecar legible pero vacío.
         escribir_sidecar(&foto, None, &[]);
+        invalidar_firma_guardada(&db, &foto);
 
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
@@ -1118,6 +1126,7 @@ mod tests {
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
         db.set_rating(foto.to_str().unwrap(), Some(5)).unwrap();
         escribir_sidecar(&foto, Some(3), &["playa"]);
+        invalidar_firma_guardada(&db, &foto);
 
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
@@ -1134,6 +1143,7 @@ mod tests {
         let foto = guardar(&tmp.0, "a.png", false, 0.0);
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
         db.set_rating(foto.to_str().unwrap(), Some(4)).unwrap();
+        invalidar_firma_guardada(&db, &foto);
 
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
