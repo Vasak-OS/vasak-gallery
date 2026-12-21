@@ -302,8 +302,8 @@ async function applyShift() {
       @metadata-updated="onMetadataUpdated"
     />
 
-    <!-- Desplazar fechas en lote: el mismo offset con signo a todo lo filtrado,
-         para corregir un desfase del reloj de la cámara. -->
+    <!-- Desplazar fechas en lote: el mismo offset con signo sobre cada foto de la
+         vista filtrada, para corregir un desfase del reloj de la cámara. -->
     <Dialog :open="shiftOpen" @update:open="shiftOpen = $event">
       <DialogContent size="md" :aria-label="t('views.gallery.shift.title')">
         <DialogHeader>
@@ -313,23 +313,26 @@ async function applyShift() {
           <p class="mb-3 text-body-m text-tx-muted">
             {{ t('views.gallery.shift.summary').replace('{0}', String(shiftCount)) }}
           </p>
+          <!-- Cada número lleva su nombre accesible en el propio `NumberField`
+               (`aria-label`); el texto de arriba es la leyenda visible. No se usa
+               `<label>` porque no envuelve un control nativo, sólo el componente. -->
           <div class="flex flex-wrap items-end gap-2">
-            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
               <span>{{ t('views.gallery.shift.days') }}</span>
               <NumberField v-model="shiftDays" class="w-20" :aria-label="t('views.gallery.shift.days')" />
-            </label>
-            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+            </div>
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
               <span>{{ t('views.gallery.shift.hours') }}</span>
               <NumberField v-model="shiftHours" class="w-20" :aria-label="t('views.gallery.shift.hours')" />
-            </label>
-            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+            </div>
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
               <span>{{ t('views.gallery.shift.minutes') }}</span>
               <NumberField v-model="shiftMinutes" class="w-20" :aria-label="t('views.gallery.shift.minutes')" />
-            </label>
-            <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+            </div>
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
               <span>{{ t('views.gallery.shift.seconds') }}</span>
               <NumberField v-model="shiftSeconds" class="w-20" :aria-label="t('views.gallery.shift.seconds')" />
-            </label>
+            </div>
           </div>
           <p class="mt-2 text-label-s text-tx-muted">{{ t('views.gallery.shift.hint') }}</p>
           <Checkbox v-model="shiftWriteXmp" class="mt-3" :label="t('views.gallery.shift.writeXmp')" />

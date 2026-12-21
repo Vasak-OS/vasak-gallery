@@ -780,8 +780,12 @@ const mediaSrc = computed(() =>
                 :label="t('components.lightbox.date.precisionLabel')"
                 @update:model-value="(value) => { if (value) datePrecision = value; }"
               />
+              <!-- Cada número lleva su nombre accesible en el propio `NumberField`
+                   (`aria-label`); el texto de arriba es la leyenda visible. No se
+                   usa `<label>` porque no envuelve un control nativo, sólo el
+                   componente. -->
               <div class="flex flex-wrap items-end gap-2">
-                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                <div class="flex flex-col gap-1 text-label-s text-tx-muted">
                   <span>{{ t('components.lightbox.date.year') }}</span>
                   <NumberField
                     v-model="dateYear"
@@ -790,8 +794,8 @@ const mediaSrc = computed(() =>
                     :max="9999"
                     :aria-label="t('components.lightbox.date.year')"
                   />
-                </label>
-                <label
+                </div>
+                <div
                   v-if="datePrecision !== 'year'"
                   class="flex flex-col gap-1 text-label-s text-tx-muted"
                 >
@@ -803,8 +807,8 @@ const mediaSrc = computed(() =>
                     :max="12"
                     :aria-label="t('components.lightbox.date.month')"
                   />
-                </label>
-                <label
+                </div>
+                <div
                   v-if="datePrecision === 'full'"
                   class="flex flex-col gap-1 text-label-s text-tx-muted"
                 >
@@ -816,10 +820,10 @@ const mediaSrc = computed(() =>
                     :max="31"
                     :aria-label="t('components.lightbox.date.day')"
                   />
-                </label>
+                </div>
               </div>
               <div v-if="datePrecision === 'full'" class="flex flex-wrap items-end gap-2">
-                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                <div class="flex flex-col gap-1 text-label-s text-tx-muted">
                   <span>{{ t('components.lightbox.date.hour') }}</span>
                   <NumberField
                     v-model="dateHour"
@@ -828,8 +832,8 @@ const mediaSrc = computed(() =>
                     :max="23"
                     :aria-label="t('components.lightbox.date.hour')"
                   />
-                </label>
-                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                </div>
+                <div class="flex flex-col gap-1 text-label-s text-tx-muted">
                   <span>{{ t('components.lightbox.date.minute') }}</span>
                   <NumberField
                     v-model="dateMinute"
@@ -838,8 +842,8 @@ const mediaSrc = computed(() =>
                     :max="59"
                     :aria-label="t('components.lightbox.date.minute')"
                   />
-                </label>
-                <label class="flex flex-col gap-1 text-label-s text-tx-muted">
+                </div>
+                <div class="flex flex-col gap-1 text-label-s text-tx-muted">
                   <span>{{ t('components.lightbox.date.second') }}</span>
                   <NumberField
                     v-model="dateSecond"
@@ -848,7 +852,7 @@ const mediaSrc = computed(() =>
                     :max="59"
                     :aria-label="t('components.lightbox.date.second')"
                   />
-                </label>
+                </div>
               </div>
               <Checkbox v-model="writeXmp" :label="t('components.lightbox.date.writeXmp')" />
               <div class="flex items-center justify-end gap-2">
