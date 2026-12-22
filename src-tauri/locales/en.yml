@@ -27,9 +27,26 @@ views:
     duplicates: Duplicates
     map: Map
     tags: Tags
+    albums: Albums
+    select: Select
     tagFilter: Tag
     clearTagFilter: Remove the tag filter
     shiftDates: Shift dates
+    selection:
+      count: '{0} selected'
+      addToAlbum: Add to album
+      cancel: Cancel
+    addToAlbum:
+      title: Add to album
+      summary: '{0} photos will be added to the album you choose.'
+      loadError: 'Could not load the albums: {0}'
+      newLabel: New album name
+      newPlaceholder: New album name
+      create: Create and add
+      none: No albums yet. Create one above.
+      done: Added {0} photos to the album
+      error: 'Could not add to the album: {0}'
+      cancel: Cancel
     shift:
       title: Shift capture dates
       summary: 'The same shift is applied to {0} photos (the ones shown now).'
@@ -96,6 +113,36 @@ views:
     renameError: 'Could not rename the tag: {0}'
     deleteError: 'Could not delete the tag: {0}'
     partialChangeWarning: Some photos may have already changed before the error. The tree was reloaded; check the result and retry if needed.
+  albums:
+    section: Vasak Gallery
+    title: Albums
+    back: Back to the gallery
+    new: New album
+    reload: Refresh
+    loading: Loading the albums…
+    loadError: 'Could not load the albums: {0}'
+    empty: No albums yet
+    pick: Pick an album to see its photos
+    emptyAlbum: This album has no photos yet
+    itemsLoading: Loading the album's photos…
+    itemsError: 'Could not load the album''s photos: {0}'
+    rename: Rename
+    delete: Delete
+    removed: The photo was removed from the album
+    removeError: 'Could not remove from the album: {0}'
+    newTitle: New album
+    nameLabel: Album name
+    namePlaceholder: Album name
+    cancel: Cancel
+    create: Create
+    createError: 'Could not create the album: {0}'
+    renameTitle: Rename album
+    renameConfirm: Rename
+    renameError: 'Could not rename the album: {0}'
+    deleteTitle: Delete album?
+    deleteBody: '“{0}” will be deleted. The photos stay; only the album is undone.'
+    deleteConfirm: Delete
+    deleteError: 'Could not delete the album: {0}'
 
 components:
   contextMenu:
@@ -105,6 +152,7 @@ components:
     copyPath: Copy the path
     showInFiles: Show in the file manager
     setWallpaper: Set as desktop background
+    removeFromAlbum: Remove from album
     reload: Reload
     scan: Look for new photos and videos
     filter: Show
@@ -129,6 +177,7 @@ components:
   mediaCard:
     loadError: Failed to load
     video: Video
+    selected: Selected
   lightbox:
     label: Viewing {0}
     close: Close

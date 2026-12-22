@@ -134,9 +134,28 @@ export async function open(ruta: string) {
 
 export async function writeConfig(_clave: string, _valor: unknown) {}
 
-/** El menú del escritorio: acá sólo importa que no reviente al importarse. */
+/** Cada menú contextual que se pidió abrir: las entradas que se ofrecieron. */
+export const menusMostrados: { id?: string; type?: string; label?: string }[][] = [];
+
+/** Qué entrada «elige» quien usa el menú la próxima vez; `null` es cerrarlo sin elegir. */
+let entradaElegida: string | null = null;
+
+export function elegirEnElMenu(id: string | null) {
+	entradaElegida = id;
+}
+
+/**
+ * El menú del escritorio: anota qué entradas se ofrecieron y devuelve la que la
+ * prueba dijo que se elige. Sin elección, es como cerrarlo sin tocar nada.
+ */
 export function useContextMenu() {
-	return { showMenu: async () => {} };
+	return {
+		showMenu: async () => {},
+		show: async (entradas: { id?: string; type?: string; label?: string }[]) => {
+			menusMostrados.push(entradas);
+			return entradaElegida === null ? null : { id: entradaElegida };
+		},
+	};
 }
 
 /** Los oyentes registrados por evento, para poder dispararlos desde una prueba. */
@@ -189,4 +208,6 @@ export function olvidarTodo() {
 	traducciones.clear();
 	listeners.clear();
 	themeIcons.clear();
+	menusMostrados.length = 0;
+	entradaElegida = null;
 }

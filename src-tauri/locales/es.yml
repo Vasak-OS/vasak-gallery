@@ -27,9 +27,26 @@ views:
     duplicates: Duplicados
     map: Mapa
     tags: Etiquetas
+    albums: Álbumes
+    select: Seleccionar
     tagFilter: Etiqueta
     clearTagFilter: Quitar el filtro de etiqueta
     shiftDates: Desplazar fechas
+    selection:
+      count: '{0} seleccionadas'
+      addToAlbum: Agregar al álbum
+      cancel: Cancelar
+    addToAlbum:
+      title: Agregar al álbum
+      summary: 'Se agregan {0} fotos al álbum que elijas.'
+      loadError: 'No se pudieron cargar los álbumes: {0}'
+      newLabel: Nombre del álbum nuevo
+      newPlaceholder: Nombre del álbum nuevo
+      create: Crear y agregar
+      none: Todavía no hay álbumes. Creá uno acá arriba.
+      done: Se agregaron {0} fotos al álbum
+      error: 'No se pudieron agregar al álbum: {0}'
+      cancel: Cancelar
     shift:
       title: Desplazar fechas de captura
       summary: 'Se le aplica el mismo corrimiento a {0} fotos (las que se ven ahora).'
@@ -96,6 +113,36 @@ views:
     renameError: 'No se pudo renombrar la etiqueta: {0}'
     deleteError: 'No se pudo borrar la etiqueta: {0}'
     partialChangeWarning: Algunas fotos ya podrían haber cambiado antes del error. Se recargó el árbol; revisá el resultado y reintentá si hace falta.
+  albums:
+    section: Vasak Gallery
+    title: Álbumes
+    back: Volver a la galería
+    new: Nuevo álbum
+    reload: Actualizar
+    loading: Cargando los álbumes…
+    loadError: 'No se pudieron cargar los álbumes: {0}'
+    empty: Todavía no hay álbumes
+    pick: Elegí un álbum para ver sus fotos
+    emptyAlbum: Este álbum todavía no tiene fotos
+    itemsLoading: Cargando las fotos del álbum…
+    itemsError: 'No se pudieron cargar las fotos del álbum: {0}'
+    rename: Renombrar
+    delete: Borrar
+    removed: La foto se quitó del álbum
+    removeError: 'No se pudo quitar del álbum: {0}'
+    newTitle: Nuevo álbum
+    nameLabel: Nombre del álbum
+    namePlaceholder: Nombre del álbum
+    cancel: Cancelar
+    create: Crear
+    createError: 'No se pudo crear el álbum: {0}'
+    renameTitle: Renombrar el álbum
+    renameConfirm: Renombrar
+    renameError: 'No se pudo renombrar el álbum: {0}'
+    deleteTitle: ¿Borrar el álbum?
+    deleteBody: '«{0}» se borra. Las fotos quedan; sólo se deshace el álbum.'
+    deleteConfirm: Borrar
+    deleteError: 'No se pudo borrar el álbum: {0}'
 
 components:
   contextMenu:
@@ -105,6 +152,7 @@ components:
     copyPath: Copiar la ruta
     showInFiles: Mostrar en el gestor de archivos
     setWallpaper: Poner como fondo de escritorio
+    removeFromAlbum: Quitar del álbum
     reload: Recargar
     scan: Buscar fotos y videos nuevos
     filter: Mostrar
@@ -129,6 +177,7 @@ components:
   mediaCard:
     loadError: Error al cargar
     video: Video
+    selected: Seleccionada
   lightbox:
     label: Viendo {0}
     close: Cerrar

@@ -27,6 +27,11 @@ export const router = createRouter({
 					name: 'tags',
 					component: () => import('@/views/TagManagerView.vue'),
 				},
+				{
+					path: 'albums',
+					name: 'albums',
+					component: () => import('@/views/AlbumsView.vue'),
+				},
 			],
 		},
 		{

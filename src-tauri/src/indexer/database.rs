@@ -95,6 +95,12 @@ fn escape_like(value: &str) -> String {
 const MEDIA_COLUMNS: &str =
     "id, original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision";
 
+/// Las mismas columnas que `MEDIA_COLUMNS`, en el mismo orden, pero calificadas
+/// con el alias `m` de `media_items`: las usa el `JOIN` que trae los ítems de un
+/// álbum, donde un `id` suelto sería ambiguo con `album_items`.
+const MEDIA_COLUMNS_M: &str =
+    "m.id, m.original_path, m.thumbnail_path, m.media_type, m.created_at, m.file_size, m.rating, m.tags, m.date_precision";
+
 fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
     // `rating` se guarda como INTEGER: se lee tolerante y sólo se acepta 0–5.
     let rating: Option<i64> = row.get(6)?;
@@ -129,6 +135,16 @@ pub struct GeolocatedItem {
     pub item: MediaItem,
     pub lat: f64,
     pub lon: f64,
+}
+
+/// Un álbum —una colección manual de fotos y videos— tal como lo ve la interfaz:
+/// su `id`, su `name` y cuántos ítems tiene (`item_count`), para pintar la lista
+/// de álbumes sin una segunda consulta por cada uno.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Album {
+    pub id: i64,
+    pub name: String,
+    pub item_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,7 +205,14 @@ impl Database {
     }
 
     fn from_connection(conn: Connection) -> SqliteResult<Self> {
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // `foreign_keys = ON` no persiste entre conexiones (SQLite lo arranca
+        // apagado): se fija acá, al abrir, para que el `ON DELETE CASCADE` de la
+        // membresía de álbumes se dispare de verdad —borrar una foto limpia sus
+        // membresías, borrar un álbum se lleva las suyas— en vez de dejar filas
+        // huérfanas que apuntan a un id que ya no está.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        )?;
 
         // `ulower`: minúsculas con reglas Unicode (las de Rust), que el `lower`
         // de SQLite sin ICU no hace —sólo ASCII—. Sin esto, una búsqueda por
@@ -228,7 +251,41 @@ impl Database {
         // Migración idempotente de las columnas del sidecar XMP, para que una
         // base vieja ya poblada se siga abriendo sin perder sus filas.
         Self::ensure_metadata_columns(&conn)?;
+        // Las tablas de álbumes (colecciones manuales). `IF NOT EXISTS` es la
+        // migración: una base vieja las gana al abrirse, sin tocar `media_items`.
+        Self::init_album_tables(&conn)?;
         Ok(())
+    }
+
+    /// Crea las tablas de álbumes si faltan. Un **álbum** es una colección manual
+    /// con nombre; `album_items` es la unión muchos-a-muchos con `media_items`,
+    /// así una foto puede estar en varios álbumes y un álbum juntar fotos de
+    /// cualquier carpeta. La clave primaria compuesta `(album_id, media_id)` hace
+    /// que agregar dos veces la misma foto no la duplique. Los dos `ON DELETE
+    /// CASCADE` cierran las dos puntas: borrar un álbum se lleva sus membresías
+    /// (las fotos quedan), y borrar una foto del índice limpia las suyas (los
+    /// álbumes quedan). `position` ordena los ítems dentro del álbum en el orden
+    /// en que se agregaron.
+    fn init_album_tables(conn: &Connection) -> SqliteResult<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS albums (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS album_items (
+                album_id INTEGER NOT NULL,
+                media_id INTEGER NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (album_id, media_id),
+                FOREIGN KEY (album_id) REFERENCES albums(id) ON DELETE CASCADE,
+                FOREIGN KEY (media_id) REFERENCES media_items(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_album_items_media ON album_items(media_id);",
+        )
     }
 
     /// Agrega `rating`, `tags` y `phash` si todavía no están. SQLite no tiene
@@ -853,6 +910,144 @@ impl Database {
     pub fn count(&self) -> SqliteResult<i64> {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT COUNT(*) FROM media_items", [], |row| row.get(0))
+    }
+
+    // ─── Álbumes ─────────────────────────────────────────────────────────────
+    // Colecciones manuales de fotos y videos, independientes de las carpetas del
+    // disco. El nombre llega ya normalizado desde el comando (recortado y no
+    // vacío); acá sólo se guarda y se consulta.
+
+    /// Crea un álbum vacío y devuelve su `id`. No exige que el nombre sea único:
+    /// dos álbumes distintos pueden llamarse igual (los distingue el `id`), como
+    /// en las carpetas de fotos del teléfono.
+    pub fn create_album(&self, name: &str) -> SqliteResult<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT INTO albums (name) VALUES (?1)", params![name])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Renombra un álbum. Devuelve cuántas filas cambió: `0` si no hay un álbum
+    /// con ese `id` (el comando lo traduce a «álbum no encontrado»).
+    pub fn rename_album(&self, id: i64, name: &str) -> SqliteResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE albums SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )
+    }
+
+    /// Borra un álbum. El `ON DELETE CASCADE` de `album_items` se lleva sus
+    /// membresías; las fotos no se tocan. Devuelve cuántos álbumes borró (`0` si
+    /// el `id` no existía: borrar algo que ya no está no es un error).
+    pub fn delete_album(&self, id: i64) -> SqliteResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM albums WHERE id = ?1", params![id])
+    }
+
+    /// Todos los álbumes con su conteo de ítems, ordenados por nombre sin mirar
+    /// mayúsculas (con `ulower`, que baja a minúsculas pero no pliega acentos:
+    /// «Álbum» ordena por su `á`, no junto a «a») y después por `id` para un orden
+    /// estable entre homónimos. El `LEFT JOIN` cuenta `0` en un álbum vacío en
+    /// lugar de dejarlo afuera.
+    pub fn list_albums(&self) -> SqliteResult<Vec<Album>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.name, COUNT(ai.media_id) \
+             FROM albums a LEFT JOIN album_items ai ON ai.album_id = a.id \
+             GROUP BY a.id, a.name \
+             ORDER BY ulower(a.name), a.id",
+        )?;
+        let albums = stmt
+            .query_map([], |row| {
+                Ok(Album {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    item_count: row.get(2)?,
+                })
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(albums)
+    }
+
+    /// ¿Existe un álbum con ese `id`? Lo usa el comando de agregar para rechazar
+    /// con un error claro, en vez de dejar que `INSERT OR IGNORE` se trague la
+    /// violación de clave foránea y devuelva «agregué cero» sin decir por qué.
+    pub fn album_exists(&self, id: i64) -> SqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM albums WHERE id = ?1",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|found| found.is_some())
+    }
+
+    /// Agrega ítems a un álbum, idempotente: la clave primaria compuesta descarta
+    /// los que ya estaban (`INSERT OR IGNORE`), así reagregar una selección que ya
+    /// contiene miembros no los duplica ni falla. Un `media_id` que no está en el
+    /// índice lo descarta la clave foránea (también con `OR IGNORE`). Devuelve
+    /// cuántos miembros nuevos entraron de verdad. Los nuevos se numeran a
+    /// continuación del último `position` del álbum, para conservar el orden en
+    /// que se fueron agregando.
+    pub fn add_items_to_album(&self, album_id: i64, media_ids: &[i64]) -> SqliteResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut next_position: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM album_items WHERE album_id = ?1",
+            params![album_id],
+            |row| row.get(0),
+        )?;
+        let mut added = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO album_items (album_id, media_id, position) \
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for &media_id in media_ids {
+                next_position += 1;
+                added += stmt.execute(params![album_id, media_id, next_position])?;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Quita ítems de un álbum (sólo la membresía; las fotos quedan). Devuelve
+    /// cuántos se quitaron; los que no estaban no suman.
+    pub fn remove_items_from_album(&self, album_id: i64, media_ids: &[i64]) -> SqliteResult<usize> {
+        if media_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut removed = 0;
+        {
+            let mut stmt =
+                tx.prepare("DELETE FROM album_items WHERE album_id = ?1 AND media_id = ?2")?;
+            for &media_id in media_ids {
+                removed += stmt.execute(params![album_id, media_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Los ítems de un álbum, en el orden en que se agregaron (`position`, con el
+    /// `media_id` como desempate estable). Devuelve `MediaItem` completos, para
+    /// que la vista del álbum los dibuje y los abra como cualquier otra foto.
+    pub fn album_items(&self, album_id: i64) -> SqliteResult<Vec<MediaItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEDIA_COLUMNS_M} FROM album_items ai \
+             JOIN media_items m ON m.id = ai.media_id \
+             WHERE ai.album_id = ?1 \
+             ORDER BY ai.position, ai.media_id"
+        ))?;
+        let items = stmt
+            .query_map(params![album_id], row_to_item)?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(items)
     }
 
     pub fn clear_all(&self) -> SqliteResult<()> {
@@ -2684,5 +2879,268 @@ mod tests {
         con_json_de_etiquetas(&db, "/otra.jpg", r#"["viajes | japón"]"#);
 
         assert_eq!(por_etiqueta(&db, "viaje"), vec!["/vieja.jpg"]);
+    }
+
+    // ─── Álbumes ─────────────────────────────────────────────────────────────
+
+    /// Indexa una foto y devuelve su id.
+    fn indexar(db: &Database, path: &str) -> i64 {
+        db.insert_or_update_media(&item(path, "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        db.get_by_path(path).unwrap().unwrap().id
+    }
+
+    fn rutas_del_album(db: &Database, album: i64) -> Vec<String> {
+        db.album_items(album)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.original_path)
+            .collect()
+    }
+
+    #[test]
+    fn un_album_nuevo_aparece_vacio_en_la_lista() {
+        let db = Database::in_memory().unwrap();
+        let id = db.create_album("Viaje").unwrap();
+
+        let albums = db.list_albums().unwrap();
+
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].id, id);
+        assert_eq!(albums[0].name, "Viaje");
+        assert_eq!(albums[0].item_count, 0);
+        assert!(db.album_items(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn los_items_de_un_album_salen_en_el_orden_en_que_se_agregaron() {
+        let db = Database::in_memory().unwrap();
+        let a = indexar(&db, "/z.jpg");
+        let b = indexar(&db, "/a.jpg");
+        let c = indexar(&db, "/m.jpg");
+        let album = db.create_album("Orden").unwrap();
+
+        // Se agregan en un orden que no es el del id ni el alfabético.
+        assert_eq!(db.add_items_to_album(album, &[c, a]).unwrap(), 2);
+        assert_eq!(db.add_items_to_album(album, &[b]).unwrap(), 1);
+
+        assert_eq!(
+            rutas_del_album(&db, album),
+            vec!["/m.jpg", "/z.jpg", "/a.jpg"]
+        );
+    }
+
+    #[test]
+    fn reagregar_los_mismos_items_no_duplica_ni_cuenta_nuevos() {
+        let db = Database::in_memory().unwrap();
+        let a = indexar(&db, "/a.jpg");
+        let b = indexar(&db, "/b.jpg");
+        let album = db.create_album("Repetidas").unwrap();
+        db.add_items_to_album(album, &[a, b]).unwrap();
+
+        let nuevos = db.add_items_to_album(album, &[a, b]).unwrap();
+
+        assert_eq!(nuevos, 0);
+        assert_eq!(db.album_items(album).unwrap().len(), 2);
+        assert_eq!(db.list_albums().unwrap()[0].item_count, 2);
+    }
+
+    #[test]
+    fn al_reagregar_una_mezcla_solo_cuentan_los_nuevos() {
+        let db = Database::in_memory().unwrap();
+        let a = indexar(&db, "/a.jpg");
+        let b = indexar(&db, "/b.jpg");
+        let album = db.create_album("Mezcla").unwrap();
+        db.add_items_to_album(album, &[a]).unwrap();
+
+        assert_eq!(db.add_items_to_album(album, &[a, b]).unwrap(), 1);
+        assert_eq!(rutas_del_album(&db, album), vec!["/a.jpg", "/b.jpg"]);
+    }
+
+    #[test]
+    fn una_foto_puede_estar_en_varios_albumes() {
+        let db = Database::in_memory().unwrap();
+        let foto = indexar(&db, "/compartida.jpg");
+        let uno = db.create_album("Uno").unwrap();
+        let dos = db.create_album("Dos").unwrap();
+
+        db.add_items_to_album(uno, &[foto]).unwrap();
+        db.add_items_to_album(dos, &[foto]).unwrap();
+
+        assert_eq!(rutas_del_album(&db, uno), vec!["/compartida.jpg"]);
+        assert_eq!(rutas_del_album(&db, dos), vec!["/compartida.jpg"]);
+    }
+
+    #[test]
+    fn quitar_la_membresia_no_borra_la_foto_del_indice() {
+        let db = Database::in_memory().unwrap();
+        let a = indexar(&db, "/a.jpg");
+        let b = indexar(&db, "/b.jpg");
+        let album = db.create_album("Quitar").unwrap();
+        db.add_items_to_album(album, &[a, b]).unwrap();
+
+        let quitados = db.remove_items_from_album(album, &[a]).unwrap();
+
+        assert_eq!(quitados, 1);
+        assert_eq!(rutas_del_album(&db, album), vec!["/b.jpg"]);
+        assert!(db.get_by_path("/a.jpg").unwrap().is_some());
+        assert_eq!(db.list_albums().unwrap()[0].item_count, 1);
+    }
+
+    #[test]
+    fn quitar_lo_que_no_estaba_no_suma() {
+        let db = Database::in_memory().unwrap();
+        let a = indexar(&db, "/a.jpg");
+        let b = indexar(&db, "/b.jpg");
+        let album = db.create_album("Nada").unwrap();
+        db.add_items_to_album(album, &[a]).unwrap();
+
+        assert_eq!(db.remove_items_from_album(album, &[b]).unwrap(), 0);
+        assert_eq!(db.remove_items_from_album(album, &[]).unwrap(), 0);
+        assert_eq!(rutas_del_album(&db, album), vec!["/a.jpg"]);
+    }
+
+    #[test]
+    fn borrar_un_album_deja_las_fotos_y_no_toca_a_los_otros() {
+        let db = Database::in_memory().unwrap();
+        let compartida = indexar(&db, "/compartida.jpg");
+        let propia = indexar(&db, "/propia.jpg");
+        let borrado = db.create_album("Borrado").unwrap();
+        let otro = db.create_album("Otro").unwrap();
+        db.add_items_to_album(borrado, &[compartida, propia])
+            .unwrap();
+        db.add_items_to_album(otro, &[compartida]).unwrap();
+
+        assert_eq!(db.delete_album(borrado).unwrap(), 1);
+
+        let nombres: Vec<String> = db
+            .list_albums()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(nombres, vec!["Otro"]);
+        assert!(db.get_by_path("/compartida.jpg").unwrap().is_some());
+        assert!(db.get_by_path("/propia.jpg").unwrap().is_some());
+        // Su membresía se fue; la del otro álbum sigue.
+        assert!(db.album_items(borrado).unwrap().is_empty());
+        assert_eq!(rutas_del_album(&db, otro), vec!["/compartida.jpg"]);
+        assert_eq!(db.list_albums().unwrap()[0].item_count, 1);
+    }
+
+    #[test]
+    fn borrar_un_album_que_no_existe_cambia_cero_filas() {
+        let db = Database::in_memory().unwrap();
+        assert_eq!(db.delete_album(999).unwrap(), 0);
+    }
+
+    #[test]
+    fn borrar_la_foto_del_indice_la_saca_de_todos_los_albumes() {
+        let db = Database::in_memory().unwrap();
+        let se_va = indexar(&db, "/se-va.jpg");
+        let queda = indexar(&db, "/queda.jpg");
+        let uno = db.create_album("Uno").unwrap();
+        let dos = db.create_album("Dos").unwrap();
+        db.add_items_to_album(uno, &[se_va, queda]).unwrap();
+        db.add_items_to_album(dos, &[se_va]).unwrap();
+
+        db.remove_by_path("/se-va.jpg").unwrap();
+
+        assert_eq!(rutas_del_album(&db, uno), vec!["/queda.jpg"]);
+        assert!(db.album_items(dos).unwrap().is_empty());
+        let conteos: Vec<(String, i64)> = db
+            .list_albums()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.name, a.item_count))
+            .collect();
+        assert_eq!(
+            conteos,
+            vec![("Dos".to_string(), 0), ("Uno".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn la_lista_ordena_sin_mirar_mayusculas_y_cuenta_bien() {
+        let db = Database::in_memory().unwrap();
+        let a = indexar(&db, "/a.jpg");
+        let b = indexar(&db, "/b.jpg");
+        let c = indexar(&db, "/c.jpg");
+        let zeta = db.create_album("zeta").unwrap();
+        let alfa = db.create_album("Alfa").unwrap();
+        let beta = db.create_album("beta").unwrap();
+        let vacio = db.create_album("Cero").unwrap();
+        db.add_items_to_album(alfa, &[a, b, c]).unwrap();
+        db.add_items_to_album(beta, &[a]).unwrap();
+        let _ = (zeta, vacio);
+
+        let lista: Vec<(String, i64)> = db
+            .list_albums()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.name, a.item_count))
+            .collect();
+
+        assert_eq!(
+            lista,
+            vec![
+                ("Alfa".to_string(), 3),
+                ("beta".to_string(), 1),
+                ("Cero".to_string(), 0),
+                ("zeta".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn dos_albumes_con_el_mismo_nombre_se_ordenan_por_id() {
+        let db = Database::in_memory().unwrap();
+        let primero = db.create_album("Igual").unwrap();
+        let segundo = db.create_album("igual").unwrap();
+
+        let ids: Vec<i64> = db
+            .list_albums()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+
+        assert_eq!(ids, vec![primero, segundo]);
+    }
+
+    #[test]
+    fn renombrar_cambia_el_nombre_y_avisa_si_no_existe() {
+        let db = Database::in_memory().unwrap();
+        let id = db.create_album("Viejo").unwrap();
+
+        assert_eq!(db.rename_album(id, "Nuevo").unwrap(), 1);
+        assert_eq!(db.list_albums().unwrap()[0].name, "Nuevo");
+        assert_eq!(db.rename_album(999, "X").unwrap(), 0);
+    }
+
+    #[test]
+    fn album_exists_distingue_el_que_hay_del_que_no() {
+        let db = Database::in_memory().unwrap();
+        let id = db.create_album("Hay").unwrap();
+
+        assert!(db.album_exists(id).unwrap());
+        assert!(!db.album_exists(id + 100).unwrap());
+        db.delete_album(id).unwrap();
+        assert!(!db.album_exists(id).unwrap());
+    }
+
+    #[test]
+    fn crear_las_tablas_de_albumes_dos_veces_no_pierde_datos() {
+        let db = Database::in_memory().unwrap();
+        let foto = indexar(&db, "/a.jpg");
+        let album = db.create_album("Persistente").unwrap();
+        db.add_items_to_album(album, &[foto]).unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            Database::init_album_tables(&conn).unwrap();
+        }
+
+        assert_eq!(rutas_del_album(&db, album), vec!["/a.jpg"]);
     }
 }

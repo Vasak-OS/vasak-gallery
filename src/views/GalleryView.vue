@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
+	AlertMessage,
 	Checkbox,
 	Chip,
 	Dialog,
@@ -11,19 +12,22 @@ import {
 	DialogFooter,
 	DialogHeader,
 	DialogTitle,
+	EmptyState,
 	NumberField,
 	PageHeader,
 	SearchField,
 	SelectField,
+	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
+import { normalizeAlbumName, useAlbums } from '@/composables/useAlbums';
 import { offsetToSeconds, useCaptureDate } from '@/composables/useCaptureDate';
 import { useNotification } from '@/composables/useNotification';
-import type { LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
+import type { Album, LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 
 const { t } = useI18n();
 const router = useRouter();
@@ -242,6 +246,81 @@ async function applyShift() {
 		shifting.value = false;
 	}
 }
+
+// ─── Selección y «agregar al álbum» ──────────────────────────────────────────
+// El modo selección vive en la grilla (marca fotos en vez de abrir el visor);
+// acá se enciende, se muestra la barra con el conteo y se vuelca la selección a
+// un álbum. Los estados se leen de la grilla por `defineExpose`, igual que
+// `isLoading`.
+const { listAlbums, createAlbum, addToAlbum } = useAlbums();
+
+const selecting = computed(() => Boolean(gridRef.value?.selectionMode));
+const selectionCount = computed(() => gridRef.value?.selectionCount ?? 0);
+
+function toggleSelecting() {
+	if (selecting.value) gridRef.value?.exitSelection();
+	else gridRef.value?.enterSelection();
+}
+
+const addOpen = ref(false);
+const albumsForAdd = ref<Album[]>([]);
+const albumsLoadError = ref('');
+const newAlbumName = ref('');
+const adding = ref(false);
+const canCreateAlbum = computed(
+	() => normalizeAlbumName(newAlbumName.value) !== '' && !adding.value
+);
+
+async function openAddToAlbum() {
+	if (selectionCount.value === 0) return;
+	newAlbumName.value = '';
+	albumsLoadError.value = '';
+	addOpen.value = true;
+	try {
+		albumsForAdd.value = await listAlbums();
+	} catch (e) {
+		albumsForAdd.value = [];
+		albumsLoadError.value = t('views.gallery.addToAlbum.loadError').replace('{0}', () => String(e));
+	}
+}
+
+/** Vuelca la selección actual a `albumId`, avisa cuántas entraron y cierra. */
+async function addSelectionTo(albumId: number) {
+	const ids = (gridRef.value?.selectedItems() ?? []).map((item: MediaItem) => item.id);
+	if (ids.length === 0 || adding.value) return;
+	adding.value = true;
+	try {
+		const added = await addToAlbum(albumId, ids);
+		addOpen.value = false;
+		gridRef.value?.exitSelection();
+		notify(t('views.gallery.addToAlbum.done').replace('{0}', String(added)));
+	} catch (e) {
+		notify(
+			t('views.gallery.addToAlbum.error').replace('{0}', () => String(e)),
+			'error'
+		);
+	} finally {
+		adding.value = false;
+	}
+}
+
+/** Crea un álbum nuevo con el nombre escrito y le vuelca la selección. */
+async function createAlbumAndAdd() {
+	if (!canCreateAlbum.value) return;
+	adding.value = true;
+	try {
+		const album = await createAlbum(newAlbumName.value);
+		// `addSelectionTo` toma su propio `adding`; se libera antes para no trabarlo.
+		adding.value = false;
+		await addSelectionTo(album.id);
+	} catch (e) {
+		adding.value = false;
+		notify(
+			t('views.gallery.addToAlbum.error').replace('{0}', () => String(e)),
+			'error'
+		);
+	}
+}
 </script>
 
 <template>
@@ -267,6 +346,8 @@ async function applyShift() {
         <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
         <ActionButton variant="secondary" icon="mark-location" :label="t('views.gallery.map')" @click="router.push({ name: 'map' })" />
         <ActionButton variant="secondary" icon="tag" :label="t('views.gallery.tags')" @click="router.push({ name: 'tags' })" />
+        <ActionButton variant="secondary" icon="folder" :label="t('views.gallery.albums')" @click="router.push({ name: 'albums' })" />
+        <ActionButton variant="secondary" icon="object-select" :label="t('views.gallery.select')" :pressed="selecting" @click="toggleSelecting" />
         <ActionButton
           class="@min-[30rem]/window:hidden"
           variant="secondary"
@@ -330,6 +411,30 @@ async function applyShift() {
         interactive
         :title="t('views.gallery.clearTagFilter')"
         @click="clearTag"
+      />
+    </div>
+
+    <!-- Barra de selección: aparece en modo selección, con el conteo y la acción
+         de volcar lo elegido a un álbum. -->
+    <div
+      v-if="selecting"
+      class="flex shrink-0 flex-wrap items-center gap-2 border-t border-ui-line px-4 py-2"
+    >
+      <span class="text-label-m text-tx-muted">
+        {{ t('views.gallery.selection.count').replace('{0}', String(selectionCount)) }}
+      </span>
+      <div class="flex-1"></div>
+      <ActionButton
+        variant="primary"
+        icon="list-add"
+        :label="t('views.gallery.selection.addToAlbum')"
+        :disabled="selectionCount === 0"
+        @click="openAddToAlbum"
+      />
+      <ActionButton
+        variant="ghost"
+        :label="t('views.gallery.selection.cancel')"
+        @click="toggleSelecting"
       />
     </div>
 
@@ -421,6 +526,59 @@ async function applyShift() {
             :disabled="!canApplyShift || shifting"
             @click="applyShift"
           />
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <!-- Agregar la selección a un álbum: elegir uno de la lista o crear uno nuevo
+         con el nombre escrito. -->
+    <Dialog :open="addOpen" @update:open="(open) => { if (!open) addOpen = false; }">
+      <DialogContent size="md" :aria-label="t('views.gallery.addToAlbum.title')">
+        <DialogHeader>
+          <DialogTitle>{{ t('views.gallery.addToAlbum.title') }}</DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <p class="mb-3 text-body-m text-tx-muted">
+            {{ t('views.gallery.addToAlbum.summary').replace('{0}', String(selectionCount)) }}
+          </p>
+          <div class="mb-3 flex items-end gap-2">
+            <TextInput
+              v-model="newAlbumName"
+              class="min-w-0 flex-1"
+              :aria-label="t('views.gallery.addToAlbum.newLabel')"
+              :placeholder="t('views.gallery.addToAlbum.newPlaceholder')"
+              @keydown.enter.prevent="createAlbumAndAdd"
+            />
+            <ActionButton
+              variant="secondary"
+              icon="folder-new"
+              :label="t('views.gallery.addToAlbum.create')"
+              :disabled="!canCreateAlbum"
+              @click="createAlbumAndAdd"
+            />
+          </div>
+          <AlertMessage v-if="albumsLoadError" tone="error" icon="dialog-error">{{ albumsLoadError }}</AlertMessage>
+          <EmptyState
+            v-else-if="albumsForAdd.length === 0"
+            icon="folder"
+            :title="t('views.gallery.addToAlbum.none')"
+          />
+          <ul v-else class="max-h-64 space-y-1 overflow-y-auto">
+            <li v-for="album in albumsForAdd" :key="album.id">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded-corner-m px-3 py-2 text-left text-tx-main transition-colors duration-150 hover:bg-ui-hover"
+                :disabled="adding"
+                @click="addSelectionTo(album.id)"
+              >
+                <span class="min-w-0 truncate text-body-m">{{ album.name }}</span>
+                <Chip :label="String(album.item_count)" />
+              </button>
+            </li>
+          </ul>
+        </DialogBody>
+        <DialogFooter>
+          <ActionButton variant="ghost" :label="t('views.gallery.addToAlbum.cancel')" @click="addOpen = false" />
         </DialogFooter>
       </DialogContent>
     </Dialog>
