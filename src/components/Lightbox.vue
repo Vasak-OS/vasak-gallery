@@ -54,6 +54,19 @@ import {
 	useMediaMetadata,
 } from '@/composables/useMediaMetadata';
 import { useMonthLabels } from '@/composables/useMonthLabels';
+import { usePhotoMetadata } from '@/composables/usePhotoMetadata';
+import {
+	cameraLabel,
+	formatAperture,
+	formatCoordinate,
+	formatDimensions,
+	formatExposureTime,
+	formatFileSize,
+	formatFocalLength,
+	formatIso,
+	openStreetMapUrl,
+	type PhotoMetadata,
+} from '@/tools/exif-format';
 import { fullViewPath } from '@/tools/image-formats';
 import type { DatePrecision, LightboxProps, MediaItem } from '@/types/gallery';
 
@@ -478,6 +491,106 @@ async function submitCaptureDate() {
 	if (isSamePhoto(props.currentItem, target)) editingDate.value = false;
 }
 
+// ─── Panel de información / EXIF (solo imágenes) ────────────────────────────────
+// Los datos de la foto —cámara, exposición, dimensiones, tamaño y ubicación— que
+// el panel muestra al desplegarlo. Se piden al backend recién al abrirlo: leen el
+// archivo, no el índice, y la ubicación GPS no se consulta —ni se abre ningún
+// mapa— hasta que la persona lo pide. Nada de red automática al abrir el visor.
+
+const { loadMetadata } = usePhotoMetadata();
+
+const showInfo = ref(false);
+const photoMeta = ref<PhotoMetadata | null>(null);
+const loadingInfo = ref(false);
+
+/** Pide los metadatos de la foto actual; descarta la respuesta si ya se cambió. */
+async function fetchInfo() {
+	const target = props.currentItem;
+	if (target?.media_type !== 'image') {
+		photoMeta.value = null;
+		return;
+	}
+	loadingInfo.value = true;
+	try {
+		const meta = await loadMetadata(target.original_path);
+		if (isSamePhoto(props.currentItem, target)) photoMeta.value = meta;
+	} finally {
+		if (isSamePhoto(props.currentItem, target)) loadingInfo.value = false;
+	}
+}
+
+function toggleInfo() {
+	showInfo.value = !showInfo.value;
+	if (showInfo.value && !photoMeta.value) void fetchInfo();
+}
+
+/** Marca y modelo en una línea, sin el dato si la foto no lo trae. */
+const cameraText = computed(() =>
+	photoMeta.value ? cameraLabel(photoMeta.value.cameraMake, photoMeta.value.cameraModel) : null
+);
+
+/** Exposición, apertura, ISO y distancia focal, unidos con «·», sólo los que hay. */
+const exposureText = computed(() => {
+	const m = photoMeta.value;
+	if (!m) return '';
+	return [
+		formatExposureTime(m.exposureTime),
+		formatAperture(m.fNumber),
+		formatIso(m.iso),
+		formatFocalLength(m.focalLength),
+	]
+		.filter(Boolean)
+		.join(' · ');
+});
+
+const dimensionsText = computed(() =>
+	photoMeta.value ? formatDimensions(photoMeta.value.width, photoMeta.value.height) : null
+);
+
+const sizeText = computed(() =>
+	photoMeta.value ? formatFileSize(photoMeta.value.fileSize) : null
+);
+
+const latitudeText = computed(() => {
+	const c = photoMeta.value?.coordinates;
+	if (!c) return '';
+	return formatCoordinate(
+		c.lat,
+		t('components.lightbox.info.north'),
+		t('components.lightbox.info.south')
+	);
+});
+
+const longitudeText = computed(() => {
+	const c = photoMeta.value?.coordinates;
+	if (!c) return '';
+	return formatCoordinate(
+		c.lon,
+		t('components.lightbox.info.east'),
+		t('components.lightbox.info.west')
+	);
+});
+
+/** Si el EXIF trajo algo de cámara/exposición; si no, el panel lo dice. */
+const hasCameraInfo = computed(
+	() => !!(cameraText.value || photoMeta.value?.lens || exposureText.value)
+);
+
+/**
+ * Abre la ubicación de la foto en OpenStreetMap, en el navegador del sistema.
+ * Es la única salida a la red con la ubicación, y sólo cuando la persona la
+ * activa: el visor nunca carga un mapa ni teselas por su cuenta (privacidad).
+ */
+async function openInMap() {
+	const c = photoMeta.value?.coordinates;
+	if (!c) return;
+	try {
+		await shellOpen(openStreetMapUrl(c.lat, c.lon));
+	} catch (err) {
+		console.error('No se pudo abrir el mapa:', err);
+	}
+}
+
 // ─── Keyboard & lifecycle ─────────────────────────────────────────────────────
 
 function isEditableTarget(target: EventTarget | null) {
@@ -549,6 +662,12 @@ watch(
 			item?.created_at !== previous?.created_at ||
 			(item?.date_precision ?? null) !== (previous?.date_precision ?? null);
 		if (!isSamePhoto(item, previous) || dateChanged) syncCaptureDate();
+		// Los metadatos del panel son por foto: se descartan al cambiar y, si el
+		// panel está abierto, se vuelven a pedir para la nueva.
+		if (!isSamePhoto(item, previous)) {
+			photoMeta.value = null;
+			if (showInfo.value) void fetchInfo();
+		}
 		resetZoom();
 		isPlaying.value = false;
 		currentTime.value = 0;
@@ -738,7 +857,7 @@ const mediaSrc = computed(() =>
              controles. La estrella llena toma el acento del sistema. -->
         <div
           v-if="currentItem.media_type === 'image'"
-          class="absolute bottom-4 left-4 z-10 flex min-w-0 max-w-sm flex-col gap-2 rounded-corner-m border border-ui-line bg-ui-overlay p-2 shadow-surface-s"
+          class="absolute bottom-4 left-4 z-10 flex max-h-[80vh] min-w-0 max-w-sm flex-col gap-2 overflow-y-auto rounded-corner-m border border-ui-line bg-ui-overlay p-2 shadow-surface-s"
           data-metadata-panel
         >
           <div class="flex items-center gap-1" role="group" :aria-label="t('components.lightbox.rating')">
@@ -891,6 +1010,69 @@ const mediaSrc = computed(() =>
                 />
               </div>
             </template>
+          </div>
+
+          <!-- ── Información / EXIF ──
+               Desplegable: los datos de la foto —cámara, exposición,
+               dimensiones, tamaño y ubicación— se piden al backend recién al
+               abrirlo, no al abrir el visor. La ubicación muestra las
+               coordenadas y un enlace que la persona activa; el visor nunca
+               carga un mapa ni sale a la red por su cuenta (privacidad). -->
+          <div class="flex flex-col gap-2 border-t border-ui-line pt-2" data-info-panel>
+            <ActionButton
+              variant="ghost"
+              size="sm"
+              icon="dialog-information"
+              :label="t('components.lightbox.info.toggle')"
+              :aria-expanded="showInfo"
+              @click="toggleInfo"
+            />
+
+            <dl v-if="showInfo" class="m-0 flex flex-col gap-1 text-label-s">
+              <div v-if="cameraText" class="flex min-w-0 flex-col">
+                <dt class="text-tx-muted">{{ t('components.lightbox.info.camera') }}</dt>
+                <dd class="m-0 min-w-0 break-words text-tx-main">{{ cameraText }}</dd>
+              </div>
+              <div v-if="photoMeta?.lens" class="flex min-w-0 flex-col">
+                <dt class="text-tx-muted">{{ t('components.lightbox.info.lens') }}</dt>
+                <dd class="m-0 min-w-0 break-words text-tx-main">{{ photoMeta.lens }}</dd>
+              </div>
+              <div v-if="exposureText" class="flex min-w-0 flex-col">
+                <dt class="text-tx-muted">{{ t('components.lightbox.info.exposure') }}</dt>
+                <dd class="m-0 min-w-0 break-words text-tx-main">{{ exposureText }}</dd>
+              </div>
+              <div v-if="dimensionsText" class="flex min-w-0 flex-col">
+                <dt class="text-tx-muted">{{ t('components.lightbox.info.dimensions') }}</dt>
+                <dd class="m-0 min-w-0 text-tx-main">{{ dimensionsText }}</dd>
+              </div>
+              <div v-if="sizeText" class="flex min-w-0 flex-col">
+                <dt class="text-tx-muted">{{ t('components.lightbox.info.size') }}</dt>
+                <dd class="m-0 min-w-0 text-tx-main">{{ sizeText }}</dd>
+              </div>
+
+              <!-- ── Ubicación GPS ──
+                   Las coordenadas se muestran siempre que las haya; abrir el
+                   mapa es una acción explícita de la persona. -->
+              <div v-if="photoMeta?.coordinates" class="flex min-w-0 flex-col gap-1">
+                <dt class="text-tx-muted">{{ t('components.lightbox.info.location') }}</dt>
+                <dd class="m-0 flex min-w-0 flex-col gap-1">
+                  <span class="font-mono text-tx-main">{{ latitudeText }}</span>
+                  <span class="font-mono text-tx-main">{{ longitudeText }}</span>
+                  <ActionButton
+                    class="self-start"
+                    variant="ghost"
+                    size="sm"
+                    icon="mark-location"
+                    :label="t('components.lightbox.info.openMap')"
+                    @click="openInMap"
+                  />
+                </dd>
+              </div>
+
+              <p v-if="!loadingInfo && !hasCameraInfo && !dimensionsText && !photoMeta?.coordinates" class="m-0 text-tx-muted">
+                {{ t('components.lightbox.info.empty') }}
+              </p>
+            </dl>
           </div>
         </div>
 

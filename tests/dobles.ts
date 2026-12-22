@@ -124,8 +124,13 @@ export async function invoke(comando: string, args?: unknown) {
 	return respuesta;
 }
 
-/** Abrir con el programa del sistema, que en una prueba no abre nada. */
-export async function open(_ruta: string) {}
+/** Cada dirección o ruta que se pidió abrir con el sistema, en orden. */
+export const abiertos: string[] = [];
+
+/** Abrir con el programa del sistema: en una prueba no abre nada, sólo anota. */
+export async function open(ruta: string) {
+	abiertos.push(ruta);
+}
 
 export async function writeConfig(_clave: string, _valor: unknown) {}
 
@@ -177,6 +182,7 @@ export async function getSymbolSource(nombre: string) {
 
 export function olvidarTodo() {
 	laVentanaRecibio.length = 0;
+	abiertos.length = 0;
 	configuracion = {};
 	respuestas.clear();
 	invocaciones.length = 0;

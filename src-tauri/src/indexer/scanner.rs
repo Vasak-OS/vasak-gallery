@@ -93,8 +93,10 @@ fn normalize_exif_datetime(value: &str) -> Option<String> {
     Some(format!("{date} {time}"))
 }
 
-/// Lee la fecha de captura de un EXIF ya parseado.
-fn exif_datetime(exif: &exif::Exif) -> Option<String> {
+/// Lee la fecha de captura de un EXIF ya parseado. `pub(crate)` para que el
+/// panel de información ([`crate::indexer::photo_info`]) muestre la misma fecha
+/// que el escaneo deriva, sin duplicar la normalización.
+pub(crate) fn exif_datetime(exif: &exif::Exif) -> Option<String> {
     for tag in [
         exif::Tag::DateTimeOriginal,
         exif::Tag::DateTimeDigitized,
