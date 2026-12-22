@@ -67,16 +67,25 @@ export function cameraLabel(make: string | null, model: string | null): string |
 }
 
 /**
- * El tiempo de exposición legible: una fracción cuando es menor a un segundo
- * (`1/250 s`), un número cuando es un segundo o más (`2 s`, `1.3 s`). `null` si
- * no hay dato o el racional es inválido (denominador o numerador cero).
+ * El tiempo de exposición legible: una fracción `1/N` cuando es menor a un
+ * segundo y el recíproco es (casi) entero —`1/250 s`, el caso normal de las
+ * cámaras—, y un número en segundos en los demás casos: un segundo o más
+ * (`2 s`, `1.3 s`) o una exposición corta que no es `1/entero` (`4/5` → `0.8 s`,
+ * no `1/1 s`). `null` si no hay dato o el racional es inválido (denominador o
+ * numerador cero).
  */
 export function formatExposureTime(time: ExifRational | null): string | null {
 	if (!time || time.denom === 0 || time.num === 0) return null;
 	const value = time.num / time.denom;
 	if (!Number.isFinite(value) || value <= 0) return null;
-	if (value >= 1) return `${trimNumber(value)} s`;
-	return `1/${Math.round(1 / value)} s`;
+	if (value < 1) {
+		const reciprocal = 1 / value;
+		const whole = Math.round(reciprocal);
+		// Sólo `1/N` cuando el recíproco es entero; si no, redondearlo cambiaría la
+		// duración (0.8 s no es 1/1 s), así que se muestra en segundos.
+		if (Math.abs(reciprocal - whole) < 1e-6) return `1/${whole} s`;
+	}
+	return `${trimNumber(value)} s`;
 }
 
 /** La apertura como número f: `f/2.8`. `null` si no hay dato o no es válido. */

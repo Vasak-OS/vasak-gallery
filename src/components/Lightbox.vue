@@ -547,9 +547,13 @@ const dimensionsText = computed(() =>
 	photoMeta.value ? formatDimensions(photoMeta.value.width, photoMeta.value.height) : null
 );
 
-const sizeText = computed(() =>
-	photoMeta.value ? formatFileSize(photoMeta.value.fileSize) : null
-);
+// El tamaño: el del archivo que leyó el backend, o —si éste es 0 porque el
+// archivo no se pudo abrir— el que ya tiene el índice, que siempre está. Si no
+// hay ninguno fiable, no se muestra la fila (mejor que «0 B»).
+const sizeText = computed(() => {
+	const bytes = photoMeta.value?.fileSize || props.currentItem?.file_size || 0;
+	return bytes > 0 ? formatFileSize(bytes) : null;
+});
 
 const latitudeText = computed(() => {
 	const c = photoMeta.value?.coordinates;

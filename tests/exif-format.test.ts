@@ -55,6 +55,15 @@ describe('el tiempo de exposición', () => {
 		expect(formatExposureTime({ num: 10, denom: 2500 })).toBe('1/250 s');
 	});
 
+	test('un recíproco entero va como fracción, también el de medio segundo', () => {
+		expect(formatExposureTime({ num: 1, denom: 2 })).toBe('1/2 s');
+	});
+
+	test('si el recíproco no es entero va en segundos, no como una fracción que miente', () => {
+		expect(formatExposureTime({ num: 4, denom: 5 })).toBe('0.8 s');
+		expect(formatExposureTime({ num: 2, denom: 3 })).toBe('0.7 s');
+	});
+
 	test('un segundo o más se lee como número', () => {
 		expect(formatExposureTime({ num: 2, denom: 1 })).toBe('2 s');
 		expect(formatExposureTime({ num: 13, denom: 10 })).toBe('1.3 s');

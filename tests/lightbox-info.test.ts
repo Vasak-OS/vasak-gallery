@@ -47,9 +47,9 @@ afterEach(() => {
 	olvidarTodo();
 });
 
-async function openViewer() {
+async function openViewer(current: MediaItem = item) {
 	const wrapper = mount(Lightbox, {
-		props: { isOpen: true, currentItem: item, items: [item] },
+		props: { isOpen: true, currentItem: current, items: [current] },
 		attachTo: document.body,
 	});
 	mounted.add(wrapper);
@@ -113,6 +113,28 @@ describe('el panel de información', () => {
 
 		const icons = wrapper.findAllComponents(ActionButton).map((b) => b.props('icon'));
 		expect(icons).not.toContain('mark-location');
+	});
+
+	test('si el archivo no se pudo medir, el tamaño sale del índice y no «0 B»', async () => {
+		responderInvoke('photo_metadata', { ...metadata, fileSize: 0 });
+		const wrapper = await openViewer({ ...item, file_size: 2048 });
+		await toggle(wrapper)?.trigger('click');
+		await flushPromises();
+
+		const text = infoPanel()?.textContent ?? '';
+		expect(text).toContain('2 KB');
+		expect(text).not.toContain('0 B');
+	});
+
+	test('si no hay tamaño en ninguno de los dos, la fila no se muestra', async () => {
+		responderInvoke('photo_metadata', { ...metadata, fileSize: 0 });
+		const wrapper = await openViewer({ ...item, file_size: 0 });
+		await toggle(wrapper)?.trigger('click');
+		await flushPromises();
+
+		const text = infoPanel()?.textContent ?? '';
+		expect(text).not.toContain('components.lightbox.info.size');
+		expect(text).not.toContain('0 B');
 	});
 
 	test('si falla la lectura, el panel no se rompe ni muestra datos', async () => {

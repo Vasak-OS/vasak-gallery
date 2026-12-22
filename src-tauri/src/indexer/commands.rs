@@ -421,9 +421,16 @@ pub fn geolocated_media_impl(db: &Database) -> Result<Vec<GeolocatedItem>, Strin
 /// demanda cuando se despliega. Lee el archivo, no el índice: es información
 /// para mirar, no para filtrar. Una foto sin EXIF, o que no se puede abrir,
 /// devuelve lo que haya (al menos el tamaño) en vez de un error.
+///
+/// Va por `spawn_blocking` —como `find_duplicate_groups`— porque leer el EXIF
+/// abre y recorre el archivo, y en un RAW basado en TIFF `kamadak-exif` lo lee
+/// hasta el final: en un disco lento eso clavaría la interfaz si corriera en el
+/// hilo principal.
 #[tauri::command]
-pub fn photo_metadata(path: String) -> Result<PhotoMetadata, String> {
-    Ok(read_photo_metadata(Path::new(&path)))
+pub async fn photo_metadata(path: String) -> Result<PhotoMetadata, String> {
+    tauri::async_runtime::spawn_blocking(move || read_photo_metadata(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Error en el hilo de metadatos: {e}"))
 }
 
 #[tauri::command]
