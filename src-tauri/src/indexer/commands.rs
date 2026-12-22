@@ -1180,4 +1180,190 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ── Etiquetas jerárquicas: la orquestación sobre la biblioteca ───────────
+
+    fn lista(v: &[&str]) -> Vec<String> {
+        v.iter().map(|t| t.to_string()).collect()
+    }
+
+    /// Siembra una imagen del directorio con sus etiquetas, en la base y en el
+    /// sidecar (la verdad de cada foto), y devuelve su ruta.
+    fn foto_con_etiquetas(
+        db: &Database,
+        dir: &DirTemporal,
+        nombre: &str,
+        etiquetas: &[&str],
+    ) -> PathBuf {
+        let ruta = dir.0.join(nombre);
+        let texto = ruta.to_string_lossy().to_string();
+        db.insert_or_update_media(&item(&texto, "2024-03-15 10:00:00"))
+            .unwrap();
+        db.set_tags(&texto, &lista(etiquetas)).unwrap();
+        if !etiquetas.is_empty() {
+            commit_sidecar_edit(&ruta, SidecarEdit::Tags(lista(etiquetas)), || Ok(())).unwrap();
+        }
+        ruta
+    }
+
+    fn en_base(db: &Database, ruta: &Path) -> Vec<String> {
+        db.get_by_path(&ruta.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .tags
+    }
+
+    fn en_sidecar(ruta: &Path) -> Option<Vec<String>> {
+        xmp::read_sidecar(ruta).map(|m| m.tags)
+    }
+
+    #[test]
+    fn el_arbol_de_etiquetas_trae_intermedios_en_cero_y_hojas_con_su_cuenta() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("arbol");
+        foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón"]);
+        foto_con_etiquetas(&db, &dir, "b.jpg", &["viaje|japón|tokio", "playa"]);
+        foto_con_etiquetas(&db, &dir, "c.jpg", &["viaje|japón"]);
+
+        let arbol = list_tags_impl(&db).unwrap();
+
+        let raices: Vec<&str> = arbol.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(raices, vec!["playa", "viaje"]);
+        assert_eq!(arbol[0].count, 1);
+        let viaje = &arbol[1];
+        assert_eq!(viaje.count, 0, "el intermedio no es una etiqueta exacta");
+        let japon = &viaje.children[0];
+        assert_eq!(japon.path, "viaje|japón");
+        assert_eq!(japon.count, 2);
+        assert_eq!(japon.children[0].path, "viaje|japón|tokio");
+        assert_eq!(japon.children[0].count, 1);
+    }
+
+    #[test]
+    fn la_biblioteca_sin_etiquetas_da_un_arbol_vacio() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("arbol-vacio");
+        foto_con_etiquetas(&db, &dir, "a.jpg", &[]);
+
+        assert!(list_tags_impl(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn renombrar_mueve_la_rama_en_la_base_y_en_el_sidecar_y_cuenta_lo_justo() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("renombra");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón|tokio", "playa"]);
+        let b = foto_con_etiquetas(&db, &dir, "b.jpg", &["viaje"]);
+        let c = foto_con_etiquetas(&db, &dir, "c.jpg", &["viajes", "playa"]);
+        let d = foto_con_etiquetas(&db, &dir, "d.jpg", &[]);
+
+        let cambiadas =
+            rewrite_library(&db, |t| tag_tree::apply_rename(t, "viaje", "vacaciones")).unwrap();
+
+        assert_eq!(cambiadas, 2, "c y d no tienen esa rama");
+        assert_eq!(
+            en_base(&db, &a),
+            lista(&["vacaciones|japón|tokio", "playa"])
+        );
+        assert_eq!(
+            en_sidecar(&a),
+            Some(lista(&["vacaciones|japón|tokio", "playa"]))
+        );
+        assert_eq!(en_base(&db, &b), lista(&["vacaciones"]));
+        assert_eq!(en_sidecar(&b), Some(lista(&["vacaciones"])));
+        assert_eq!(en_base(&db, &c), lista(&["viajes", "playa"]));
+        assert_eq!(en_sidecar(&c), Some(lista(&["viajes", "playa"])));
+        assert!(en_base(&db, &d).is_empty());
+        assert!(!xmp::sidecar_path(&d).exists(), "d no se toca");
+    }
+
+    #[test]
+    fn fusionar_funde_las_ramas_y_deduplica() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("fusiona");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón", "vacaciones"]);
+        let b = foto_con_etiquetas(&db, &dir, "b.jpg", &["viaje|japón|tokio"]);
+
+        let cambiadas = rewrite_library(&db, |t| {
+            tag_tree::apply_rename(t, "viaje|japón", "vacaciones")
+        })
+        .unwrap();
+
+        assert_eq!(cambiadas, 2);
+        assert_eq!(en_base(&db, &a), lista(&["vacaciones"]));
+        assert_eq!(en_sidecar(&a), Some(lista(&["vacaciones"])));
+        assert_eq!(en_base(&db, &b), lista(&["vacaciones|tokio"]));
+        assert_eq!(en_sidecar(&b), Some(lista(&["vacaciones|tokio"])));
+    }
+
+    #[test]
+    fn borrar_se_lleva_la_descendencia_y_deja_a_viajes() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("borra-tag");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón", "playa", "viajes"]);
+        let b = foto_con_etiquetas(&db, &dir, "b.jpg", &["playa"]);
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_delete(t, "viaje")).unwrap();
+
+        assert_eq!(cambiadas, 1);
+        assert_eq!(en_base(&db, &a), lista(&["playa", "viajes"]));
+        assert_eq!(en_sidecar(&a), Some(lista(&["playa", "viajes"])));
+        assert_eq!(en_base(&db, &b), lista(&["playa"]));
+    }
+
+    #[test]
+    fn borrar_la_ultima_etiqueta_deja_la_imagen_sin_etiquetas() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("borra-ultima");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje"]);
+
+        assert_eq!(
+            rewrite_library(&db, |t| tag_tree::apply_delete(t, "viaje")).unwrap(),
+            1
+        );
+
+        assert!(en_base(&db, &a).is_empty());
+        assert_eq!(en_sidecar(&a), Some(Vec::new()));
+    }
+
+    #[test]
+    fn si_no_cambia_nada_no_se_cuenta_ni_se_escribe() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("sin-cambios");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["playa"]);
+        let antes = xmp::read_sidecar_raw(&a).unwrap();
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_delete(t, "viaje")).unwrap();
+
+        assert_eq!(cambiadas, 0);
+        assert_eq!(xmp::read_sidecar_raw(&a).unwrap(), antes);
+    }
+
+    #[test]
+    fn si_el_sidecar_no_se_puede_escribir_corta_con_error_y_no_toca_la_base() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("corta");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje"]);
+        // Un directorio donde va el sidecar: escribirlo falla.
+        std::fs::remove_file(xmp::sidecar_path(&a)).unwrap();
+        std::fs::create_dir(xmp::sidecar_path(&a)).unwrap();
+
+        let r = rewrite_library(&db, |t| tag_tree::apply_rename(t, "viaje", "vacaciones"));
+
+        assert!(r.is_err());
+        assert_eq!(en_base(&db, &a), lista(&["viaje"]));
+    }
+
+    #[test]
+    fn renombrar_con_una_etiqueta_vacia_falla_sin_tocar_la_base() {
+        assert!(rename_tag(String::new(), "x".into()).is_err());
+        assert!(rename_tag("x".into(), " | ".into()).is_err());
+        assert!(rename_tag("  ".into(), "  ".into()).is_err());
+    }
+
+    #[test]
+    fn borrar_una_etiqueta_vacia_falla_sin_tocar_la_base() {
+        assert!(delete_tag(String::new()).is_err());
+        assert!(delete_tag(" | ".into()).is_err());
+    }
 }
