@@ -56,12 +56,22 @@ function clearTag() {
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
 /** Mantiene en sync la grilla y el visor con el puntaje y las etiquetas guardados. */
 function onMetadataUpdated(updated: MediaItem) {
-	gridRef.value?.updateItem(updated);
 	lightbox.value.items = lightbox.value.items.map((item) =>
 		item.id === updated.id ? { ...item, ...updated } : item
 	);
 	// Un guardado tardío puede ser de una foto que ya no es la abierta.
 	if (lightbox.value.currentItem?.id === updated.id) lightbox.value.currentItem = updated;
+	// Con un filtro por etiqueta activo, editar las etiquetas cambia la membresía:
+	// quitarle la última etiqueta que coincide saca la foto del filtro, y dejarla
+	// en su lugar la mostraría de más, con el conteo de la línea de tiempo y
+	// `currentPaths()` desfasados. Reconsultar reacomoda todo (igual que al
+	// corregir la fecha); sin filtro de etiqueta alcanza con cambiar el ítem en su
+	// lugar, que es más barato y no reordena la grilla por un puntaje.
+	if (activeTag.value) {
+		void gridRef.value?.loadImages();
+	} else {
+		gridRef.value?.updateItem(updated);
+	}
 }
 
 /**
