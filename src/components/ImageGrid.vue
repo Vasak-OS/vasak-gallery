@@ -9,7 +9,7 @@ import {
 	LoadingState,
 	SectionHeading,
 } from '@vasakgroup/vue-libvasak';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import MediaCard from '@/components/ui/MediaCard.vue';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
 import { useMonthLabels } from '@/composables/useMonthLabels';
@@ -68,6 +68,45 @@ const hasActiveFilter = computed(
 );
 const scanProgress = ref<{ processed: number; total: number } | null>(null);
 let scanUnlisteners: Array<() => void> = [];
+
+// ─── Selección múltiple ───────────────────────────────────────────────────────
+// En modo selección, un clic sobre una foto la marca o la desmarca en vez de
+// abrir el visor: es lo que alimenta «agregar al álbum» desde la galería. El
+// conjunto es reactivo (Vue 3 observa los Set), así la tarjeta se repinta al
+// marcarla. La selección guarda ids y se poda a lo que la grilla muestra tras
+// cada carga: un filtro nuevo no deja marcada una foto que ya no está a la vista.
+const selectionMode = ref(false);
+const selectedIds = reactive(new Set<number>());
+const selectionCount = computed(() => selectedIds.size);
+
+function enterSelection() {
+	selectionMode.value = true;
+}
+
+function exitSelection() {
+	selectionMode.value = false;
+	selectedIds.clear();
+}
+
+function clearSelection() {
+	selectedIds.clear();
+}
+
+function toggleSelection(id: number) {
+	if (selectedIds.has(id)) selectedIds.delete(id);
+	else selectedIds.add(id);
+}
+
+/** Los ítems marcados que la grilla muestra ahora, para la acción en lote. */
+function selectedItems(): MediaItem[] {
+	return images.value.filter((item) => selectedIds.has(item.id));
+}
+
+/** Un clic en una tarjeta: en modo selección marca; si no, abre el visor. */
+function onCardActivate(item: MediaItem) {
+	if (selectionMode.value) toggleSelection(item.id);
+	else emit('image-clicked', { item, items: images.value });
+}
 
 function clearScanListeners() {
 	scanUnlisteners.forEach((u) => {
@@ -142,14 +181,21 @@ async function loadImages() {
 		});
 		if (loadId !== latestLoadId) return;
 		images.value = result.map((i) => ({ ...i, isLoaded: false, isError: false }));
+		// La selección se poda a lo que quedó a la vista: una foto que el filtro
+		// nuevo deja afuera no sigue marcada en un lote que ya no la muestra.
+		const present = new Set(result.map((i) => i.id));
+		for (const id of [...selectedIds]) if (!present.has(id)) selectedIds.delete(id);
 		emitTimeline();
 	} catch (err) {
 		if (loadId !== latestLoadId) return;
 		error.value = err instanceof Error ? err.message : t('components.imageGrid.loadError');
 		// Una carga que falló no deja resultados de la consulta anterior: si no se
 		// vacían, `currentPaths()` seguiría devolviendo las rutas de la carpeta vieja
-		// y una acción en lote caería sobre ellas aunque ya se eligió otra.
+		// y una acción en lote caería sobre ellas aunque ya se eligió otra. Se limpia
+		// también la selección: si no, la barra seguiría ofreciendo «agregar al
+		// álbum» con un conteo que ya no corresponde a ninguna foto a la vista.
 		images.value = [];
+		selectedIds.clear();
 		emitTimeline();
 	} finally {
 		if (loadId === latestLoadId) isLoading.value = false;
@@ -314,6 +360,14 @@ defineExpose({
 	currentPaths,
 	isLoading,
 	error,
+	// Selección múltiple, para «agregar al álbum» desde la galería.
+	selectionMode,
+	selectionCount,
+	enterSelection,
+	exitSelection,
+	clearSelection,
+	toggleSelection,
+	selectedItems,
 });
 </script>
 
@@ -373,7 +427,9 @@ defineExpose({
             v-for="item in group.items"
             :key="item.id"
             :item="item"
-            @click="emit('image-clicked', { item, items: images })"
+            :selectable="selectionMode"
+            :selected="selectedIds.has(item.id)"
+            @click="onCardActivate"
           />
         </div>
       </section>

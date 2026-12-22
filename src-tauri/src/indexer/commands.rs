@@ -1,5 +1,6 @@
+use crate::indexer::albums;
 use crate::indexer::capture_date;
-use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
+use crate::indexer::database::{Album, Database, GeolocatedItem, MediaFilter, MediaItem};
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::photo_info::{read_photo_metadata, PhotoMetadata};
@@ -286,6 +287,120 @@ fn rewrite_library(
         }
     }
     Ok(changed)
+}
+
+// ─── Álbumes ─────────────────────────────────────────────────────────────────
+// Colecciones manuales de fotos y videos. Cada comando es una cáscara fina sobre
+// su `_impl(&Database, …)`, el costón de prueba: así la lógica —normalizar el
+// nombre, rechazar lo vacío, traducir «no encontrado»— se ejerce sobre una base
+// en memoria sin pasar por el estado global `DB`.
+
+/// Crea un álbum vacío con ese nombre (normalizado: recortado y con los espacios
+/// internos colapsados). Devuelve el álbum ya con su `id` y conteo en cero.
+#[tauri::command]
+pub fn create_album(name: String) -> Result<Album, String> {
+    create_album_impl(get_db(), &name)
+}
+
+fn create_album_impl(db: &Database, name: &str) -> Result<Album, String> {
+    let name = albums::normalize_album_name(name)
+        .ok_or_else(|| "El nombre del álbum está vacío".to_string())?;
+    let id = db
+        .create_album(&name)
+        .map_err(|e| format!("Database error: {e}"))?;
+    Ok(Album {
+        id,
+        name,
+        item_count: 0,
+    })
+}
+
+/// Renombra un álbum. Rechaza el nombre vacío y el `id` inexistente con un error
+/// claro, en vez de decir que renombró sin haber tocado nada.
+#[tauri::command]
+pub fn rename_album(id: i64, name: String) -> Result<(), String> {
+    rename_album_impl(get_db(), id, &name)
+}
+
+fn rename_album_impl(db: &Database, id: i64, name: &str) -> Result<(), String> {
+    let name = albums::normalize_album_name(name)
+        .ok_or_else(|| "El nombre del álbum está vacío".to_string())?;
+    let changed = db
+        .rename_album(id, &name)
+        .map_err(|e| format!("Database error: {e}"))?;
+    if changed == 0 {
+        return Err(format!("No se encontró el álbum {id}"));
+    }
+    Ok(())
+}
+
+/// Borra un álbum (y sus membresías; las fotos quedan). Borrar uno que ya no
+/// está no es un error: la vista queda igual de limpia.
+#[tauri::command]
+pub fn delete_album(id: i64) -> Result<(), String> {
+    delete_album_impl(get_db(), id)
+}
+
+fn delete_album_impl(db: &Database, id: i64) -> Result<(), String> {
+    db.delete_album(id)
+        .map(|_| ())
+        .map_err(|e| format!("Database error: {e}"))
+}
+
+/// Todos los álbumes con su conteo, para la lista de la barra lateral.
+#[tauri::command]
+pub fn list_albums() -> Result<Vec<Album>, String> {
+    list_albums_impl(get_db())
+}
+
+fn list_albums_impl(db: &Database) -> Result<Vec<Album>, String> {
+    db.list_albums().map_err(|e| format!("Database error: {e}"))
+}
+
+/// Agrega los ítems seleccionados a un álbum (idempotente: no duplica los que ya
+/// estaban). Devuelve cuántos miembros nuevos entraron. Rechaza un álbum que no
+/// existe, para no tragarse en silencio una selección que no fue a ningún lado.
+#[tauri::command]
+pub fn add_to_album(album_id: i64, media_ids: Vec<i64>) -> Result<usize, String> {
+    add_to_album_impl(get_db(), album_id, &media_ids)
+}
+
+fn add_to_album_impl(db: &Database, album_id: i64, media_ids: &[i64]) -> Result<usize, String> {
+    if !db
+        .album_exists(album_id)
+        .map_err(|e| format!("Database error: {e}"))?
+    {
+        return Err(format!("No se encontró el álbum {album_id}"));
+    }
+    db.add_items_to_album(album_id, media_ids)
+        .map_err(|e| format!("Database error: {e}"))
+}
+
+/// Quita ítems de un álbum (sólo la membresía). Devuelve cuántos se quitaron.
+#[tauri::command]
+pub fn remove_from_album(album_id: i64, media_ids: Vec<i64>) -> Result<usize, String> {
+    remove_from_album_impl(get_db(), album_id, &media_ids)
+}
+
+fn remove_from_album_impl(
+    db: &Database,
+    album_id: i64,
+    media_ids: &[i64],
+) -> Result<usize, String> {
+    db.remove_items_from_album(album_id, media_ids)
+        .map_err(|e| format!("Database error: {e}"))
+}
+
+/// Los ítems de un álbum, en el orden en que se agregaron, para pintar la vista
+/// del álbum.
+#[tauri::command]
+pub fn album_items(album_id: i64) -> Result<Vec<MediaItem>, String> {
+    album_items_impl(get_db(), album_id)
+}
+
+fn album_items_impl(db: &Database, album_id: i64) -> Result<Vec<MediaItem>, String> {
+    db.album_items(album_id)
+        .map_err(|e| format!("Database error: {e}"))
 }
 
 /// La fecha de captura a fijar, que puede venir incompleta: sólo el año (copias
@@ -1492,5 +1607,127 @@ mod tests {
         rewrite_library(&db, |t| tag_tree::apply_rename(t, "a", "z|y")).unwrap();
         assert_eq!(en_base(&db, &ruta), lista(&["z|y"]));
         assert_eq!(en_sidecar(&ruta), Some(lista(&["z|y"])));
+    }
+
+    // ─── Álbumes ─────────────────────────────────────────────────────────────
+
+    fn indexar(db: &Database, path: &str) -> i64 {
+        db.insert_or_update_media(&item(path, "2024-01-01 10:00:00"))
+            .unwrap();
+        db.get_by_path(path).unwrap().unwrap().id
+    }
+
+    #[test]
+    fn crear_un_album_normaliza_el_nombre_y_devuelve_el_conteo_en_cero() {
+        let db = Database::in_memory().unwrap();
+
+        let album = create_album_impl(&db, "  Viaje   a  Japón ").unwrap();
+
+        assert_eq!(album.name, "Viaje a Japón");
+        assert_eq!(album.item_count, 0);
+        let guardado = list_albums_impl(&db).unwrap();
+        assert_eq!(guardado.len(), 1);
+        assert_eq!(guardado[0].id, album.id);
+        assert_eq!(guardado[0].name, "Viaje a Japón");
+    }
+
+    #[test]
+    fn crear_un_album_con_nombre_en_blanco_es_un_error_y_no_crea_nada() {
+        let db = Database::in_memory().unwrap();
+
+        assert!(create_album_impl(&db, "   ").is_err());
+        assert!(create_album_impl(&db, "").is_err());
+        assert!(list_albums_impl(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn renombrar_normaliza_y_cambia_el_nombre() {
+        let db = Database::in_memory().unwrap();
+        let album = create_album_impl(&db, "Viejo").unwrap();
+
+        rename_album_impl(&db, album.id, "  Nuevo   nombre ").unwrap();
+
+        assert_eq!(list_albums_impl(&db).unwrap()[0].name, "Nuevo nombre");
+    }
+
+    #[test]
+    fn renombrar_con_nombre_vacio_es_un_error_y_conserva_el_nombre() {
+        let db = Database::in_memory().unwrap();
+        let album = create_album_impl(&db, "Intacto").unwrap();
+
+        assert!(rename_album_impl(&db, album.id, "  ").is_err());
+
+        assert_eq!(list_albums_impl(&db).unwrap()[0].name, "Intacto");
+    }
+
+    #[test]
+    fn renombrar_un_album_inexistente_dice_que_no_lo_encontro() {
+        let db = Database::in_memory().unwrap();
+
+        let error = rename_album_impl(&db, 42, "Algo").unwrap_err();
+
+        assert_eq!(error, "No se encontró el álbum 42");
+    }
+
+    #[test]
+    fn borrar_un_album_inexistente_no_es_un_error() {
+        let db = Database::in_memory().unwrap();
+
+        assert!(delete_album_impl(&db, 42).is_ok());
+    }
+
+    #[test]
+    fn borrar_un_album_lo_saca_de_la_lista_y_deja_las_fotos() {
+        let db = Database::in_memory().unwrap();
+        let foto = indexar(&db, "/a.jpg");
+        let album = create_album_impl(&db, "Efimero").unwrap();
+        add_to_album_impl(&db, album.id, &[foto]).unwrap();
+
+        delete_album_impl(&db, album.id).unwrap();
+
+        assert!(list_albums_impl(&db).unwrap().is_empty());
+        assert!(db.get_by_path("/a.jpg").unwrap().is_some());
+    }
+
+    #[test]
+    fn agregar_a_un_album_que_no_existe_es_un_error() {
+        let db = Database::in_memory().unwrap();
+        let foto = indexar(&db, "/a.jpg");
+
+        let error = add_to_album_impl(&db, 42, &[foto]).unwrap_err();
+
+        assert_eq!(error, "No se encontró el álbum 42");
+    }
+
+    #[test]
+    fn agregar_es_idempotente_y_cuenta_solo_los_nuevos() {
+        let db = Database::in_memory().unwrap();
+        let a = indexar(&db, "/a.jpg");
+        let b = indexar(&db, "/b.jpg");
+        let album = create_album_impl(&db, "Idem").unwrap();
+
+        assert_eq!(add_to_album_impl(&db, album.id, &[a, b]).unwrap(), 2);
+        assert_eq!(add_to_album_impl(&db, album.id, &[a, b]).unwrap(), 0);
+
+        assert_eq!(album_items_impl(&db, album.id).unwrap().len(), 2);
+        assert_eq!(list_albums_impl(&db).unwrap()[0].item_count, 2);
+    }
+
+    #[test]
+    fn la_misma_foto_va_a_dos_albumes_y_quitarla_de_uno_no_toca_el_otro() {
+        let db = Database::in_memory().unwrap();
+        let foto = indexar(&db, "/a.jpg");
+        let uno = create_album_impl(&db, "Uno").unwrap();
+        let dos = create_album_impl(&db, "Dos").unwrap();
+        add_to_album_impl(&db, uno.id, &[foto]).unwrap();
+        add_to_album_impl(&db, dos.id, &[foto]).unwrap();
+
+        assert_eq!(remove_from_album_impl(&db, uno.id, &[foto]).unwrap(), 1);
+
+        assert!(album_items_impl(&db, uno.id).unwrap().is_empty());
+        let en_dos = album_items_impl(&db, dos.id).unwrap();
+        assert_eq!(en_dos.len(), 1);
+        assert_eq!(en_dos[0].original_path, "/a.jpg");
+        assert!(db.get_by_path("/a.jpg").unwrap().is_some());
     }
 }

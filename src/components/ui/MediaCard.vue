@@ -5,7 +5,16 @@ import { Badge, Skeleton, ThemeIcon } from '@vasakgroup/vue-libvasak';
 import { computed, ref } from 'vue';
 import type { MediaItem } from '@/types/gallery';
 
-const props = defineProps<{ item: MediaItem }>();
+const props = withDefaults(
+	defineProps<{
+		item: MediaItem;
+		/** En modo selección la tarjeta muestra el indicador y no abre el visor al clic. */
+		selectable?: boolean;
+		/** Si está marcada. Sólo importa con `selectable`. */
+		selected?: boolean;
+	}>(),
+	{ selectable: false, selected: false }
+);
 const emit = defineEmits<{ click: [item: MediaItem] }>();
 
 const { t, locale } = useI18n();
@@ -52,6 +61,7 @@ const typeBadge = computed<{ icon: string } | { text: string } | null>(() => {
   <button
     type="button"
     :data-media-id="item.id"
+    :aria-pressed="selectable ? selected : undefined"
     class="group cursor-pointer rounded-corner-m p-2 text-left"
     @click="emit('click', item)"
     @mouseenter="isHovered = true"
@@ -63,7 +73,10 @@ const typeBadge = computed<{ icon: string } | { text: string } | null>(() => {
          atributos, que es algo que no estaba escrito en ningún lado. -->
     <!-- Thumbnail. Ya no sube al pasar el ratón: en Once UI lo que reacciona
          es el velo, no la posición. -->
-    <div class="relative aspect-square overflow-hidden rounded-corner-m border border-ui-line bg-ui-surface/80 shadow-surface-s">
+    <div
+      class="relative aspect-square overflow-hidden rounded-corner-m border bg-ui-surface/80 shadow-surface-s transition-colors duration-150"
+      :class="selectable && selected ? 'border-primary' : 'border-ui-line'"
+    >
       <img
         :src="imgSrc"
         :alt="item.original_path"
@@ -101,6 +114,24 @@ const typeBadge = computed<{ icon: string } | { text: string } | null>(() => {
 
       <!-- Skeleton -->
       <Skeleton v-if="!isLoaded && !isError" shape="block" width="100%" height="100%" class="absolute inset-0" />
+
+      <!-- Indicador de selección: un círculo arriba a la izquierda. Vacío cuando
+           se puede elegir y lleno con el acento del esquema cuando está marcada.
+           El `type="symbol"` toma el color del texto, que acá es el de encima del
+           primario, para que el tilde se vea sobre el relleno. -->
+      <div
+        v-if="selectable"
+        class="absolute left-2 top-2 flex h-6 w-6 items-center justify-center rounded-corner-full border transition-colors duration-150"
+        :class="selected ? 'border-primary bg-primary text-tx-on-primary' : 'border-ui-line bg-ui-surface/80 text-tx-muted'"
+      >
+        <ThemeIcon
+          v-if="selected"
+          name="object-select"
+          type="symbol"
+          :size="14"
+          :alt="t('components.mediaCard.selected')"
+        />
+      </div>
     </div>
 
     <!-- Metadata -->

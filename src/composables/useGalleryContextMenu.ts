@@ -22,6 +22,11 @@ export interface GalleryContextMenuOptions {
 	/** Para marcar con una tilde lo que está mostrándose ahora mismo. */
 	currentFilter?: () => FilterType;
 	currentSort?: () => SortOrder;
+	/**
+	 * Quitar la foto del álbum que se está viendo. Sólo se ofrece cuando se pasa
+	 * —la vista del álbum—: en la galería general no hay un álbum del que quitar.
+	 */
+	removeFromAlbum?: (item: MediaItem) => void;
 }
 
 export function useGalleryContextMenu(options: GalleryContextMenuOptions = {}) {
@@ -79,6 +84,17 @@ export function useGalleryContextMenu(options: GalleryContextMenuOptions = {}) {
 					id: 'setWallpaper',
 					label: t('components.contextMenu.setWallpaper'),
 					icon: 'preferences-desktop-wallpaper',
+				}
+			);
+		}
+
+		if (options.removeFromAlbum) {
+			entries.push(
+				{ type: 'separator' },
+				{
+					id: 'removeFromAlbum',
+					label: t('components.contextMenu.removeFromAlbum'),
+					icon: 'list-remove',
 				}
 			);
 		}
@@ -182,6 +198,9 @@ export function useGalleryContextMenu(options: GalleryContextMenuOptions = {}) {
 				break;
 			case 'setWallpaper':
 				if (item) await actions.setAsWallpaper(item);
+				break;
+			case 'removeFromAlbum':
+				if (item) options.removeFromAlbum?.(item);
 				break;
 			case 'reload':
 				options.reload?.();

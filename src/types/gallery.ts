@@ -55,3 +55,14 @@ export interface TimelineEntry {
 	month: number;
 	count: number;
 }
+
+/**
+ * Un álbum —una colección manual de fotos y videos— tal como lo devuelve el
+ * backend: su `id`, su `name` y cuántos ítems tiene (`item_count`), para pintar
+ * la lista sin una consulta por álbum.
+ */
+export interface Album {
+	id: number;
+	name: string;
+	item_count: number;
+}

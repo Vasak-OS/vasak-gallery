@@ -103,3 +103,55 @@ describe('MediaCard', () => {
 		expect(wrapper.findComponent(Skeleton).exists()).toBe(false);
 	});
 });
+
+describe('MediaCard en modo selección', () => {
+	const circle = (w: VueWrapper) => w.find('div.rounded-corner-full');
+	const thumb = (w: VueWrapper) => w.find('div.aspect-square');
+
+	test('sin selectable no muestra indicador ni aria-pressed', () => {
+		wrapper = mountCard();
+
+		expect(circle(wrapper).exists()).toBe(false);
+		expect(wrapper.find('button').attributes('aria-pressed')).toBeUndefined();
+	});
+
+	test('con selectable muestra el indicador vacío y aria-pressed en falso', () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, selectable: true } });
+
+		expect(circle(wrapper).exists()).toBe(true);
+		expect(wrapper.find('button').attributes('aria-pressed')).toBe('false');
+		expect(circle(wrapper).findComponent(ThemeIcon).exists()).toBe(false);
+	});
+
+	test('marcada, el borde pasa al acento y el indicador lleva el tilde', () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, selectable: true, selected: true } });
+
+		expect(wrapper.find('button').attributes('aria-pressed')).toBe('true');
+		expect(thumb(wrapper).classes()).toContain('border-primary');
+		expect(thumb(wrapper).classes()).not.toContain('border-ui-line');
+		expect(circle(wrapper).findComponent(ThemeIcon).props('name')).toBe('object-select');
+	});
+
+	test('sin marcar, el borde sigue siendo el fino de siempre', () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, selectable: true, selected: false } });
+
+		expect(thumb(wrapper).classes()).toContain('border-ui-line');
+		expect(thumb(wrapper).classes()).not.toContain('border-primary');
+	});
+
+	test('selected sin selectable no pinta nada de selección', () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, selected: true } });
+
+		expect(thumb(wrapper).classes()).not.toContain('border-primary');
+		expect(circle(wrapper).exists()).toBe(false);
+	});
+
+	test('en modo selección el clic sigue emitiendo click con el elemento', async () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, selectable: true } });
+
+		await wrapper.find('button').trigger('click');
+
+		expect(wrapper.emitted('click')?.[0]).toEqual([anItem]);
+	});
+});
+

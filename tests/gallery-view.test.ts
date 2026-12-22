@@ -23,7 +23,7 @@ import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
-import { argumentosDe, olvidarTodo, responderInvoke } from './dobles';
+import { argumentosDe, diferirInvoke, invocaciones, olvidarTodo, ponerTraduccion, responderInvoke } from './dobles';
 
 let wrapper: VueWrapper | null = null;
 
@@ -51,21 +51,22 @@ function makeRouter() {
 			{ path: '/', name: 'gallery', component: empty },
 			{ path: '/duplicates', name: 'duplicates', component: empty },
 			{ path: '/tags', name: 'tags', component: empty },
+			{ path: '/albums', name: 'albums', component: empty },
 		],
 	});
 }
 
 let router = makeRouter();
 
-async function mountView(query: Record<string, string> = {}) {
+async function mountView(query: Record<string, string> = {}, items: MediaItem[] = [anItem]) {
 	router = makeRouter();
 	await router.push({ name: 'gallery', query });
 	await router.isReady();
 	// El escaneo espera eventos del backend que acá no llegan: se lo deja
 	// colgado y la grilla carga lo que hay.
 	responderInvoke('scan_media', new Promise(() => {}));
-	responderInvoke('search_media', [anItem]);
-	const view = mount(GalleryView, { global: { plugins: [router] } });
+	responderInvoke('search_media', items);
+	const view = mount(GalleryView, { global: { plugins: [router] }, attachTo: document.body });
 	await flushPromises();
 	return view;
 }
@@ -99,6 +100,8 @@ describe('la cabecera', () => {
 			'edit-copy',
 			'mark-location',
 			'tag',
+			'folder',
+			'object-select',
 			'x-office-calendar',
 		]);
 		expect(wrapper.findComponent(PageHeader).text()).not.toMatch(/[🔄📋🖼🎬]/u);
@@ -244,3 +247,282 @@ describe('editar las etiquetas desde el visor', () => {
 		expect(searches()).toBe(before);
 	});
 });
+
+describe('álbumes: selección y agregar al álbum', () => {
+	const album = (id: number, name: string, item_count = 0) => ({ id, name, item_count });
+	const other: MediaItem = { ...anItem, id: 2, original_path: '/home/pato/Imágenes/b.jpg' };
+
+	const headerButton = (view: VueWrapper, icon: string) =>
+		view.findComponent(PageHeader).findAllComponents(ActionButton).find((b) => b.props('icon') === icon);
+	const dialog = () => document.body.querySelector('[role="dialog"]');
+	const dialogButtons = () => [...document.body.querySelectorAll('[role="dialog"] button')] as HTMLButtonElement[];
+	const dialogButton = (text: string) => dialogButtons().find((b) => b.textContent?.includes(text));
+
+	afterEach(() => {
+		for (const leftover of document.body.querySelectorAll('[role="dialog"]')) {
+			leftover.parentElement?.remove();
+		}
+	});
+
+	/** Monta con dos fotos, entra en modo selección y marca las pedidas. */
+	async function selecting(marked: number[] = []) {
+		const view = await mountView({}, [anItem, other]);
+		await headerButton(view, 'object-select')?.trigger('click');
+		await flushPromises();
+		for (const id of marked) await view.find(`button[data-media-id="${id}"]`).trigger('click');
+		return view;
+	}
+
+	const addButton = (view: VueWrapper) => view.findAllComponents(ActionButton).find((b) => b.props('icon') === 'list-add');
+
+	test('el botón de álbumes lleva a la vista de álbumes', async () => {
+		wrapper = await mountView();
+
+		const button = headerButton(wrapper, 'folder');
+		expect(button?.props('label')).toBe('views.gallery.albums');
+		await button?.trigger('click');
+		await flushPromises();
+
+		expect(router.currentRoute.value.name).toBe('albums');
+	});
+
+	test('sin «Seleccionar» no hay barra de selección', async () => {
+		wrapper = await mountView();
+
+		expect(wrapper.text()).not.toContain('views.gallery.selection.addToAlbum');
+		expect(headerButton(wrapper, 'object-select')?.props('pressed')).toBe(false);
+	});
+
+	test('«Seleccionar» muestra la barra con el conteo y deshabilita agregar sin marcas', async () => {
+		wrapper = await selecting();
+
+		expect(headerButton(wrapper, 'object-select')?.props('pressed')).toBe(true);
+		expect(wrapper.text()).toContain('views.gallery.selection.addToAlbum');
+		expect(addButton(wrapper)?.props('disabled')).toBe(true);
+	});
+
+	test('marcar fotos habilita agregar y las cuenta', async () => {
+		ponerTraduccion('views.gallery.selection.count', '{0} elegidas');
+		wrapper = await selecting([1, 2]);
+
+		expect(wrapper.text()).toContain('2 elegidas');
+		expect(addButton(wrapper)?.props('disabled')).toBe(false);
+	});
+
+	test('«Cancelar» sale del modo selección y esconde la barra', async () => {
+		wrapper = await selecting([1]);
+
+		const cancel = wrapper
+			.findAllComponents(ActionButton)
+			.find((b) => b.props('label') === 'views.gallery.selection.cancel');
+		await cancel?.trigger('click');
+		await flushPromises();
+
+		expect(wrapper.text()).not.toContain('views.gallery.selection.addToAlbum');
+		expect(headerButton(wrapper, 'object-select')?.props('pressed')).toBe(false);
+	});
+
+	test('«Agregar al álbum» abre el diálogo y pide la lista de álbumes', async () => {
+		responderInvoke('list_albums', [album(1, 'Viaje', 3), album(2, 'Playa')]);
+		wrapper = await selecting([1]);
+		expect(dialog()).toBeNull();
+
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+
+		expect(argumentosDe('list_albums')).toHaveLength(1);
+		expect(dialog()?.textContent).toContain('Viaje');
+		expect(dialog()?.textContent).toContain('Playa');
+	});
+
+	test('elegir un álbum manda add_to_album con los ids marcados y sale de la selección', async () => {
+		responderInvoke('list_albums', [album(1, 'Viaje'), album(2, 'Playa')]);
+		responderInvoke('add_to_album', 2);
+		wrapper = await selecting([1, 2]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+
+		dialogButton('Playa')?.click();
+		await flushPromises();
+
+		const calls = argumentosDe('add_to_album') as { albumId: number; mediaIds: number[] }[];
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.albumId).toBe(2);
+		expect([...(calls[0]?.mediaIds ?? [])].sort()).toEqual([1, 2]);
+		expect(dialog()).toBeNull();
+		expect(wrapper.text()).not.toContain('views.gallery.selection.addToAlbum');
+	});
+
+	test('crear y agregar manda create_album y después add_to_album al álbum nuevo', async () => {
+		responderInvoke('list_albums', []);
+		responderInvoke('create_album', album(9, 'Cumple'));
+		responderInvoke('add_to_album', 1);
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = '  Cumple  ';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+
+		expect(argumentosDe('create_album')).toEqual([{ name: '  Cumple  ' }]);
+		expect(argumentosDe('add_to_album')).toEqual([{ albumId: 9, mediaIds: [1] }]);
+		const order = invocaciones.map((i) => i.comando).filter((c) => c === 'create_album' || c === 'add_to_album');
+		expect(order).toEqual(['create_album', 'add_to_album']);
+	});
+
+	test('con el nombre en blanco no se puede crear', async () => {
+		responderInvoke('list_albums', []);
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = '   ';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+
+		expect(argumentosDe('create_album')).toHaveLength(0);
+	});
+
+	test('si add_to_album falla, no se pierde la selección', async () => {
+		responderInvoke('list_albums', [album(1, 'Viaje')]);
+		responderInvoke('add_to_album', new Error('sin base'));
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+
+		dialogButton('Viaje')?.click();
+		await flushPromises();
+
+		expect(argumentosDe('add_to_album')).toHaveLength(1);
+		expect(wrapper.text()).toContain('views.gallery.selection.addToAlbum');
+		expect(addButton(wrapper)?.props('disabled')).toBe(false);
+	});
+
+	test('si list_albums falla, el diálogo lo dice', async () => {
+		responderInvoke('list_albums', new Error('sin base'));
+		wrapper = await selecting([1]);
+
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+
+		expect(dialog()?.textContent).toContain('views.gallery.addToAlbum.loadError');
+	});
+
+	test('el álbum recién creado queda en la lista y el nombre escrito se limpia', async () => {
+		responderInvoke('list_albums', []);
+		responderInvoke('create_album', album(9, 'Cumple'));
+		responderInvoke('add_to_album', new Error('sin base'));
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = 'Cumple';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+
+		// El agregado falló: el diálogo sigue abierto y el álbum nuevo es el destino del reintento.
+		expect(dialogButton('Cumple')).toBeDefined();
+		expect(input.value).toBe('');
+		responderInvoke('add_to_album', 1);
+		dialogButton('Cumple')?.click();
+		await flushPromises();
+		expect(argumentosDe('add_to_album')).toEqual([
+			{ albumId: 9, mediaIds: [1] },
+			{ albumId: 9, mediaIds: [1] },
+		]);
+	});
+
+	test('si se cierra el diálogo mientras se crea el álbum, no se agrega nada', async () => {
+		responderInvoke('list_albums', []);
+		responderInvoke('add_to_album', 1);
+		const creacion = diferirInvoke('create_album');
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = 'Cumple';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+		expect(creacion.llamadas).toBe(1);
+
+		dialogButton('views.gallery.addToAlbum.cancel')?.click();
+		await flushPromises();
+		creacion.resolver(0, album(9, 'Cumple'));
+		await flushPromises();
+
+		expect(argumentosDe('add_to_album')).toHaveLength(0);
+		// La selección sigue: no se perdió nada.
+		expect(addButton(wrapper)?.props('disabled')).toBe(false);
+	});
+
+	test('elegir un álbum manda sólo lo que estaba marcado al hacer clic', async () => {
+		responderInvoke('list_albums', [album(1, 'Viaje')]);
+		responderInvoke('add_to_album', 1);
+		wrapper = await selecting([2]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+
+		dialogButton('Viaje')?.click();
+		await flushPromises();
+
+		expect(argumentosDe('add_to_album')).toEqual([{ albumId: 1, mediaIds: [2] }]);
+	});
+
+	/** Escribe el nombre en el diálogo y aprieta «crear». */
+	async function createNamed(name: string) {
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = name;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+	}
+
+	test('si la lista falló al abrir, el álbum que se crea después se ve y el error se va', async () => {
+		responderInvoke('list_albums', new Error('sin base'));
+		responderInvoke('create_album', album(9, 'Cumple'));
+		// El agregado falla para que el diálogo siga abierto.
+		responderInvoke('add_to_album', new Error('sin base'));
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		expect(dialog()?.textContent).toContain('views.gallery.addToAlbum.loadError');
+
+		await createNamed('Cumple');
+
+		expect(dialog()?.textContent).not.toContain('views.gallery.addToAlbum.loadError');
+		expect(dialogButton('Cumple')).toBeDefined();
+	});
+
+	test('si la lista de apertura resuelve tarde, no borra el álbum creado mientras tanto', async () => {
+		const apertura = diferirInvoke('list_albums');
+		responderInvoke('create_album', album(9, 'Cumple'));
+		responderInvoke('add_to_album', new Error('sin base'));
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		expect(apertura.llamadas).toBe(1);
+
+		await createNamed('Cumple');
+		expect(dialogButton('Cumple')).toBeDefined();
+		apertura.resolver(0, [album(1, 'Viaje')]);
+		await flushPromises();
+
+		expect(dialogButton('Cumple')).toBeDefined();
+		// La respuesta vieja quedó descartada entera, no se mezcla.
+		expect(dialogButton('Viaje')).toBeUndefined();
+	});
+});
+
