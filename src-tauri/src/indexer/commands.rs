@@ -2,6 +2,7 @@ use crate::indexer::capture_date;
 use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
+use crate::indexer::photo_info::{read_photo_metadata, PhotoMetadata};
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::xmp::{self, normalize_tags, SidecarEdit};
 use once_cell::sync::Lazy;
@@ -413,6 +414,23 @@ pub fn geolocated_media() -> Result<Vec<GeolocatedItem>, String> {
 /// sobre una base en memoria sin el singleton global.
 pub fn geolocated_media_impl(db: &Database) -> Result<Vec<GeolocatedItem>, String> {
     db.geolocated().map_err(|e| format!("Database error: {e}"))
+}
+
+/// Los metadatos para mostrar de una foto —cámara, exposición, fecha,
+/// dimensiones, tamaño y GPS— que el panel de información del visor pide a
+/// demanda cuando se despliega. Lee el archivo, no el índice: es información
+/// para mirar, no para filtrar. Una foto sin EXIF, o que no se puede abrir,
+/// devuelve lo que haya (al menos el tamaño) en vez de un error.
+///
+/// Va por `spawn_blocking` —como `find_duplicate_groups`— porque leer el EXIF
+/// abre y recorre el archivo, y en un RAW basado en TIFF `kamadak-exif` lo lee
+/// hasta el final: en un disco lento eso clavaría la interfaz si corriera en el
+/// hilo principal.
+#[tauri::command]
+pub async fn photo_metadata(path: String) -> Result<PhotoMetadata, String> {
+    tauri::async_runtime::spawn_blocking(move || read_photo_metadata(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Error en el hilo de metadatos: {e}"))
 }
 
 #[tauri::command]

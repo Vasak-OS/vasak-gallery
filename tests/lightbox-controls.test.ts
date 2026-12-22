@@ -78,10 +78,16 @@ describe('los botones del visor', () => {
 		// «Editar la fecha» vive en el panel de metadata, no sobre la imagen: es
 		// un botón con texto y no entra en el grupo de los de superposición.
 		const isEditDate = (icon: string) => icon === 'document-edit';
-		const overlay = navigation.filter((b) => !isEditDate(b.props('icon')));
+		// El toggle del panel de información también vive en el panel, no sobre la
+		// imagen: es un botón `ghost`, no de superposición.
+		const isInfoToggle = (icon: string) => icon === 'dialog-information';
+		const overlay = navigation.filter((b) => !isEditDate(b.props('icon')) && !isInfoToggle(b.props('icon')));
 		expect(overlay.map((b) => b.props('icon'))).toEqual(['window-close', 'go-previous', 'go-next']);
 		expect(overlay.every((b) => b.props('variant') === 'overlay')).toBe(true);
 		expect(navigation.filter((b) => isEditDate(b.props('icon')))).toHaveLength(1);
+		const infoToggle = navigation.filter((b) => isInfoToggle(b.props('icon')));
+		expect(infoToggle).toHaveLength(1);
+		expect(infoToggle[0]?.props('variant')).toBe('ghost');
 		expect(icons.filter(isStar)).toHaveLength(5);
 	});
 

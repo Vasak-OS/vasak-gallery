@@ -130,6 +130,20 @@ components:
       writeXmp: Reflejar también en el XMP
       save: Guardar
       cancel: Cancelar
+    info:
+      toggle: Información
+      camera: Cámara
+      lens: Lente
+      exposure: Exposición
+      dimensions: Dimensiones
+      size: Tamaño
+      location: Ubicación
+      openMap: Ver en el mapa
+      empty: Esta foto no tiene datos EXIF
+      north: N
+      south: S
+      east: E
+      west: O
     videoUnsupported: El WebView no puede reproducir este video
     openWithSystem: Abrir con reproductor del sistema
     videoErrors:
