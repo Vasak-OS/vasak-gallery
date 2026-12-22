@@ -167,7 +167,11 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
 /// existe si hay `"viaje|japón"`).
 #[tauri::command]
 pub fn list_tags() -> Result<Vec<TagNode>, String> {
-    let counts = get_db()
+    list_tags_impl(get_db())
+}
+
+fn list_tags_impl(db: &Database) -> Result<Vec<TagNode>, String> {
+    let counts = db
         .tag_counts()
         .map_err(|e| format!("Database error: {e}"))?;
     Ok(tag_tree::build_tag_tree(&counts))
@@ -183,7 +187,7 @@ pub fn rename_tag(from: String, to: String) -> Result<usize, String> {
         .ok_or_else(|| "La etiqueta de origen está vacía".to_string())?;
     let to = tag_tree::normalize_tag_path(&to)
         .ok_or_else(|| "La etiqueta de destino está vacía".to_string())?;
-    rewrite_library(|tags| tag_tree::apply_rename(tags, &from, &to))
+    rewrite_library(get_db(), |tags| tag_tree::apply_rename(tags, &from, &to))
 }
 
 /// Borra una etiqueta y toda su descendencia en toda la biblioteca (`"viaje"` se
@@ -193,7 +197,7 @@ pub fn rename_tag(from: String, to: String) -> Result<usize, String> {
 pub fn delete_tag(tag: String) -> Result<usize, String> {
     let tag =
         tag_tree::normalize_tag_path(&tag).ok_or_else(|| "La etiqueta está vacía".to_string())?;
-    rewrite_library(|tags| tag_tree::apply_delete(tags, &tag))
+    rewrite_library(get_db(), |tags| tag_tree::apply_delete(tags, &tag))
 }
 
 /// Recorre toda la biblioteca aplicando `rewrite` a las etiquetas de cada imagen
@@ -204,8 +208,11 @@ pub fn delete_tag(tag: String) -> Result<usize, String> {
 /// inherente a tener la verdad en un sidecar por foto— y un fallo a mitad de
 /// camino deja hecho lo ya hecho. Ante el primer fallo de escritura corta y lo
 /// reporta.
-fn rewrite_library(rewrite: impl Fn(&[String]) -> Vec<String>) -> Result<usize, String> {
-    let items = get_db()
+fn rewrite_library(
+    db: &Database,
+    rewrite: impl Fn(&[String]) -> Vec<String>,
+) -> Result<usize, String> {
+    let items = db
         .search(&MediaFilter::default())
         .map_err(|e| format!("Database error: {e}"))?;
 
@@ -217,8 +224,7 @@ fn rewrite_library(rewrite: impl Fn(&[String]) -> Vec<String>) -> Result<usize, 
         }
         let path = item.original_path.clone();
         commit_sidecar_edit(Path::new(&path), SidecarEdit::Tags(next.clone()), || {
-            get_db()
-                .set_tags(&path, &next)
+            db.set_tags(&path, &next)
                 .map_err(|e| format!("Database error: {e}"))
         })?;
         changed += 1;
