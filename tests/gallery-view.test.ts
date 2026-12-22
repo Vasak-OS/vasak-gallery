@@ -19,6 +19,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { ActionButton, Chip, PageHeader } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
@@ -216,5 +217,30 @@ describe('el filtro por etiqueta', () => {
 		expect(router.currentRoute.value.query.tag).toBeUndefined();
 		expect(wrapper.findComponent(Chip).exists()).toBe(false);
 		expect(lastFilter()?.tags).toBeNull();
+	});
+});
+
+describe('editar las etiquetas desde el visor', () => {
+	const searches = () => argumentosDe('search_media').length;
+	const edited: MediaItem = { ...anItem, tags: [] };
+
+	test('con un filtro por etiqueta activo reconsulta la grilla: la foto puede salir del filtro', async () => {
+		wrapper = await mountView({ tag: 'viaje' });
+		const before = searches();
+
+		wrapper.findComponent(Lightbox).vm.$emit('metadata-updated', edited);
+		await flushPromises();
+
+		expect(searches()).toBe(before + 1);
+	});
+
+	test('sin filtro por etiqueta cambia el ítem en su lugar y no reconsulta', async () => {
+		wrapper = await mountView();
+		const before = searches();
+
+		wrapper.findComponent(Lightbox).vm.$emit('metadata-updated', edited);
+		await flushPromises();
+
+		expect(searches()).toBe(before);
 	});
 });
