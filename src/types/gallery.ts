@@ -3,6 +3,17 @@ export type FilterType = 'all' | 'image' | 'video';
 /** Orden de la grilla: lo último que entró primero, o al revés. */
 export type SortOrder = 'newest' | 'oldest';
 
+/**
+ * Cuánto de la fecha de captura es real.
+ *
+ * `null`/ausente: la derivó el escaneo (del EXIF o del `mtime`) y no está
+ * fijada; un reescaneo puede volver a calcularla. `'full'`/`'month'`/`'year'`:
+ * la corrigió una persona y quedó fijada, con esa precisión —una copia escaneada
+ * puede tener sólo el año o el año y el mes reales—. `created_at` sigue siendo la
+ * fecha efectiva que ordena y agrupa; la precisión sólo dice qué parte es cierta.
+ */
+export type DatePrecision = 'full' | 'month' | 'year';
+
 export interface MediaItem {
 	id: number;
 	original_path: string;
@@ -14,6 +25,11 @@ export interface MediaItem {
 	rating?: number | null;
 	/** Etiquetas; ausente si el índice recién migrado no las trae. */
 	tags?: string[];
+	/**
+	 * Qué parte de `created_at` es real, o `null`/ausente si la derivó el escaneo
+	 * y no está fijada. Ver {@link DatePrecision}.
+	 */
+	date_precision?: DatePrecision | null;
 }
 
 export interface MediaItemWithLoading extends MediaItem {

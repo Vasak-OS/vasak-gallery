@@ -1,16 +1,32 @@
 <script setup lang="ts">
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import { ActionButton, PageHeader, SearchField, SelectField } from '@vasakgroup/vue-libvasak';
-import { onMounted, ref } from 'vue';
+import {
+	ActionButton,
+	Checkbox,
+	Dialog,
+	DialogBody,
+	DialogContent,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+	NumberField,
+	PageHeader,
+	SearchField,
+	SelectField,
+} from '@vasakgroup/vue-libvasak';
+import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
+import { offsetToSeconds, useCaptureDate } from '@/composables/useCaptureDate';
+import { useNotification } from '@/composables/useNotification';
 import type { LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 
 const { t } = useI18n();
 const router = useRouter();
+const { notify } = useNotification();
 
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
 /** Mantiene en sync la grilla y el visor con el puntaje y las etiquetas guardados. */
@@ -21,6 +37,21 @@ function onMetadataUpdated(updated: MediaItem) {
 	);
 	// Un guardado tardío puede ser de una foto que ya no es la abierta.
 	if (lightbox.value.currentItem?.id === updated.id) lightbox.value.currentItem = updated;
+}
+
+/**
+ * Tras corregir la fecha de una foto: se refleja en el visor abierto y se vuelve a
+ * consultar la grilla. La fecha efectiva ordena, agrupa y filtra, así que la foto
+ * puede cambiar de mes o salir del filtro activo; reconsultar reacomoda todo y
+ * saca de `currentPaths()` lo que ya no corresponde (a diferencia del puntaje o
+ * las etiquetas, que sólo cambian el ítem en su lugar).
+ */
+function onCaptureDateUpdated(updated: MediaItem) {
+	lightbox.value.items = lightbox.value.items.map((item) =>
+		item.id === updated.id ? { ...item, ...updated } : item
+	);
+	if (lightbox.value.currentItem?.id === updated.id) lightbox.value.currentItem = updated;
+	void gridRef.value?.loadImages();
 }
 
 function openLightbox(payload: { item: MediaItem; items: MediaItem[] }) {
@@ -91,6 +122,87 @@ function onTimelineJump(key: string) {
 	// Elegido el mes, la barra que tapaba la grilla ya cumplió.
 	timelineOpen.value = false;
 }
+
+// ─── Desplazar fechas en lote ────────────────────────────────────────────────
+// Corrige un desfase constante del reloj de la cámara sobre todo lo que la grilla
+// muestra ahora: se aplica el mismo offset con signo a cada foto filtrada. Reusa
+// los filtros de arriba —carpeta, fechas, tipo, búsqueda— como selección.
+
+const { shiftCaptureDates } = useCaptureDate();
+const shiftOpen = ref(false);
+const shiftDays = ref(0);
+const shiftHours = ref(0);
+const shiftMinutes = ref(0);
+const shiftSeconds = ref(0);
+const shiftWriteXmp = ref(false);
+const shifting = ref(false);
+/**
+ * Las rutas del lote, congeladas al abrir el diálogo. No se vuelven a leer al
+ * aplicar: entre abrir y aplicar, cambiar de carpeta o de filtro reemplaza lo que
+ * muestra la grilla, y el desplazamiento tiene que caer sobre lo que la persona
+ * vio al confirmar, no sobre otra cosa.
+ */
+const shiftPaths = ref<string[]>([]);
+/** Cuántas fotos abarca el lote: el tamaño de la instantánea. */
+const shiftCount = computed(() => shiftPaths.value.length);
+
+/** El offset total en segundos; cero no cambia nada y el backend lo rechaza. */
+const shiftTotalSeconds = computed(() =>
+	offsetToSeconds({
+		days: shiftDays.value,
+		hours: shiftHours.value,
+		minutes: shiftMinutes.value,
+		seconds: shiftSeconds.value,
+	})
+);
+
+const canApplyShift = computed(() => shiftTotalSeconds.value !== 0 && shiftCount.value > 0);
+
+function openShift() {
+	// Con la grilla cargando o con una carga fallida, lo que muestra no es un
+	// conjunto válido: no se abre, para no congelar rutas viejas ni ninguna.
+	if (gridRef.value?.isLoading || gridRef.value?.error) return;
+	shiftDays.value = 0;
+	shiftHours.value = 0;
+	shiftMinutes.value = 0;
+	shiftSeconds.value = 0;
+	shiftWriteXmp.value = false;
+	shiftPaths.value = gridRef.value?.currentPaths() ?? [];
+	shiftOpen.value = true;
+}
+
+async function applyShift() {
+	const paths = shiftPaths.value;
+	if (!paths.length || !canApplyShift.value || shifting.value) return;
+	shifting.value = true;
+	try {
+		const report = await shiftCaptureDates(
+			paths,
+			{
+				days: shiftDays.value,
+				hours: shiftHours.value,
+				minutes: shiftMinutes.value,
+				seconds: shiftSeconds.value,
+			},
+			shiftWriteXmp.value
+		);
+		// `undefined` = falló el desplazamiento; el composable ya avisó.
+		if (!report) return;
+		shiftOpen.value = false;
+		// Muchas fotos cambian de mes: recargar es más simple y correcto que
+		// reacomodarlas a mano en la grilla.
+		await gridRef.value?.loadImages();
+		notify(t('views.gallery.shift.done').replace('{0}', String(report.updated)));
+		if (report.xmp_errors.length > 0) {
+			notify(
+				t('views.gallery.shift.xmpErrors').replace('{0}', String(report.xmp_errors.length)),
+				'error'
+			);
+		}
+	} finally {
+		shifting.value = false;
+	}
+}
 </script>
 
 <template>
@@ -112,6 +224,7 @@ function onTimelineJump(key: string) {
         <ActionButton variant="secondary" icon="view-grid" :label="t('views.gallery.filterAll')" @click="gridRef?.filterByType('all')" />
         <ActionButton variant="secondary" icon="image-x-generic" :label="t('views.gallery.filterImages')" @click="gridRef?.filterByType('image')" />
         <ActionButton variant="secondary" icon="video-x-generic" :label="t('views.gallery.filterVideos')" @click="gridRef?.filterByType('video')" />
+        <ActionButton variant="secondary" icon="document-open-recent" :label="t('views.gallery.shiftDates')" :disabled="Boolean(gridRef?.isLoading || gridRef?.error)" @click="openShift" />
         <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
         <ActionButton variant="secondary" icon="mark-location" :label="t('views.gallery.map')" @click="router.push({ name: 'map' })" />
         <ActionButton
@@ -212,6 +325,54 @@ function onTimelineJump(key: string) {
       @close="lightbox.isOpen = false"
       @navigate="lightbox.currentItem = $event"
       @metadata-updated="onMetadataUpdated"
+      @capture-date-updated="onCaptureDateUpdated"
     />
+
+    <!-- Desplazar fechas en lote: el mismo offset con signo sobre cada foto de la
+         vista filtrada, para corregir un desfase del reloj de la cámara. -->
+    <Dialog :open="shiftOpen" @update:open="shiftOpen = $event">
+      <DialogContent size="md" :aria-label="t('views.gallery.shift.title')">
+        <DialogHeader>
+          <DialogTitle>{{ t('views.gallery.shift.title') }}</DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <p class="mb-3 text-body-m text-tx-muted">
+            {{ t('views.gallery.shift.summary').replace('{0}', String(shiftCount)) }}
+          </p>
+          <!-- Cada número lleva su nombre accesible en el propio `NumberField`
+               (`aria-label`); el texto de arriba es la leyenda visible. No se usa
+               `<label>` porque no envuelve un control nativo, sólo el componente. -->
+          <div class="flex flex-wrap items-end gap-2">
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.days') }}</span>
+              <NumberField v-model="shiftDays" class="w-20" :aria-label="t('views.gallery.shift.days')" />
+            </div>
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.hours') }}</span>
+              <NumberField v-model="shiftHours" class="w-20" :aria-label="t('views.gallery.shift.hours')" />
+            </div>
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.minutes') }}</span>
+              <NumberField v-model="shiftMinutes" class="w-20" :aria-label="t('views.gallery.shift.minutes')" />
+            </div>
+            <div class="flex flex-col gap-1 text-label-s text-tx-muted">
+              <span>{{ t('views.gallery.shift.seconds') }}</span>
+              <NumberField v-model="shiftSeconds" class="w-20" :aria-label="t('views.gallery.shift.seconds')" />
+            </div>
+          </div>
+          <p class="mt-2 text-label-s text-tx-muted">{{ t('views.gallery.shift.hint') }}</p>
+          <Checkbox v-model="shiftWriteXmp" class="mt-3" :label="t('views.gallery.shift.writeXmp')" />
+        </DialogBody>
+        <DialogFooter>
+          <ActionButton variant="ghost" :label="t('views.gallery.shift.cancel')" @click="shiftOpen = false" />
+          <ActionButton
+            variant="primary"
+            :label="t('views.gallery.shift.apply')"
+            :disabled="!canApplyShift || shifting"
+            @click="applyShift"
+          />
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </div>
 </template>

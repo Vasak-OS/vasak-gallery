@@ -1,10 +1,11 @@
+use crate::indexer::capture_date;
 use crate::indexer::database::{Database, GeolocatedItem, MediaFilter, MediaItem};
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::xmp::{self, normalize_tags, SidecarEdit};
 use once_cell::sync::Lazy;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::Emitter;
 
@@ -157,6 +158,182 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
     })
 }
 
+/// La fecha de captura a fijar, que puede venir incompleta: sólo el año (copias
+/// escaneadas sin fecha completa) o el año y el mes. La hora es opcional y por
+/// omisión es medianoche.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureDateInput {
+    pub year: i32,
+    pub month: Option<u32>,
+    pub day: Option<u32>,
+    #[serde(default)]
+    pub hour: u32,
+    #[serde(default)]
+    pub minute: u32,
+    #[serde(default)]
+    pub second: u32,
+}
+
+/// El desplazamiento con signo que se le aplica a un lote de fechas (el reloj de
+/// la cámara estaba corrido una constante). Cada componente puede ser negativo.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureOffset {
+    #[serde(default)]
+    pub days: i64,
+    #[serde(default)]
+    pub hours: i64,
+    #[serde(default)]
+    pub minutes: i64,
+    #[serde(default)]
+    pub seconds: i64,
+}
+
+/// Lo que devuelve un desplazamiento en lote: cuántas fotos se movieron y, si se
+/// pidió reflejar en XMP, los errores de los sidecars que no se pudieron escribir
+/// (el índice —la fuente de verdad— ya se actualizó igual).
+#[derive(Debug, Clone, Serialize)]
+pub struct ShiftReport {
+    pub updated: usize,
+    pub xmp_errors: Vec<String>,
+}
+
+/// Fija la fecha de captura de una imagen. Canoniza la fecha —que puede venir
+/// incompleta: sólo año, o año y mes— a `YYYY-MM-DD HH:MM:SS` más su precisión, la
+/// escribe en el índice dejándola **fijada** (el escaneo ya no la vuelve a derivar
+/// del EXIF) y, si `write_xmp`, la refleja además en el sidecar XMP de forma
+/// transaccional ([`commit_sidecar_edit`]: el sidecar y la cache se mueven juntos).
+#[tauri::command]
+pub fn set_capture_date(
+    path: String,
+    date: CaptureDateInput,
+    write_xmp: bool,
+) -> Result<(), String> {
+    let (created_at, precision) = capture_date::canonical(
+        date.year,
+        date.month,
+        date.day,
+        date.hour,
+        date.minute,
+        date.second,
+    )
+    .ok_or_else(|| "La fecha indicada no es válida".to_string())?;
+
+    let db = get_db();
+    let write_cache = || {
+        let rows = db
+            .set_capture_date(&path, &created_at, precision.as_str())
+            .map_err(|e| format!("Database error: {e}"))?;
+        // Un UPDATE que no tocó ninguna fila es una ruta que no está indexada: se
+        // informa como error en vez de confirmar una corrección que no se guardó.
+        // En el camino con XMP esto además revierte el sidecar ya escrito.
+        if rows == 0 {
+            return Err("La imagen no está en el índice".to_string());
+        }
+        Ok(())
+    };
+
+    if !write_xmp {
+        return write_cache();
+    }
+
+    let xmp_date = capture_date::xmp_datetime(&created_at, precision)
+        .ok_or_else(|| "No se pudo formatear la fecha para el XMP".to_string())?;
+    commit_sidecar_edit(
+        Path::new(&path),
+        SidecarEdit::CaptureDate(Some(xmp_date)),
+        write_cache,
+    )
+}
+
+/// Desplaza la fecha de captura de varias imágenes por un offset con signo. Aplica
+/// el desplazamiento en el índice en una sola transacción (la fuente de verdad), y
+/// si `write_xmp` refleja cada fecha nueva en su sidecar XMP **best-effort**: un
+/// sidecar que falle NO revierte el desplazamiento ya guardado; se juntan los
+/// errores y se informan. Devuelve cuántas fotos se movieron y esos errores.
+#[tauri::command]
+pub async fn shift_capture_dates(
+    paths: Vec<String>,
+    offset: CaptureOffset,
+    write_xmp: bool,
+) -> Result<ShiftReport, String> {
+    let seconds =
+        capture_date::offset_seconds(offset.days, offset.hours, offset.minutes, offset.seconds);
+    if seconds == 0 {
+        return Err("El desplazamiento es cero: no hay nada que cambiar".to_string());
+    }
+
+    // Un comando síncrono corre en el hilo principal de Tauri; el lote recorre
+    // todas las rutas y, con XMP, lee y reescribe cada sidecar, así que podría
+    // clavar la interfaz. Como `find_duplicate_groups`, se corre en un hilo aparte.
+    tauri::async_runtime::spawn_blocking(move || {
+        shift_capture_dates_impl(get_db(), &paths, seconds, write_xmp)
+    })
+    .await
+    .map_err(|e| format!("Error en el hilo de desplazamiento: {e}"))?
+}
+
+/// La lógica de `shift_capture_dates`, con la base como parámetro para poder
+/// probarla sobre una base en memoria sin el singleton global.
+pub fn shift_capture_dates_impl(
+    db: &Database,
+    paths: &[String],
+    seconds: i64,
+    write_xmp: bool,
+) -> Result<ShiftReport, String> {
+    let updated = db
+        .shift_capture_dates(paths, seconds)
+        .map_err(|e| format!("Database error: {e}"))?;
+
+    let mut xmp_errors = Vec::new();
+    if write_xmp {
+        for (path, _created_at, _precision) in &updated {
+            if let Err(e) = export_capture_date_to_sidecar(db, Path::new(path)) {
+                xmp_errors.push(format!("{path}: {e}"));
+            }
+        }
+    }
+
+    Ok(ShiftReport {
+        updated: updated.len(),
+        xmp_errors,
+    })
+}
+
+/// Exporta al sidecar XMP la fecha que el índice tiene ahora para la imagen,
+/// preservando el resto del documento, bajo el candado por ruta (como el escaneo).
+/// Best-effort: no toca la cache —el índice ya es la fuente de verdad del
+/// desplazamiento en lote—, sólo exporta la fecha para otras aplicaciones.
+/// Re-lee el `created_at` del DB **dentro** del candado por ruta, no el valor que
+/// calculó la transacción del lote: así, si una edición individual cambió la fecha
+/// entre la transacción y esta exportación, el sidecar queda con la fecha vigente
+/// y no se pisa con una más vieja. Si la ruta ya no está indexada, no hace nada.
+fn export_capture_date_to_sidecar(db: &Database, image_path: &Path) -> Result<(), String> {
+    with_path_lock(image_path, || {
+        let path = image_path.to_string_lossy();
+        let Some((created_at, precision)) = db
+            .capture_date_of(&path)
+            .map_err(|e| format!("Database error: {e}"))?
+        else {
+            return Ok(());
+        };
+        let precision =
+            capture_date::Precision::from_column(precision.as_deref().unwrap_or("full"));
+        let Some(xmp_date) = capture_date::xmp_datetime(&created_at, precision) else {
+            return Ok(());
+        };
+        let previous = xmp::read_sidecar_raw(image_path)
+            .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
+        let new_xml = xmp::update_xmp(
+            previous.as_deref().unwrap_or(""),
+            &SidecarEdit::CaptureDate(Some(xmp_date)),
+        );
+        xmp::write_sidecar_atomic(image_path, &new_xml)
+            .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))
+    })
+}
+
 /// Los grupos de candidatos a duplicado del índice: imágenes con hash
 /// perceptual parecido, agrupadas. Cada grupo trae dos o más fotos; la vista de
 /// duplicados las muestra para que la persona elija cuáles descartar.
@@ -242,13 +419,38 @@ pub fn geolocated_media_impl(db: &Database) -> Result<Vec<GeolocatedItem>, Strin
 pub fn clear_cache() -> Result<String, String> {
     let db = get_db();
 
-    db.clear_all()
+    // «Limpiar caché» ya NO es un reset total: conserva las filas con fecha
+    // corregida (date_precision no nulo) y sus miniaturas, y borra el resto. El
+    // reescaneo reconstruye lo borrado y el upsert `ON CONFLICT` no vuelve a pisar
+    // la fecha de las fijadas, así que una corrección sobrevive a Limpiar caché +
+    // reescaneo, con o sin exportación a XMP. Antes borraba todo y las correcciones
+    // se perdían (a diferencia del puntaje y las etiquetas, que el escaneo re-lee
+    // del sidecar).
+    let kept_paths = db
+        .clear_unpinned()
         .map_err(|e| format!("Database error: {}", e))?;
 
     if let Ok(thumbnails_dir) = crate::indexer::thumbnail::get_thumbnails_dir() {
         if thumbnails_dir.exists() {
-            std::fs::remove_dir_all(&thumbnails_dir)
-                .map_err(|e| format!("Error removing thumbnails directory: {}", e))?;
+            let keep: std::collections::HashSet<std::ffi::OsString> = kept_paths
+                .iter()
+                .filter_map(|p| {
+                    crate::indexer::thumbnail::thumbnail_path_for(Path::new(p), &thumbnails_dir)
+                        .file_name()
+                        .map(|name| name.to_os_string())
+                })
+                .collect();
+            let entries = std::fs::read_dir(&thumbnails_dir)
+                .map_err(|e| format!("Error reading thumbnails directory: {}", e))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("Error reading thumbnails directory: {}", e))?;
+                if !keep.contains(&entry.file_name()) {
+                    // Best-effort: una miniatura que no se puede borrar no corta la
+                    // limpieza; el reescaneo la regenera igual.
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
         }
     }
 
@@ -270,6 +472,7 @@ mod tests {
             file_size: 1,
             rating: None,
             tags: Vec::new(),
+            date_precision: None,
         }
     }
 
@@ -722,5 +925,168 @@ mod tests {
             rating, None,
             "sin sidecar previo el valor transitorio quedaría pegado para siempre"
         );
+    }
+
+    fn foto_con_fecha(path: &str, created_at: &str) -> MediaItem {
+        MediaItem {
+            id: 0,
+            original_path: path.to_string(),
+            thumbnail_path: format!("{path}.thumb"),
+            media_type: "image".to_string(),
+            created_at: created_at.to_string(),
+            file_size: 1,
+            rating: None,
+            tags: Vec::new(),
+            date_precision: None,
+        }
+    }
+
+    #[test]
+    fn el_desplazamiento_en_lote_informa_cuantas_movio_y_saltea_las_no_indexadas() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha("/a.jpg", "2024-01-31 23:00:00"))
+            .unwrap();
+        db.insert_or_update_media(&foto_con_fecha("/b.jpg", "2024-03-15 10:00:00"))
+            .unwrap();
+
+        let paths = vec![
+            "/a.jpg".to_string(),
+            "/no-esta.jpg".to_string(),
+            "/b.jpg".to_string(),
+        ];
+        let reporte = shift_capture_dates_impl(&db, &paths, 2 * 3_600, false).unwrap();
+
+        assert_eq!(reporte.updated, 2);
+        assert!(reporte.xmp_errors.is_empty());
+        assert_eq!(
+            db.get_by_path("/a.jpg").unwrap().unwrap().created_at,
+            "2024-02-01 01:00:00"
+        );
+        assert_eq!(
+            db.get_by_path("/b.jpg").unwrap().unwrap().created_at,
+            "2024-03-15 12:00:00"
+        );
+    }
+
+    #[test]
+    fn el_desplazamiento_en_lote_sin_rutas_no_mueve_nada() {
+        let db = Database::in_memory().unwrap();
+        let reporte = shift_capture_dates_impl(&db, &[], 60, false).unwrap();
+        assert_eq!(reporte.updated, 0);
+        assert!(reporte.xmp_errors.is_empty());
+    }
+
+    fn carpeta_temporal(nombre: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("vasak-gallery-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn el_export_al_sidecar_refleja_la_fecha_vigente_del_indice_y_no_una_vieja() {
+        let dir = carpeta_temporal("export-vigente");
+        let imagen = dir.join("a.jpg");
+        let ruta = imagen.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha(&ruta, "2024-03-15 10:00:00"))
+            .unwrap();
+
+        export_capture_date_to_sidecar(&db, &imagen).unwrap();
+        let primero = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+        assert_eq!(primero.capture_date.as_deref(), Some("2024-03-15T10:00:00"));
+
+        // Una edición individual entra entre la transacción del lote y su export.
+        db.set_capture_date(&ruta, "1987-06-01 00:00:00", "month")
+            .unwrap();
+        export_capture_date_to_sidecar(&db, &imagen).unwrap();
+
+        let segundo = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+        assert_eq!(segundo.capture_date.as_deref(), Some("1987-06"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_export_de_una_ruta_no_indexada_no_hace_nada_ni_crea_sidecar() {
+        let dir = carpeta_temporal("export-sin-fila");
+        let imagen = dir.join("fantasma.jpg");
+        let db = Database::in_memory().unwrap();
+
+        export_capture_date_to_sidecar(&db, &imagen).unwrap();
+
+        assert!(xmp::read_sidecar_raw(&imagen).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_lote_con_xmp_escribe_en_el_sidecar_la_fecha_desplazada() {
+        let dir = carpeta_temporal("lote-xmp");
+        let imagen = dir.join("b.jpg");
+        let ruta = imagen.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha(&ruta, "2024-01-31 23:00:00"))
+            .unwrap();
+
+        let reporte = shift_capture_dates_impl(&db, &[ruta], 2 * 3_600, true).unwrap();
+
+        assert_eq!(reporte.updated, 1);
+        assert!(reporte.xmp_errors.is_empty(), "{:?}", reporte.xmp_errors);
+        let leido = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+        assert_eq!(leido.capture_date.as_deref(), Some("2024-02-01T01:00:00"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_candado_mantiene_sidecar_y_indice_consistentes_bajo_concurrencia() {
+        let dir = carpeta_temporal("candado-concurrente");
+        let imagen = dir.join("x.jpg");
+        let ruta = imagen.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha(&ruta, "2024-03-15 10:00:00"))
+            .unwrap();
+
+        for vuelta in 0..100 {
+            // Estado de partida: el índice y el sidecar en V1.
+            db.set_capture_date(&ruta, "2024-03-15 10:00:00", "full")
+                .unwrap();
+            let v1 = xmp::update_xmp(
+                "",
+                &SidecarEdit::CaptureDate(Some("2024-03-15T10:00:00".to_string())),
+            );
+            xmp::write_sidecar_atomic(&imagen, &v1).unwrap();
+
+            std::thread::scope(|s| {
+                // A: edición individual con XMP a V2 (sidecar y índice bajo el candado).
+                let a = s.spawn(|| {
+                    commit_sidecar_edit(
+                        &imagen,
+                        SidecarEdit::CaptureDate(Some("2025-07-20T08:30:00".to_string())),
+                        || {
+                            db.set_capture_date(&ruta, "2025-07-20 08:30:00", "full")
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        },
+                    )
+                });
+                // B: exportación del lote, que relee el índice bajo el mismo candado.
+                let b = s.spawn(|| export_capture_date_to_sidecar(&db, &imagen));
+                a.join().unwrap().unwrap();
+                b.join().unwrap().unwrap();
+            });
+
+            // Sea cual sea el orden, el sidecar dice lo mismo que el índice.
+            let (created_at, precision) = db.capture_date_of(&ruta).unwrap().unwrap();
+            let esperado = capture_date::xmp_datetime(
+                &created_at,
+                capture_date::Precision::from_column(precision.as_deref().unwrap_or("full")),
+            );
+            let sidecar = xmp::parse_xmp(&xmp::read_sidecar_raw(&imagen).unwrap().unwrap());
+            assert_eq!(
+                sidecar.capture_date, esperado,
+                "vuelta {vuelta}: sidecar e índice se desincronizaron"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,6 +22,7 @@ const NS_RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const NS_DC: &str = "http://purl.org/dc/elements/1.1/";
 const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
+const NS_EXIF: &str = "http://ns.adobe.com/exif/1.0/";
 
 /// El puntaje y las etiquetas de una imagen, tal como viven en el sidecar.
 /// `rating` es `None` cuando la imagen no tiene puntaje asignado; `Some(0)` es
@@ -30,6 +31,13 @@ const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
 pub struct XmpMetadata {
     pub rating: Option<u8>,
     pub tags: Vec<String>,
+    /// La fecha de captura en formato XMP (ISO 8601, posiblemente truncado:
+    /// `YYYY`, `YYYY-MM` o `YYYY-MM-DDTHH:MM:SS`), tal como viaja en el sidecar.
+    /// `None` cuando no hay fecha en el documento. Se lee de `exif:DateTimeOriginal`
+    /// —preferido— o, si no está, de `xmp:CreateDate`, y se escribe en los dos.
+    /// La galería no la usa para su índice (la fecha efectiva vive en la base,
+    /// corregible aparte): es un dato portable para otras aplicaciones.
+    pub capture_date: Option<String>,
 }
 
 /// Las propiedades XMP que el parser y el editor reconocen, identificadas por
@@ -44,6 +52,10 @@ enum Prop {
     Hierarchical,
     Li,
     Description,
+    /// `exif:DateTimeOriginal`: la fecha de captura preferida.
+    ExifDate,
+    /// `xmp:CreateDate`: la otra forma habitual de la fecha de captura.
+    CreateDate,
     Other,
 }
 
@@ -77,6 +89,10 @@ fn classify_element(resolver: &NamespaceResolver, name: QName) -> Prop {
         Prop::Li
     } else if prop_matches(&res, local, NS_RDF, "Description") {
         Prop::Description
+    } else if prop_matches(&res, local, NS_EXIF, "DateTimeOriginal") {
+        Prop::ExifDate
+    } else if prop_matches(&res, local, NS_XMP, "CreateDate") {
+        Prop::CreateDate
     } else {
         Prop::Other
     }
@@ -185,6 +201,15 @@ pub fn build_xmp(meta: &XmpMetadata) -> String {
         let rating = rating.min(5);
         body.push_str(&format!("   <xmp:Rating>{rating}</xmp:Rating>\n"));
     }
+    // La fecha va en las dos propiedades que leen las otras aplicaciones:
+    // `exif:DateTimeOriginal` (la que mira digiKam) y `xmp:CreateDate`.
+    if let Some(date) = &meta.capture_date {
+        let date = escape(date);
+        body.push_str(&format!(
+            "   <exif:DateTimeOriginal>{date}</exif:DateTimeOriginal>\n"
+        ));
+        body.push_str(&format!("   <xmp:CreateDate>{date}</xmp:CreateDate>\n"));
+    }
     if !meta.tags.is_empty() {
         body.push_str(&bag_block("dc:subject", &meta.tags));
         body.push_str(&bag_block("lr:hierarchicalSubject", &meta.tags));
@@ -197,6 +222,7 @@ pub fn build_xmp(meta: &XmpMetadata) -> String {
   <rdf:Description rdf:about=\"\"\n\
     xmlns:xmp=\"{NS_XMP}\"\n\
     xmlns:dc=\"{NS_DC}\"\n\
+    xmlns:exif=\"{NS_EXIF}\"\n\
     xmlns:lr=\"{NS_LR}\">\n\
 {body}  </rdf:Description>\n\
  </rdf:RDF>\n\
@@ -222,6 +248,41 @@ fn rating_from_attrs(resolver: &NamespaceResolver, start: &BytesStart) -> Option
     None
 }
 
+/// Busca la fecha de captura entre los atributos de un `rdf:Description` (algunas
+/// aplicaciones la escriben como atributo y no como elemento hijo). Rellena
+/// `exif` con `exif:DateTimeOriginal` y `create` con `xmp:CreateDate`, cada uno
+/// sólo si todavía está vacío, resolviendo el namespace del atributo. El valor se
+/// desescapa con la normalización de atributos de XML 1.0.
+fn read_date_attrs(
+    resolver: &NamespaceResolver,
+    start: &BytesStart,
+    exif: &mut Option<String>,
+    create: &mut Option<String>,
+) {
+    for attr in start.attributes().flatten() {
+        let (res, local) = resolver.resolve_attribute(attr.key);
+        let local = local.as_ref();
+        let is_exif = exif.is_none() && prop_matches(&res, local, NS_EXIF, "DateTimeOriginal");
+        let is_create = create.is_none() && prop_matches(&res, local, NS_XMP, "CreateDate");
+        if !is_exif && !is_create {
+            continue;
+        }
+        let value = match attr.normalized_value(XmlVersion::Implicit1_0) {
+            Ok(v) => v.into_owned(),
+            Err(_) => attr.value.clone().into_owned(),
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if is_exif {
+            *exif = Some(value.to_string());
+        } else {
+            *create = Some(value.to_string());
+        }
+    }
+}
+
 /// Lee puntaje y tags de un documento XMP. Es tolerante a propósito:
 ///
 /// - el puntaje se toma tanto si `xmp:Rating` viene como atributo de
@@ -238,12 +299,21 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     let mut rating: Option<u8> = None;
     let mut tags: Vec<String> = Vec::new();
     let mut hierarchical: Vec<String> = Vec::new();
+    // La fecha de captura, por separado según su propiedad: se prefiere
+    // `exif:DateTimeOriginal` y, si no está, se cae a `xmp:CreateDate`.
+    let mut exif_date: Option<String> = None;
+    let mut create_date: Option<String> = None;
 
     // En qué contenedor de tags y en qué texto estamos parados.
     let mut in_subject = false;
     let mut in_hierarchical = false;
     let mut in_li = false;
     let mut in_rating_elem = false;
+    let mut in_exif_date = false;
+    let mut in_create_date = false;
+    // El texto de una fecha que viene como elemento hijo, armado por tramos igual
+    // que el de un `rdf:li`.
+    let mut date_text = String::new();
     // El texto de un `rdf:li` se arma por tramos: el `Event::Text` y las
     // entidades (`Event::GeneralRef`) llegan por separado y van al mismo buffer,
     // que se vuelca cuando el `li` cierra. Así un tag con `&`, `<` o acentos
@@ -259,10 +329,19 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     if rating.is_none() {
                         rating = rating_from_attrs(reader.resolver(), &e);
                     }
+                    read_date_attrs(reader.resolver(), &e, &mut exif_date, &mut create_date);
                 }
                 Prop::Subject => in_subject = true,
                 Prop::Hierarchical => in_hierarchical = true,
                 Prop::Rating => in_rating_elem = true,
+                Prop::ExifDate => {
+                    in_exif_date = true;
+                    date_text.clear();
+                }
+                Prop::CreateDate => {
+                    in_create_date = true;
+                    date_text.clear();
+                }
                 Prop::Li => {
                     in_li = true;
                     li_text.clear();
@@ -270,12 +349,13 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                 Prop::Other => {}
             },
             Ok(Event::Empty(e)) => {
-                // Un `rdf:Description` autocontenido puede llevar el puntaje como
-                // atributo y no tener hijos.
-                if classify_element(reader.resolver(), e.name()) == Prop::Description
-                    && rating.is_none()
-                {
-                    rating = rating_from_attrs(reader.resolver(), &e);
+                // Un `rdf:Description` autocontenido puede llevar el puntaje y la
+                // fecha como atributos y no tener hijos.
+                if classify_element(reader.resolver(), e.name()) == Prop::Description {
+                    if rating.is_none() {
+                        rating = rating_from_attrs(reader.resolver(), &e);
+                    }
+                    read_date_attrs(reader.resolver(), &e, &mut exif_date, &mut create_date);
                 }
             }
             Ok(Event::Text(e)) => {
@@ -284,25 +364,31 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     if let Some(parsed) = parse_rating(&text) {
                         rating = Some(parsed);
                     }
+                } else if in_exif_date || in_create_date {
+                    date_text.push_str(&text);
                 } else if in_li {
                     li_text.push_str(&text);
                 }
             }
-            // Una entidad dentro de un tag (`&amp;`, `&#233;`): se resuelve y se
-            // suma al texto del `li`. Dentro del puntaje no se esperan entidades
-            // (es numérico), así que ahí se ignoran.
+            // Una entidad dentro de un tag o de la fecha (`&amp;`, `&#233;`): se
+            // resuelve y se suma al mismo buffer que su `Event::Text`. Dentro del
+            // puntaje no se esperan entidades (es numérico), así que ahí se ignoran.
             Ok(Event::GeneralRef(reference)) => {
-                if in_li {
-                    if let Some(ch) = resolve_entity(&reference) {
+                if let Some(ch) = resolve_entity(&reference) {
+                    if in_exif_date || in_create_date {
+                        date_text.push(ch);
+                    } else if in_li {
                         li_text.push(ch);
                     }
                 }
             }
-            // Un tag puede venir en una sección CDATA (`<![CDATA[Playa & mar]]>`):
-            // su contenido es literal (no se desescapa) y se suma al texto del
-            // `li`. Sin esto se perdía el tag entero.
+            // El texto puede venir en una sección CDATA (`<![CDATA[Playa & mar]]>`):
+            // su contenido es literal (no se desescapa) y se suma al buffer que
+            // corresponda. Sin esto se perdía el valor entero.
             Ok(Event::CData(e)) => {
-                if in_li {
+                if in_exif_date || in_create_date {
+                    date_text.push_str(&e);
+                } else if in_li {
                     li_text.push_str(&e);
                 }
             }
@@ -310,6 +396,22 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                 Prop::Subject => in_subject = false,
                 Prop::Hierarchical => in_hierarchical = false,
                 Prop::Rating => in_rating_elem = false,
+                Prop::ExifDate => {
+                    in_exif_date = false;
+                    let value = date_text.trim();
+                    if exif_date.is_none() && !value.is_empty() {
+                        exif_date = Some(value.to_string());
+                    }
+                    date_text.clear();
+                }
+                Prop::CreateDate => {
+                    in_create_date = false;
+                    let value = date_text.trim();
+                    if create_date.is_none() && !value.is_empty() {
+                        create_date = Some(value.to_string());
+                    }
+                    date_text.clear();
+                }
                 Prop::Li => {
                     in_li = false;
                     let value = li_text.trim();
@@ -336,7 +438,11 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
         tags = hierarchical;
     }
 
-    XmpMetadata { rating, tags }
+    XmpMetadata {
+        rating,
+        tags,
+        capture_date: exif_date.or(create_date),
+    }
 }
 
 /// La ruta del sidecar de una imagen: su ruta completa con `.xmp` agregado
@@ -437,14 +543,18 @@ pub fn write_sidecar_atomic(image_path: &Path, xml: &str) -> io::Result<()> {
     }
 }
 
-/// La edición que se le pide al sidecar: fijar el puntaje **o** las etiquetas.
-/// Siempre una sola a la vez, porque el otro campo se conserva tal cual venga en
-/// el documento, sin reinterpretarlo. `Rating(None)` quita el puntaje; `Tags`
-/// con una lista vacía quita las etiquetas.
+/// La edición que se le pide al sidecar: fijar el puntaje, las etiquetas **o** la
+/// fecha de captura. Siempre una sola a la vez, porque los otros campos se
+/// conservan tal cual vengan en el documento, sin reinterpretarlos. `Rating(None)`
+/// quita el puntaje; `Tags` con una lista vacía quita las etiquetas;
+/// `CaptureDate(None)` quita la fecha. El valor de `CaptureDate` es la fecha ya
+/// formateada para XMP (ISO 8601, posiblemente truncada: `YYYY`, `YYYY-MM` o
+/// `YYYY-MM-DDTHH:MM:SS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarEdit {
     Rating(Option<u8>),
     Tags(Vec<String>),
+    CaptureDate(Option<String>),
 }
 
 /// Aplica una edición al documento XMP **preservando el resto del árbol**: toca
@@ -468,6 +578,7 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
     match edit {
         SidecarEdit::Rating(rating) => meta.rating = *rating,
         SidecarEdit::Tags(tags) => meta.tags = tags.clone(),
+        SidecarEdit::CaptureDate(date) => meta.capture_date = date.clone(),
     }
     build_xmp(&meta)
 }
@@ -477,9 +588,10 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
 /// nuevo dentro del primer `rdf:Description`. Devuelve `None` cuando no puede
 /// (XML mal formado o sin `rdf:Description`), para que [`update_xmp`] regenere.
 fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
-    let (replace_rating, replace_tags) = match edit {
-        SidecarEdit::Rating(_) => (true, false),
-        SidecarEdit::Tags(_) => (false, true),
+    let (replace_rating, replace_tags, replace_date) = match edit {
+        SidecarEdit::Rating(_) => (true, false, false),
+        SidecarEdit::Tags(_) => (false, true, false),
+        SidecarEdit::CaptureDate(_) => (false, false, true),
     };
 
     let mut reader = NsReader::from_str(existing);
@@ -506,16 +618,22 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     continue;
                 }
                 let kind = classify_element(reader.resolver(), e.name());
-                if is_replaced(kind, replace_rating, replace_tags) {
+                if is_replaced(kind, replace_rating, replace_tags, replace_date) {
                     skip_depth = 1;
                     continue;
                 }
                 if kind == Prop::Description {
                     // Todo `rdf:Description` se reescribe para sacarle el atributo
-                    // `xmp:Rating` canónico (si se edita el puntaje): si no, un
-                    // puntaje en un segundo Description sobreviviría a `Rating(None)`
-                    // y el reindex lo restauraría. La inyección va sólo en el primero.
-                    let start = rewrite_description_start(reader.resolver(), &e, replace_rating);
+                    // canónico de la propiedad editada (el `xmp:Rating`, o las fechas
+                    // `exif:DateTimeOriginal`/`xmp:CreateDate`): si no, uno que esté en
+                    // un segundo Description sobreviviría a un borrado y el reindex lo
+                    // restauraría. La inyección va sólo en el primero.
+                    let start = rewrite_description_start(
+                        reader.resolver(),
+                        &e,
+                        replace_rating,
+                        replace_date,
+                    );
                     writer.write_event(Event::Start(start)).ok()?;
                     if !injected {
                         write_injected(&mut writer, edit);
@@ -531,11 +649,16 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     continue;
                 }
                 let kind = classify_element(reader.resolver(), e.name());
-                if is_replaced(kind, replace_rating, replace_tags) {
+                if is_replaced(kind, replace_rating, replace_tags, replace_date) {
                     continue;
                 }
                 if kind == Prop::Description {
-                    let start = rewrite_description_start(reader.resolver(), &e, replace_rating);
+                    let start = rewrite_description_start(
+                        reader.resolver(),
+                        &e,
+                        replace_rating,
+                        replace_date,
+                    );
                     if !injected {
                         let end = start.to_end().into_owned();
                         writer.write_event(Event::Start(start)).ok()?;
@@ -576,22 +699,25 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
 
 /// ¿Este elemento es la propiedad vieja que la edición reemplaza (y por lo tanto
 /// se descarta)?
-fn is_replaced(kind: Prop, replace_rating: bool, replace_tags: bool) -> bool {
+fn is_replaced(kind: Prop, replace_rating: bool, replace_tags: bool, replace_date: bool) -> bool {
     (replace_rating && kind == Prop::Rating)
         || (replace_tags && matches!(kind, Prop::Subject | Prop::Hierarchical))
+        || (replace_date && matches!(kind, Prop::ExifDate | Prop::CreateDate))
 }
 
-/// Reescribe el `<rdf:Description ...>` de apertura: saca el atributo
-/// `xmp:Rating` canónico si se edita el puntaje (para no dejar dos) y reescribe
-/// el resto de los atributos tal cual.
+/// Reescribe el `<rdf:Description ...>` de apertura: saca el atributo canónico de
+/// la propiedad que se edita (el `xmp:Rating` si se edita el puntaje, o las fechas
+/// `exif:DateTimeOriginal`/`xmp:CreateDate` si se edita la fecha, para no dejar
+/// dos) y reescribe el resto de los atributos tal cual.
 ///
 /// No toca las declaraciones de namespace: la propiedad inyectada se declara sus
 /// propios prefijos canónicos ([`write_injected`]), así que no importa a qué URI
-/// ligue este `Description` los prefijos `xmp`/`dc`/`lr`.
+/// ligue este `Description` los prefijos `xmp`/`dc`/`lr`/`exif`.
 fn rewrite_description_start(
     resolver: &NamespaceResolver,
     e: &BytesStart,
     drop_rating_attr: bool,
+    drop_date_attr: bool,
 ) -> BytesStart<'static> {
     let name = e.name();
     let mut out = BytesStart::new(name.as_ref().to_string());
@@ -599,9 +725,16 @@ fn rewrite_description_start(
     for attr in e.attributes().flatten() {
         let key = attr.key;
         let key_str = key.as_ref();
-        if drop_rating_attr {
+        if drop_rating_attr || drop_date_attr {
             let (res, local) = resolver.resolve_attribute(key);
-            if prop_matches(&res, local.as_ref(), NS_XMP, "Rating") {
+            let local = local.as_ref();
+            if drop_rating_attr && prop_matches(&res, local, NS_XMP, "Rating") {
+                continue;
+            }
+            if drop_date_attr
+                && (prop_matches(&res, local, NS_EXIF, "DateTimeOriginal")
+                    || prop_matches(&res, local, NS_XMP, "CreateDate"))
+            {
                 continue;
             }
         }
@@ -643,6 +776,22 @@ fn write_injected(writer: &mut Writer<Vec<u8>>, edit: &SidecarEdit) {
         }
         // Quitar las etiquetas: no se inyecta nada.
         SidecarEdit::Tags(_) => {}
+        // La fecha va en las dos propiedades, cada una con su namespace canónico.
+        SidecarEdit::CaptureDate(Some(date)) => {
+            let date = escape(date);
+            out.extend_from_slice(
+                format!(
+                    "   <exif:DateTimeOriginal xmlns:exif=\"{NS_EXIF}\">{date}</exif:DateTimeOriginal>\n"
+                )
+                .as_bytes(),
+            );
+            out.extend_from_slice(
+                format!("   <xmp:CreateDate xmlns:xmp=\"{NS_XMP}\">{date}</xmp:CreateDate>\n")
+                    .as_bytes(),
+            );
+        }
+        // Quitar la fecha: no se inyecta nada (la vieja ya se descartó).
+        SidecarEdit::CaptureDate(None) => {}
     }
 }
 
@@ -660,6 +809,7 @@ mod tests {
         XmpMetadata {
             rating,
             tags: tags(t),
+            capture_date: None,
         }
     }
 
@@ -1121,6 +1271,7 @@ mod tests {
         let xml = build_xmp(&XmpMetadata {
             rating: None,
             tags: limpio,
+            capture_date: None,
         });
         assert_eq!(parse_xmp(&xml).tags, tags(&["ab"]));
     }
@@ -1620,5 +1771,158 @@ mod tests {
         }
         assert_eq!(profundidad, 0, "quedaron elementos sin cerrar:\n{xml}");
         assert_eq!(parse_xmp(&xml).rating, Some(3), "{xml}");
+    }
+
+    // ---- Fecha de captura (#91) ----
+
+    fn con_fecha(rating: Option<u8>, t: &[&str], fecha: &str) -> XmpMetadata {
+        XmpMetadata {
+            rating,
+            tags: tags(t),
+            capture_date: Some(fecha.to_string()),
+        }
+    }
+
+    #[test]
+    fn la_fecha_hace_roundtrip_por_build_y_parse() {
+        for fecha in ["2024-03-15T10:30:05", "1987-06", "1987"] {
+            let xml = build_xmp(&con_fecha(Some(4), &["playa"], fecha));
+            let leido = parse_xmp(&xml);
+            assert_eq!(leido.capture_date.as_deref(), Some(fecha), "{xml}");
+            assert_eq!(leido.rating, Some(4));
+            assert_eq!(leido.tags, tags(&["playa"]));
+        }
+    }
+
+    #[test]
+    fn sin_fecha_el_xmp_no_escribe_las_propiedades() {
+        let xml = build_xmp(&meta(Some(3), &[]));
+        assert!(!xml.contains("DateTimeOriginal"), "{xml}");
+        assert!(!xml.contains("CreateDate"), "{xml}");
+        assert_eq!(parse_xmp(&xml).capture_date, None);
+    }
+
+    #[test]
+    fn la_fecha_se_lee_de_un_elemento_de_exif() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/"><exif:DateTimeOriginal>2020-01-02T03:04:05</exif:DateTimeOriginal></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        assert_eq!(
+            parse_xmp(xml).capture_date.as_deref(),
+            Some("2020-01-02T03:04:05")
+        );
+    }
+
+    #[test]
+    fn la_fecha_se_lee_de_un_atributo_del_description() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2020-01-02T03:04:05"/></rdf:RDF></x:xmpmeta>"#;
+        assert_eq!(
+            parse_xmp(xml).capture_date.as_deref(),
+            Some("2020-01-02T03:04:05")
+        );
+    }
+
+    #[test]
+    fn la_fecha_cae_a_xmp_create_date_si_no_hay_exif() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:CreateDate>1999-12-31</xmp:CreateDate></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        assert_eq!(parse_xmp(xml).capture_date.as_deref(), Some("1999-12-31"));
+    }
+
+    #[test]
+    fn la_fecha_de_exif_gana_sobre_la_de_xmp() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:exif="http://ns.adobe.com/exif/1.0/"><xmp:CreateDate>1999-12-31</xmp:CreateDate><exif:DateTimeOriginal>2001-02-03</exif:DateTimeOriginal></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        assert_eq!(parse_xmp(xml).capture_date.as_deref(), Some("2001-02-03"));
+    }
+
+    #[test]
+    fn una_fecha_vacia_no_cuenta() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/"><exif:DateTimeOriginal>  </exif:DateTimeOriginal></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        assert_eq!(parse_xmp(xml).capture_date, None);
+    }
+
+    #[test]
+    fn editar_la_fecha_conserva_el_puntaje_y_los_tags() {
+        let base = build_xmp(&meta(Some(5), &["playa", "familia"]));
+
+        let editado = update_xmp(
+            &base,
+            &SidecarEdit::CaptureDate(Some("2024-03-15T10:30:05".to_string())),
+        );
+
+        let leido = parse_xmp(&editado);
+        assert_eq!(leido.capture_date.as_deref(), Some("2024-03-15T10:30:05"));
+        assert_eq!(leido.rating, Some(5));
+        assert_eq!(leido.tags, tags(&["playa", "familia"]));
+    }
+
+    #[test]
+    fn editar_la_fecha_en_un_sidecar_nuevo_lo_crea() {
+        let editado = update_xmp("", &SidecarEdit::CaptureDate(Some("1987".to_string())));
+        assert_eq!(parse_xmp(&editado).capture_date.as_deref(), Some("1987"));
+    }
+
+    #[test]
+    fn editar_la_fecha_reemplaza_la_anterior_sin_duplicarla() {
+        let base = build_xmp(&con_fecha(None, &[], "2000-01-01T00:00:00"));
+
+        let editado = update_xmp(
+            &base,
+            &SidecarEdit::CaptureDate(Some("2024-03-15T10:30:05".to_string())),
+        );
+
+        assert_eq!(
+            editado.matches("</exif:DateTimeOriginal>").count(),
+            1,
+            "{editado}"
+        );
+        assert_eq!(editado.matches("</xmp:CreateDate>").count(), 1, "{editado}");
+        assert!(!editado.contains("2000-01-01"), "{editado}");
+        assert_eq!(
+            parse_xmp(&editado).capture_date.as_deref(),
+            Some("2024-03-15T10:30:05")
+        );
+    }
+
+    #[test]
+    fn limpiar_la_fecha_la_quita_y_conserva_lo_demas() {
+        let base = build_xmp(&con_fecha(Some(2), &["x"], "2024-03-15T10:30:05"));
+
+        let editado = update_xmp(&base, &SidecarEdit::CaptureDate(None));
+
+        let leido = parse_xmp(&editado);
+        assert_eq!(leido.capture_date, None, "{editado}");
+        assert_eq!(leido.rating, Some(2));
+        assert_eq!(leido.tags, tags(&["x"]));
+    }
+
+    #[test]
+    fn limpiar_la_fecha_quita_tambien_la_que_viene_como_atributo() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2020-01-02T03:04:05"/></rdf:RDF></x:xmpmeta>"#;
+        let editado = update_xmp(xml, &SidecarEdit::CaptureDate(None));
+        assert_eq!(parse_xmp(&editado).capture_date, None, "{editado}");
+    }
+
+    #[test]
+    fn editar_el_puntaje_conserva_la_fecha() {
+        let base = build_xmp(&con_fecha(None, &[], "2024-03-15T10:30:05"));
+        let editado = update_xmp(&base, &SidecarEdit::Rating(Some(4)));
+        let leido = parse_xmp(&editado);
+        assert_eq!(leido.rating, Some(4));
+        assert_eq!(leido.capture_date.as_deref(), Some("2024-03-15T10:30:05"));
+    }
+
+    #[test]
+    fn la_fecha_con_caracteres_especiales_se_escapa_al_escribir() {
+        let xml = build_xmp(&con_fecha(None, &[], "a&b<c"));
+        assert!(xml.contains("a&amp;b&lt;c"), "{xml}");
+        assert!(!xml.contains("a&b<c"), "{xml}");
+    }
+
+    #[test]
+    fn la_fecha_con_caracteres_especiales_vuelve_igual_tras_parsear() {
+        let xml = build_xmp(&con_fecha(None, &[], "a&b<c"));
+        assert_eq!(
+            parse_xmp(&xml).capture_date.as_deref(),
+            Some("a&b<c"),
+            "{xml}"
+        );
     }
 }

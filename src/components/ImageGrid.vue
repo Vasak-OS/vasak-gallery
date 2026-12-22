@@ -142,6 +142,11 @@ async function loadImages() {
 	} catch (err) {
 		if (loadId !== latestLoadId) return;
 		error.value = err instanceof Error ? err.message : t('components.imageGrid.loadError');
+		// Una carga que falló no deja resultados de la consulta anterior: si no se
+		// vacían, `currentPaths()` seguiría devolviendo las rutas de la carpeta vieja
+		// y una acción en lote caería sobre ellas aunque ya se eligió otra.
+		images.value = [];
+		emitTimeline();
 	} finally {
 		if (loadId === latestLoadId) isLoading.value = false;
 	}
@@ -280,6 +285,11 @@ function updateItem(updated: MediaItem) {
 	if (index !== -1) images.value[index] = { ...images.value[index], ...updated };
 }
 
+/** Las rutas de lo que la grilla muestra ahora, para una acción en lote. */
+function currentPaths(): string[] {
+	return images.value.map((item) => item.original_path);
+}
+
 defineExpose({
 	updateItem,
 	loadImages,
@@ -290,7 +300,9 @@ defineExpose({
 	setDateRange,
 	sortBy,
 	scrollToMonth,
+	currentPaths,
 	isLoading,
+	error,
 });
 </script>
 

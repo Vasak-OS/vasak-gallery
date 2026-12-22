@@ -75,8 +75,13 @@ describe('los botones del visor', () => {
 		const icons = buttons.map((b) => b.props('icon'));
 		const isStar = (icon: string) => icon === 'starred' || icon === 'non-starred';
 		const navigation = buttons.filter((b) => !isStar(b.props('icon')));
-		expect(navigation.map((b) => b.props('icon'))).toEqual(['window-close', 'go-previous', 'go-next']);
-		expect(navigation.every((b) => b.props('variant') === 'overlay')).toBe(true);
+		// «Editar la fecha» vive en el panel de metadata, no sobre la imagen: es
+		// un botón con texto y no entra en el grupo de los de superposición.
+		const isEditDate = (icon: string) => icon === 'document-edit';
+		const overlay = navigation.filter((b) => !isEditDate(b.props('icon')));
+		expect(overlay.map((b) => b.props('icon'))).toEqual(['window-close', 'go-previous', 'go-next']);
+		expect(overlay.every((b) => b.props('variant') === 'overlay')).toBe(true);
+		expect(navigation.filter((b) => isEditDate(b.props('icon')))).toHaveLength(1);
 		expect(icons.filter(isStar)).toHaveLength(5);
 	});
 
@@ -85,9 +90,13 @@ describe('los botones del visor', () => {
 		await openViewer(items[1] as MediaItem, items);
 
 		const buttons = [...(panel()?.querySelectorAll('button') ?? [])];
-		const names = buttons.map((b) => b.getAttribute('aria-label'));
-		// Ni un botón sin nombre, sean los de navegación o las estrellas...
-		expect(names.every((name) => typeof name === 'string' && name !== '')).toBe(true);
+		// El nombre accesible es el aria-label o, si el botón muestra texto (los de
+		// editar la fecha), ese texto visible.
+		const accessibleName = (b: HTMLElement) =>
+			b.getAttribute('aria-label')?.trim() || b.textContent?.trim() || '';
+		const names = buttons.map(accessibleName);
+		// Ni un botón sin nombre, sean los de navegación, las estrellas o la fecha...
+		expect(names.every((name) => name !== '')).toBe(true);
 		// ...y los de cerrar y navegar siguen llamándose como siempre.
 		expect(names.slice(0, 3)).toEqual([
 			'components.lightbox.close',
