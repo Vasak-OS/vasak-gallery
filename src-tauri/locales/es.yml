@@ -95,6 +95,7 @@ views:
     deleted: '{0} fotos actualizadas'
     renameError: 'No se pudo renombrar la etiqueta: {0}'
     deleteError: 'No se pudo borrar la etiqueta: {0}'
+    partialChangeWarning: Algunas fotos ya podrían haber cambiado antes del error. Se recargó el árbol; revisá el resultado y reintentá si hace falta.
 
 components:
   contextMenu:

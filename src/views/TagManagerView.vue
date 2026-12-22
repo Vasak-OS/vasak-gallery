@@ -77,8 +77,10 @@ function act(action: TagAction, node: TagNode) {
 	} else if (action === 'rename') {
 		renameTarget.value = node;
 		renameValue.value = node.path;
+		renameFailed.value = false;
 	} else {
 		deleteTarget.value = node;
+		deleteFailed.value = false;
 	}
 }
 
@@ -86,6 +88,10 @@ function act(action: TagAction, node: TagNode) {
 const renameTarget = ref<TagNode | null>(null);
 const renameValue = ref('');
 const renaming = ref(false);
+// Un renombrado que falló a mitad: la reescritura no es atómica entre imágenes,
+// así que pudo tocar algunas antes del error. Se avisa dentro del diálogo —que
+// queda abierto para reintentar— además del aviso efímero.
+const renameFailed = ref(false);
 
 /** La ruta escrita, normalizada como la normaliza el backend (tramos recortados). */
 const renameNormalized = computed(() => normalizeTagPath(renameValue.value));
@@ -126,6 +132,7 @@ async function confirmRename() {
 	const target = renameTarget.value;
 	if (!target || !canRename.value) return;
 	renaming.value = true;
+	renameFailed.value = false;
 	try {
 		const changed = await renameTag(target.path, renameValue.value);
 		renameTarget.value = null;
@@ -137,8 +144,9 @@ async function confirmRename() {
 			'error'
 		);
 		// El renombrado no es atómico entre imágenes: puede haber cambiado algunas
-		// antes de fallar. Se recarga el árbol para que no muestre un estado viejo;
-		// el diálogo queda abierto para reintentar.
+		// antes de fallar. Se recarga el árbol para que no muestre un estado viejo
+		// y se avisa dentro del diálogo, que queda abierto para reintentar.
+		renameFailed.value = true;
 		await load();
 	} finally {
 		renaming.value = false;
@@ -148,11 +156,14 @@ async function confirmRename() {
 // ─── Borrar ──────────────────────────────────────────────────────────────────
 const deleteTarget = ref<TagNode | null>(null);
 const deleting = ref(false);
+// Igual que el renombrado: un borrado que falló a mitad pudo tocar algunas fotos.
+const deleteFailed = ref(false);
 
 async function confirmDelete() {
 	const target = deleteTarget.value;
 	if (!target || deleting.value) return;
 	deleting.value = true;
+	deleteFailed.value = false;
 	try {
 		const changed = await deleteTag(target.path);
 		deleteTarget.value = null;
@@ -164,6 +175,8 @@ async function confirmDelete() {
 			'error'
 		);
 		// Igual que al renombrar: pudo borrar en algunas imágenes antes de fallar.
+		// Se recarga el árbol y se avisa dentro del diálogo, que queda abierto.
+		deleteFailed.value = true;
 		await load();
 	} finally {
 		deleting.value = false;
@@ -237,6 +250,9 @@ async function confirmDelete() {
           <AlertMessage v-else-if="isMerge" tone="warning" icon="dialog-warning" class="mt-3">
             {{ t('views.tags.mergeWarning').replace('{0}', () => renameNormalized) }}
           </AlertMessage>
+          <AlertMessage v-if="renameFailed" tone="warning" icon="dialog-warning" class="mt-3">
+            {{ t('views.tags.partialChangeWarning') }}
+          </AlertMessage>
         </DialogBody>
         <DialogFooter>
           <ActionButton variant="ghost" :label="t('views.tags.cancel')" @click="renameTarget = null" />
@@ -260,6 +276,9 @@ async function confirmDelete() {
           <p class="text-body-m text-tx-muted">
             {{ t('views.tags.deleteBody').replace('{0}', () => deleteTarget?.path ?? '') }}
           </p>
+          <AlertMessage v-if="deleteFailed" tone="warning" icon="dialog-warning" class="mt-3">
+            {{ t('views.tags.partialChangeWarning') }}
+          </AlertMessage>
         </DialogBody>
         <DialogFooter>
           <ActionButton variant="ghost" :label="t('views.tags.cancel')" @click="deleteTarget = null" />
