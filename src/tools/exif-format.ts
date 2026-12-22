@@ -49,6 +49,16 @@ function trimNumber(value: number): string {
 	return Number.parseFloat(value.toFixed(1)).toString();
 }
 
+/** El máximo común divisor de dos enteros no negativos, para reducir fracciones. */
+function gcd(a: number, b: number): number {
+	let x = Math.abs(a);
+	let y = Math.abs(b);
+	while (y !== 0) {
+		[x, y] = [y, x % y];
+	}
+	return x || 1;
+}
+
 /**
  * Marca y modelo en una sola línea, sin repetir la marca cuando el modelo ya la
  * incluye («Canon» + «Canon EOS R5» → «Canon EOS R5»). Se compara contra la
@@ -67,25 +77,29 @@ export function cameraLabel(make: string | null, model: string | null): string |
 }
 
 /**
- * El tiempo de exposición legible: una fracción `1/N` cuando es menor a un
- * segundo y el recíproco es (casi) entero —`1/250 s`, el caso normal de las
- * cámaras—, y un número en segundos en los demás casos: un segundo o más
- * (`2 s`, `1.3 s`) o una exposición corta que no es `1/entero` (`4/5` → `0.8 s`,
- * no `1/1 s`). `null` si no hay dato o el racional es inválido (denominador o
- * numerador cero).
+ * El tiempo de exposición legible:
+ * - un segundo o más → segundos en decimal (`2 s`, `1.3 s`);
+ * - menos de un segundo con recíproco (casi) entero → `1/N s` (`1/250 s`, el
+ *   caso normal de las cámaras);
+ * - menos de un segundo que no es `1/entero` → la fracción reducida tal cual
+ *   (`4/5 s`, `2/125 s`). No se pasa a decimal porque `trimNumber` redondea a un
+ *   decimal y una exposición muy corta —`2/125` = 0,016 s— se mostraría como
+ *   `0 s`; la fracción conserva el valor exacto.
+ *
+ * `null` si no hay dato o el racional es inválido (denominador o numerador cero).
  */
 export function formatExposureTime(time: ExifRational | null): string | null {
 	if (!time || time.denom === 0 || time.num === 0) return null;
 	const value = time.num / time.denom;
 	if (!Number.isFinite(value) || value <= 0) return null;
-	if (value < 1) {
-		const reciprocal = 1 / value;
-		const whole = Math.round(reciprocal);
-		// Sólo `1/N` cuando el recíproco es entero; si no, redondearlo cambiaría la
-		// duración (0.8 s no es 1/1 s), así que se muestra en segundos.
-		if (Math.abs(reciprocal - whole) < 1e-6) return `1/${whole} s`;
-	}
-	return `${trimNumber(value)} s`;
+	if (value >= 1) return `${trimNumber(value)} s`;
+	const reciprocal = 1 / value;
+	const whole = Math.round(reciprocal);
+	// Sólo `1/N` cuando el recíproco es entero; si no, redondearlo cambiaría la
+	// duración (0.8 s no es 1/1 s).
+	if (Math.abs(reciprocal - whole) < 1e-6) return `1/${whole} s`;
+	const divisor = gcd(time.num, time.denom);
+	return `${time.num / divisor}/${time.denom / divisor} s`;
 }
 
 /** La apertura como número f: `f/2.8`. `null` si no hay dato o no es válido. */

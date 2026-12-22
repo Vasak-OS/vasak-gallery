@@ -59,9 +59,18 @@ describe('el tiempo de exposición', () => {
 		expect(formatExposureTime({ num: 1, denom: 2 })).toBe('1/2 s');
 	});
 
-	test('si el recíproco no es entero va en segundos, no como una fracción que miente', () => {
-		expect(formatExposureTime({ num: 4, denom: 5 })).toBe('0.8 s');
-		expect(formatExposureTime({ num: 2, denom: 3 })).toBe('0.7 s');
+	test('si el recíproco no es entero va como fracción reducida, no como decimal que miente', () => {
+		expect(formatExposureTime({ num: 4, denom: 5 })).toBe('4/5 s');
+		expect(formatExposureTime({ num: 2, denom: 3 })).toBe('2/3 s');
+	});
+
+	test('una exposición muy corta que no es 1/N no se redondea a «0 s»', () => {
+		expect(formatExposureTime({ num: 2, denom: 125 })).toBe('2/125 s');
+	});
+
+	test('la fracción se reduce', () => {
+		expect(formatExposureTime({ num: 6, denom: 500 })).toBe('3/250 s');
+		expect(formatExposureTime({ num: 8, denom: 10 })).toBe('4/5 s');
 	});
 
 	test('un segundo o más se lee como número', () => {
