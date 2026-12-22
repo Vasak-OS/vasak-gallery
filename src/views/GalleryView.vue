@@ -267,6 +267,10 @@ const albumsForAdd = ref<Album[]>([]);
 const albumsLoadError = ref('');
 const newAlbumName = ref('');
 const adding = ref(false);
+// Token de la carga de la lista: si se crea un álbum mientras `listAlbums()` está
+// en vuelo, el token se invalida y el resultado que llega tarde no pisa la lista
+// (que ya tiene el álbum nuevo).
+let albumsLoadToken = 0;
 const canCreateAlbum = computed(
 	() => normalizeAlbumName(newAlbumName.value) !== '' && !adding.value
 );
@@ -276,11 +280,17 @@ async function openAddToAlbum() {
 	newAlbumName.value = '';
 	albumsLoadError.value = '';
 	addOpen.value = true;
+	const token = ++albumsLoadToken;
 	try {
-		albumsForAdd.value = await listAlbums();
+		const list = await listAlbums();
+		if (token === albumsLoadToken) albumsForAdd.value = list;
 	} catch (e) {
-		albumsForAdd.value = [];
-		albumsLoadError.value = t('views.gallery.addToAlbum.loadError').replace('{0}', () => String(e));
+		if (token === albumsLoadToken) {
+			albumsForAdd.value = [];
+			albumsLoadError.value = t('views.gallery.addToAlbum.loadError').replace('{0}', () =>
+				String(e)
+			);
+		}
 	}
 }
 
@@ -317,8 +327,8 @@ async function addSelectionTo(albumId: number, ids: number[]) {
  * Crea un álbum nuevo con el nombre escrito y le vuelca la selección. Congela los
  * ids antes de crear (la marcación podría cambiar durante el `await`); si la
  * persona cerró el diálogo mientras se creaba, el álbum queda creado pero no se
- * agrega nada. El álbum nuevo se suma a la lista: si el agregado falla, queda como
- * destino para reintentar en vez de crear otro álbum homónimo.
+ * agrega nada. El álbum nuevo se suma a la lista y queda visible: si el agregado
+ * falla, sirve de destino para reintentar en vez de crear otro álbum homónimo.
  */
 async function createAlbumAndAdd() {
 	if (!canCreateAlbum.value) return;
@@ -326,6 +336,10 @@ async function createAlbumAndAdd() {
 	adding.value = true;
 	try {
 		const album = await createAlbum(newAlbumName.value);
+		// El álbum existe: invalidar una carga de lista en vuelo (que llegaría sin él
+		// y lo borraría) y limpiar un error de carga previo que ocultaría la lista.
+		albumsLoadToken++;
+		albumsLoadError.value = '';
 		albumsForAdd.value = [...albumsForAdd.value, album];
 		newAlbumName.value = '';
 		// `addSelectionTo` toma su propio `adding`; se libera antes para no trabarlo.

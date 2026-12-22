@@ -479,5 +479,50 @@ describe('álbumes: selección y agregar al álbum', () => {
 
 		expect(argumentosDe('add_to_album')).toEqual([{ albumId: 1, mediaIds: [2] }]);
 	});
+
+	/** Escribe el nombre en el diálogo y aprieta «crear». */
+	async function createNamed(name: string) {
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = name;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+	}
+
+	test('si la lista falló al abrir, el álbum que se crea después se ve y el error se va', async () => {
+		responderInvoke('list_albums', new Error('sin base'));
+		responderInvoke('create_album', album(9, 'Cumple'));
+		// El agregado falla para que el diálogo siga abierto.
+		responderInvoke('add_to_album', new Error('sin base'));
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		expect(dialog()?.textContent).toContain('views.gallery.addToAlbum.loadError');
+
+		await createNamed('Cumple');
+
+		expect(dialog()?.textContent).not.toContain('views.gallery.addToAlbum.loadError');
+		expect(dialogButton('Cumple')).toBeDefined();
+	});
+
+	test('si la lista de apertura resuelve tarde, no borra el álbum creado mientras tanto', async () => {
+		const apertura = diferirInvoke('list_albums');
+		responderInvoke('create_album', album(9, 'Cumple'));
+		responderInvoke('add_to_album', new Error('sin base'));
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		expect(apertura.llamadas).toBe(1);
+
+		await createNamed('Cumple');
+		expect(dialogButton('Cumple')).toBeDefined();
+		apertura.resolver(0, [album(1, 'Viaje')]);
+		await flushPromises();
+
+		expect(dialogButton('Cumple')).toBeDefined();
+		// La respuesta vieja quedó descartada entera, no se mezcla.
+		expect(dialogButton('Viaje')).toBeUndefined();
+	});
 });
 
