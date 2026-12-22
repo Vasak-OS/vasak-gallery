@@ -18,7 +18,12 @@ import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import TagTreeNode, { type TagAction } from '@/components/TagTreeNode.vue';
 import { useNotification } from '@/composables/useNotification';
-import { type TagNode, tagSegments, useTagTree } from '@/composables/useTagTree';
+import {
+	isDescendantOrSelf,
+	normalizeTagPath,
+	type TagNode,
+	useTagTree,
+} from '@/composables/useTagTree';
 
 const { t } = useI18n();
 const router = useRouter();
@@ -83,11 +88,27 @@ const renameValue = ref('');
 const renaming = ref(false);
 
 /** La ruta escrita, normalizada como la normaliza el backend (tramos recortados). */
-const renameNormalized = computed(() => tagSegments(renameValue.value).join('|'));
+const renameNormalized = computed(() => normalizeTagPath(renameValue.value));
+
+/**
+ * El destino no puede caer dentro de la descendencia del origen (`"a"`→`"a|b"`):
+ * no sería una fusión, movería el destino y, al reintentar, iría sumando tramos.
+ * El backend también lo rechaza; acá se bloquea antes y se explica.
+ */
+const isInvalidDescendant = computed(() => {
+	const target = renameTarget.value;
+	return (
+		target !== null &&
+		renameNormalized.value !== '' &&
+		renameNormalized.value !== target.path &&
+		isDescendantOrSelf(renameNormalized.value, target.path)
+	);
+});
 
 /** Es una fusión si el destino ya existe y no es la misma etiqueta de origen. */
 const isMerge = computed(
 	() =>
+		!isInvalidDescendant.value &&
 		renameNormalized.value !== '' &&
 		renameNormalized.value !== renameTarget.value?.path &&
 		allPaths.value.has(renameNormalized.value)
@@ -97,6 +118,7 @@ const canRename = computed(
 	() =>
 		renameNormalized.value !== '' &&
 		renameNormalized.value !== renameTarget.value?.path &&
+		!isInvalidDescendant.value &&
 		!renaming.value
 );
 
@@ -114,6 +136,10 @@ async function confirmRename() {
 			t('views.tags.renameError').replace('{0}', () => String(e)),
 			'error'
 		);
+		// El renombrado no es atómico entre imágenes: puede haber cambiado algunas
+		// antes de fallar. Se recarga el árbol para que no muestre un estado viejo;
+		// el diálogo queda abierto para reintentar.
+		await load();
 	} finally {
 		renaming.value = false;
 	}
@@ -137,6 +163,8 @@ async function confirmDelete() {
 			t('views.tags.deleteError').replace('{0}', () => String(e)),
 			'error'
 		);
+		// Igual que al renombrar: pudo borrar en algunas imágenes antes de fallar.
+		await load();
 	} finally {
 		deleting.value = false;
 	}
@@ -203,8 +231,11 @@ async function confirmDelete() {
             :aria-label="t('views.tags.renameLabel')"
             @keydown.enter.prevent="confirmRename"
           />
-          <AlertMessage v-if="isMerge" tone="warning" icon="dialog-warning" class="mt-3">
-            {{ t('views.tags.mergeWarning').replace('{0}', renameNormalized) }}
+          <AlertMessage v-if="isInvalidDescendant" tone="error" icon="dialog-error" class="mt-3">
+            {{ t('views.tags.invalidDescendant') }}
+          </AlertMessage>
+          <AlertMessage v-else-if="isMerge" tone="warning" icon="dialog-warning" class="mt-3">
+            {{ t('views.tags.mergeWarning').replace('{0}', () => renameNormalized) }}
           </AlertMessage>
         </DialogBody>
         <DialogFooter>
@@ -227,7 +258,7 @@ async function confirmDelete() {
         </DialogHeader>
         <DialogBody>
           <p class="text-body-m text-tx-muted">
-            {{ t('views.tags.deleteBody').replace('{0}', deleteTarget?.path ?? '') }}
+            {{ t('views.tags.deleteBody').replace('{0}', () => deleteTarget?.path ?? '') }}
           </p>
         </DialogBody>
         <DialogFooter>

@@ -88,17 +88,41 @@ fn commit_sidecar_edit(
     edit: SidecarEdit,
     cache_update: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    commit_sidecar_change(
+        image_path,
+        |_previous| Ok(Some((edit, ()))),
+        |()| cache_update(),
+    )
+    .map(|_changed| ())
+}
+
+/// Como [`commit_sidecar_edit`], pero la edición se **calcula a partir del
+/// sidecar actual**, leído bajo el candado. `plan` recibe el XML previo (o `None`
+/// si no hay sidecar) y devuelve la edición junto con el dato que la cache
+/// necesita, o `None` si no hay nada que cambiar. Lo usa la reescritura en lote
+/// de etiquetas: tiene que transformar lo que el sidecar tiene **ahora** —la
+/// fuente de verdad— y no una foto vieja de la cache, que otra aplicación pudo
+/// haber dejado atrás. Devuelve si hubo cambios que escribir.
+fn commit_sidecar_change<T>(
+    image_path: &Path,
+    plan: impl FnOnce(Option<&str>) -> Result<Option<(SidecarEdit, T)>, String>,
+    cache_update: impl FnOnce(&T) -> Result<(), String>,
+) -> Result<bool, String> {
     with_path_lock(image_path, || {
         // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
         // lectura: un sidecar ilegible no se pisa, se propaga el error.
         let previous = xmp::read_sidecar_raw(image_path)
             .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
 
+        let Some((edit, data)) = plan(previous.as_deref())? else {
+            return Ok(false);
+        };
+
         let new_xml = xmp::update_xmp(previous.as_deref().unwrap_or(""), &edit);
         xmp::write_sidecar_atomic(image_path, &new_xml)
             .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
 
-        if let Err(cache_err) = cache_update() {
+        if let Err(cache_err) = cache_update(&data) {
             // La cache falló: se restaura el sidecar para no dejar el par
             // desincronizado. El candado por ruta mantiene toda esta ventana
             // (escribir → cache → revertir) cerrada al escaneo, que toma el mismo
@@ -124,7 +148,7 @@ fn commit_sidecar_edit(
                 )),
             };
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -187,6 +211,15 @@ pub fn rename_tag(from: String, to: String) -> Result<usize, String> {
         .ok_or_else(|| "La etiqueta de origen está vacía".to_string())?;
     let to = tag_tree::normalize_tag_path(&to)
         .ok_or_else(|| "La etiqueta de destino está vacía".to_string())?;
+    // Renombrar una etiqueta dentro de su propia descendencia (`"a"`→`"a|b"`) no
+    // es una fusión: movería el destino en vez de preservarlo y, al reintentar
+    // tras un fallo, le iría sumando tramos. Se rechaza. Mover una rama hacia
+    // arriba (`"a|b"`→`"a"`) o hacia otra rama disjunta sigue valiendo.
+    if from != to && tag_tree::is_descendant_or_self(&to, &from) {
+        return Err(
+            "No se puede renombrar una etiqueta dentro de su propia descendencia".to_string(),
+        );
+    }
     rewrite_library(get_db(), |tags| tag_tree::apply_rename(tags, &from, &to))
 }
 
@@ -202,7 +235,14 @@ pub fn delete_tag(tag: String) -> Result<usize, String> {
 
 /// Recorre toda la biblioteca aplicando `rewrite` a las etiquetas de cada imagen
 /// y, donde el resultado cambia, reescribe el sidecar XMP y la cache de forma
-/// transaccional ([`commit_sidecar_edit`]). Devuelve cuántas imágenes cambiaron.
+/// transaccional ([`commit_sidecar_change`]). Devuelve cuántas imágenes cambiaron.
+///
+/// Las etiquetas que transforma son las que el **sidecar tiene ahora**, leídas
+/// bajo el candado por ruta: el sidecar es la fuente de verdad y otra aplicación
+/// pudo haberlo cambiado desde el último escaneo, así que partir de la cache
+/// perdería esas etiquetas ajenas. La cache sólo entra como respaldo cuando no
+/// hay sidecar legible. El «no cambió nada» se decide contra la forma canónica de
+/// esas etiquetas, para no reescribir una imagen sólo por normalizar su grafía.
 ///
 /// No es atómico entre imágenes: cada sidecar se mueve por su cuenta —lo
 /// inherente a tener la verdad en un sidecar por foto— y un fallo a mitad de
@@ -218,16 +258,32 @@ fn rewrite_library(
 
     let mut changed = 0usize;
     for item in items {
-        let next = rewrite(&item.tags);
-        if next == item.tags {
-            continue;
-        }
         let path = item.original_path.clone();
-        commit_sidecar_edit(Path::new(&path), SidecarEdit::Tags(next.clone()), || {
-            db.set_tags(&path, &next)
-                .map_err(|e| format!("Database error: {e}"))
-        })?;
-        changed += 1;
+        let cache_tags = item.tags.clone();
+        let committed = commit_sidecar_change(
+            Path::new(&path),
+            |previous| {
+                // La verdad es el sidecar; la cache sólo cubre el caso sin sidecar.
+                let current = match previous {
+                    Some(xml) => xmp::parse_xmp(xml).tags,
+                    None => cache_tags.clone(),
+                };
+                let baseline = tag_tree::normalize_tag_list(current.clone());
+                let next = rewrite(&current);
+                if next == baseline {
+                    Ok(None)
+                } else {
+                    Ok(Some((SidecarEdit::Tags(next.clone()), next)))
+                }
+            },
+            |next| {
+                db.set_tags(&path, next)
+                    .map_err(|e| format!("Database error: {e}"))
+            },
+        )?;
+        if committed {
+            changed += 1;
+        }
     }
     Ok(changed)
 }

@@ -793,9 +793,14 @@ impl Database {
         if let Some(tag) = non_empty(&filter.tags) {
             if let Some(tag) = crate::indexer::tag_tree::normalize_tag_path(&tag) {
                 items.retain(|item| {
-                    item.tags
-                        .iter()
-                        .any(|owned| crate::indexer::tag_tree::is_descendant_or_self(owned, &tag))
+                    item.tags.iter().any(|owned| {
+                        // La etiqueta guardada se normaliza antes de comparar: una
+                        // grafía vieja (`"viaje | japón"`, que el escaneo importa tal
+                        // cual) también cuenta como descendiente de `"viaje"`.
+                        crate::indexer::tag_tree::normalize_tag_path(owned).is_some_and(|owned| {
+                            crate::indexer::tag_tree::is_descendant_or_self(&owned, &tag)
+                        })
+                    })
                 });
             }
         }
@@ -803,10 +808,16 @@ impl Database {
         Ok(items)
     }
 
-    /// Cuenta, sobre todas las imágenes, cuántas tienen cada etiqueta exacta.
+    /// Cuenta, sobre todas las imágenes, en cuántas aparece cada etiqueta canónica.
     /// Es la materia prima del árbol del gestor ([`crate::indexer::tag_tree::build_tag_tree`]).
     /// Las etiquetas se recorren en Rust porque viven como JSON en la columna
     /// `tags`; un JSON corrupto cuenta como «sin etiquetas» y no rompe el conteo.
+    ///
+    /// Las etiquetas de cada imagen se **normalizan y deduplican** antes de sumar,
+    /// con [`crate::indexer::tag_tree::normalize_tag_list`]: una imagen que por su
+    /// grafía vieja tenga `"a| b"` y `"a|b"` cuenta una sola vez para `"a|b"`
+    /// —`TagNode.count` es cantidad de imágenes—, mientras que la misma etiqueta en
+    /// imágenes distintas sigue sumando por separado.
     pub fn tag_counts(&self) -> SqliteResult<Vec<(String, usize)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT tags FROM media_items WHERE tags IS NOT NULL")?;
@@ -816,7 +827,7 @@ impl Database {
         for row in rows {
             let json = row?;
             if let Ok(tags) = serde_json::from_str::<Vec<String>>(&json) {
-                for tag in tags {
+                for tag in crate::indexer::tag_tree::normalize_tag_list(tags) {
                     *counts.entry(tag).or_default() += 1;
                 }
             }

@@ -86,6 +86,7 @@ views:
     renameConfirm: Rename
     mergeConfirm: Merge
     mergeWarning: '“{0}” already exists: the two branches will be merged.'
+    invalidDescendant: You can't move a tag into one of its own sub-tags.
     cancel: Cancel
     deleteTitle: Delete tag?
     deleteBody: '“{0}” and all its sub-tags will be removed from every photo. The photos stay.'

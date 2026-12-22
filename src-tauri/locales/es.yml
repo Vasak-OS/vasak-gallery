@@ -86,6 +86,7 @@ views:
     renameConfirm: Renombrar
     mergeConfirm: Fusionar
     mergeWarning: '«{0}» ya existe: las dos ramas se fusionarán.'
+    invalidDescendant: No se puede mover una etiqueta dentro de una de sus subetiquetas.
     cancel: Cancelar
     deleteTitle: ¿Borrar la etiqueta?
     deleteBody: '«{0}» y todas sus subetiquetas se quitan de cada foto. Las fotos quedan.'

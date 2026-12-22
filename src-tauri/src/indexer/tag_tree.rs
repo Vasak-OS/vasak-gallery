@@ -112,22 +112,39 @@ pub fn rewrite_rename(path: &str, from: &str, to: &str) -> String {
 /// devuelve la lista nueva, ya normalizada y deduplicada. Fusionar es renombrar
 /// `from` sobre un `to` que ya existe: las dos ramas quedan bajo `to` y los
 /// duplicados se colapsan.
+///
+/// Cada etiqueta se **normaliza antes de comparar**: una etiqueta vieja con otra
+/// grafía (`"viaje | japón"`, que el `set_tags` anterior y el escaneo dejan tal
+/// cual) se reconoce igual como descendiente de `"viaje"`. El resultado sale en
+/// forma canónica, así que `from`/`to` deben venir ya normalizados.
 pub fn apply_rename(tags: &[String], from: &str, to: &str) -> Vec<String> {
     let rewritten = tags
         .iter()
-        .map(|tag| rewrite_rename(tag, from, to))
+        .map(|tag| match normalize_tag_path(tag) {
+            Some(canonical) => rewrite_rename(&canonical, from, to),
+            None => tag.clone(),
+        })
         .collect();
     normalize_tag_list(rewritten)
 }
 
-/// Quita una etiqueta y toda su descendencia de las etiquetas de **una** imagen.
-/// Borrar `"viaje"` se lleva `"viaje"`, `"viaje|japón"` y `"viaje|japón|tokio"`,
-/// pero deja `"viajes"`.
+/// Quita una etiqueta y toda su descendencia de las etiquetas de **una** imagen,
+/// y devuelve la lista nueva en forma canónica. Borrar `"viaje"` se lleva
+/// `"viaje"`, `"viaje|japón"` y `"viaje|japón|tokio"`, pero deja `"viajes"`.
+///
+/// Compara sobre la forma canónica de cada etiqueta, así que una grafía vieja
+/// (`"viaje | japón"`) también se reconoce como descendiente de `"viaje"`.
+/// `target` debe venir ya normalizado.
 pub fn apply_delete(tags: &[String], target: &str) -> Vec<String> {
-    tags.iter()
-        .filter(|tag| !is_descendant_or_self(tag, target))
+    let kept = tags
+        .iter()
+        .filter(|tag| match normalize_tag_path(tag) {
+            Some(canonical) => !is_descendant_or_self(&canonical, target),
+            None => true,
+        })
         .cloned()
-        .collect()
+        .collect();
+    normalize_tag_list(kept)
 }
 
 /// Un nodo del árbol de etiquetas, para el gestor. `path` es la ruta completa

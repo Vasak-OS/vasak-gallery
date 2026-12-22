@@ -33,6 +33,17 @@ export function tagSegments(path: string): string[] {
 		.filter((segment) => segment !== '');
 }
 
+/**
+ * Deja una ruta de etiqueta en forma canónica: recorta cada tramo, descarta los
+ * vacíos y los vuelve a unir. `" viaje | japón "` → `"viaje|japón"`. Es el reflejo
+ * de `normalize_tag_path` del backend, para que lo que se muestra y se guarda en
+ * el front coincida con lo que la base y el sidecar terminan teniendo. Cadena
+ * vacía si no queda ningún tramo.
+ */
+export function normalizeTagPath(path: string): string {
+	return tagSegments(path).join(TAG_SEPARATOR);
+}
+
 /** La hoja de una ruta: el último tramo, o cadena vacía si no tiene tramos. */
 export function tagLeaf(path: string): string {
 	const segments = tagSegments(path);
