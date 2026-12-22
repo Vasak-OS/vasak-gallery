@@ -226,6 +226,49 @@ describe('renombrar y fusionar', () => {
 		expect(argumentosDe('list_tags')).toHaveLength(2);
 	});
 
+	test('el diálogo de renombrar no trae la advertencia de cambios parciales antes de fallar', async () => {
+		ponerTraduccion('views.tags.partialChangeWarning', 'AVISO-PARCIAL');
+		({ view: wrapper } = await mountView());
+
+		rowButton(wrapper, 'viaje', 'rename')?.click();
+		await flushPromises();
+
+		expect(dialogText()).not.toContain('AVISO-PARCIAL');
+	});
+
+	test('si el renombrado falla el diálogo avisa que pudo cambiar algunas fotos', async () => {
+		ponerTraduccion('views.tags.partialChangeWarning', 'AVISO-PARCIAL');
+		({ view: wrapper } = await mountView());
+		responderInvoke('rename_tag', new Error('sin permiso'));
+		rowButton(wrapper, 'viaje', 'rename')?.click();
+		await flushPromises();
+		await typeInRename('vacaciones');
+
+		dialogButton('views.tags.renameConfirm')?.click();
+		await flushPromises();
+
+		expect(dialogText()).toContain('AVISO-PARCIAL');
+	});
+
+	test('la advertencia del renombrado no sobrevive a cerrar y volver a abrir el diálogo', async () => {
+		ponerTraduccion('views.tags.partialChangeWarning', 'AVISO-PARCIAL');
+		({ view: wrapper } = await mountView());
+		responderInvoke('rename_tag', new Error('sin permiso'));
+		rowButton(wrapper, 'viaje', 'rename')?.click();
+		await flushPromises();
+		await typeInRename('vacaciones');
+		dialogButton('views.tags.renameConfirm')?.click();
+		await flushPromises();
+		expect(dialogText()).toContain('AVISO-PARCIAL');
+
+		dialogButton('views.tags.cancel')?.click();
+		await flushPromises();
+		rowButton(wrapper, 'viaje', 'rename')?.click();
+		await flushPromises();
+
+		expect(dialogText()).not.toContain('AVISO-PARCIAL');
+	});
+
 	test('un destino dentro de la descendencia del origen no se puede confirmar y avisa', async () => {
 		({ view: wrapper } = await mountView());
 		rowButton(wrapper, 'viaje', 'rename')?.click();
@@ -304,6 +347,47 @@ describe('borrar', () => {
 
 		expect(dialog()).not.toBeNull();
 		expect(argumentosDe('list_tags')).toHaveLength(2);
+	});
+
+	test('el diálogo de borrar no trae la advertencia de cambios parciales antes de fallar', async () => {
+		ponerTraduccion('views.tags.partialChangeWarning', 'AVISO-PARCIAL');
+		({ view: wrapper } = await mountView());
+
+		rowButton(wrapper, 'viaje', 'delete')?.click();
+		await flushPromises();
+
+		expect(dialogText()).not.toContain('AVISO-PARCIAL');
+	});
+
+	test('si el borrado falla el diálogo avisa que pudo borrar en algunas fotos', async () => {
+		ponerTraduccion('views.tags.partialChangeWarning', 'AVISO-PARCIAL');
+		({ view: wrapper } = await mountView());
+		responderInvoke('delete_tag', new Error('sin permiso'));
+		rowButton(wrapper, 'viaje', 'delete')?.click();
+		await flushPromises();
+
+		dialogButton('views.tags.deleteConfirm')?.click();
+		await flushPromises();
+
+		expect(dialogText()).toContain('AVISO-PARCIAL');
+	});
+
+	test('la advertencia del borrado no sobrevive a cerrar y volver a abrir el diálogo', async () => {
+		ponerTraduccion('views.tags.partialChangeWarning', 'AVISO-PARCIAL');
+		({ view: wrapper } = await mountView());
+		responderInvoke('delete_tag', new Error('sin permiso'));
+		rowButton(wrapper, 'viaje', 'delete')?.click();
+		await flushPromises();
+		dialogButton('views.tags.deleteConfirm')?.click();
+		await flushPromises();
+		expect(dialogText()).toContain('AVISO-PARCIAL');
+
+		dialogButton('views.tags.cancel')?.click();
+		await flushPromises();
+		rowButton(wrapper, 'viaje', 'delete')?.click();
+		await flushPromises();
+
+		expect(dialogText()).not.toContain('AVISO-PARCIAL');
 	});
 
 	test('el cuerpo del borrado muestra el texto literal aunque la etiqueta lleve «$&»', async () => {
