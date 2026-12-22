@@ -37,6 +37,18 @@ describe('normalizeTags', () => {
 		expect(normalizeTags(['b', 'a', 'b', ' a ', 'c'])).toEqual(['b', 'a', 'c']);
 	});
 
+	test('canoniza la ruta jerárquica: «a | b» es «a|b»', () => {
+		expect(normalizeTags(['a | b', ' viaje | japón | tokio '])).toEqual(['a|b', 'viaje|japón|tokio']);
+	});
+
+	test('dos grafías de la misma ruta se deduplican en una', () => {
+		expect(normalizeTags(['a|b', 'a | b'])).toEqual(['a|b']);
+	});
+
+	test('una ruta que queda sin tramos se descarta', () => {
+		expect(normalizeTags(['|', ' | | ', 'playa'])).toEqual(['playa']);
+	});
+
 	test('conserva el orden en que se escribieron', () => {
 		expect(normalizeTags(['z', 'm', 'a'])).toEqual(['z', 'm', 'a']);
 	});

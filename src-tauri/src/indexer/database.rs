@@ -2646,4 +2646,43 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].original_path, "/a.jpg");
     }
+
+    /// Inserta una imagen con el JSON de etiquetas tal cual, sin pasar por
+    /// `set_tags`: así entra una grafía vieja, como la que importa el escaneo.
+    fn con_json_de_etiquetas(db: &Database, ruta: &str, json: &str) {
+        db.insert_or_update_media(&item(ruta, "image", "2024-03-15 10:00:00"))
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET tags = ?1 WHERE original_path = ?2",
+            params![json, ruta],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn una_imagen_con_dos_grafias_de_la_misma_ruta_cuenta_una_vez() {
+        let db = Database::in_memory().unwrap();
+        con_json_de_etiquetas(&db, "/a.jpg", r#"["a| b","a|b"]"#);
+
+        assert_eq!(db.tag_counts().unwrap(), vec![("a|b".to_string(), 1)]);
+    }
+
+    #[test]
+    fn la_misma_etiqueta_en_dos_imagenes_cuenta_dos() {
+        let db = Database::in_memory().unwrap();
+        con_json_de_etiquetas(&db, "/a.jpg", r#"["a|b"]"#);
+        con_json_de_etiquetas(&db, "/b.jpg", r#"["a | b"]"#);
+
+        assert_eq!(db.tag_counts().unwrap(), vec![("a|b".to_string(), 2)]);
+    }
+
+    #[test]
+    fn el_filtro_trae_una_etiqueta_guardada_con_grafia_vieja() {
+        let db = Database::in_memory().unwrap();
+        con_json_de_etiquetas(&db, "/vieja.jpg", r#"["viaje | japón"]"#);
+        con_json_de_etiquetas(&db, "/otra.jpg", r#"["viajes | japón"]"#);
+
+        assert_eq!(por_etiqueta(&db, "viaje"), vec!["/vieja.jpg"]);
+    }
 }

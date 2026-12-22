@@ -432,4 +432,16 @@ mod tests {
     fn un_arbol_sin_etiquetas_esta_vacio() {
         assert!(build_tag_tree(&[]).is_empty());
     }
+
+    #[test]
+    fn borrar_reconoce_una_grafia_vieja_y_devuelve_forma_canonica() {
+        let tags = v(&["viaje | japón", "playa | sol"]);
+        assert_eq!(apply_delete(&tags, "viaje"), v(&["playa|sol"]));
+    }
+
+    #[test]
+    fn renombrar_reconoce_una_grafia_vieja() {
+        let tags = v(&["viaje | japón"]);
+        assert_eq!(apply_rename(&tags, "viaje", "x"), v(&["x|japón"]));
+    }
 }

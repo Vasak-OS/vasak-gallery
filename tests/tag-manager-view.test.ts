@@ -211,7 +211,7 @@ describe('renombrar y fusionar', () => {
 		expect(argumentosDe('rename_tag')).toEqual([{ from: 'viaje|japón', to: 'playa' }]);
 	});
 
-	test('si el renombrado falla deja el diálogo abierto y no recarga', async () => {
+	test('si el renombrado falla deja el diálogo abierto y recarga el árbol', async () => {
 		({ view: wrapper } = await mountView());
 		responderInvoke('rename_tag', new Error('sin permiso'));
 		rowButton(wrapper, 'viaje', 'rename')?.click();
@@ -222,7 +222,50 @@ describe('renombrar y fusionar', () => {
 		await flushPromises();
 
 		expect(dialog()).not.toBeNull();
-		expect(argumentosDe('list_tags')).toHaveLength(1);
+		// No es atómico entre imágenes: pudo cambiar alguna antes de fallar.
+		expect(argumentosDe('list_tags')).toHaveLength(2);
+	});
+
+	test('un destino dentro de la descendencia del origen no se puede confirmar y avisa', async () => {
+		({ view: wrapper } = await mountView());
+		rowButton(wrapper, 'viaje', 'rename')?.click();
+		await flushPromises();
+
+		await typeInRename('viaje|nuevo');
+
+		expect(dialogText()).toContain('views.tags.invalidDescendant');
+		expect(dialogText()).not.toContain('views.tags.mergeWarning');
+		const confirm = dialogButton('views.tags.renameConfirm');
+		expect(confirm?.disabled).toBe(true);
+		confirm?.click();
+		await flushPromises();
+		expect(argumentosDe('rename_tag')).toHaveLength(0);
+	});
+
+	test('mover una rama hacia arriba o a otra rama no es un destino inválido', async () => {
+		({ view: wrapper } = await mountView());
+		rowButton(wrapper, 'viaje|japón', 'rename')?.click();
+		await flushPromises();
+
+		await typeInRename('viaje');
+		expect(dialogText()).not.toContain('views.tags.invalidDescendant');
+		expect(dialogButton('views.tags.mergeConfirm')?.disabled).toBe(false);
+
+		await typeInRename('otra|rama');
+		expect(dialogText()).not.toContain('views.tags.invalidDescendant');
+		expect(dialogButton('views.tags.renameConfirm')?.disabled).toBe(false);
+	});
+
+	test('el aviso de fusión muestra el texto literal aunque lleve «$&»', async () => {
+		ponerTraduccion('views.tags.mergeWarning', 'Se fusiona con «{0}»');
+		const raro = 'budget$&2026';
+		({ view: wrapper } = await mountView([node('playa', 'playa', 1), node(raro, raro, 1)]));
+		rowButton(wrapper, 'playa', 'rename')?.click();
+		await flushPromises();
+
+		await typeInRename(raro);
+
+		expect(dialogText()).toContain(`Se fusiona con «${raro}»`);
 	});
 });
 
@@ -248,6 +291,29 @@ describe('borrar', () => {
 		expect(argumentosDe('delete_tag')).toEqual([{ tag: 'viaje|japón' }]);
 		expect(argumentosDe('list_tags')).toHaveLength(2);
 		expect(dialog()).toBeNull();
+	});
+
+	test('si el borrado falla deja el diálogo abierto y recarga el árbol', async () => {
+		({ view: wrapper } = await mountView());
+		responderInvoke('delete_tag', new Error('sin permiso'));
+		rowButton(wrapper, 'viaje', 'delete')?.click();
+		await flushPromises();
+
+		dialogButton('views.tags.deleteConfirm')?.click();
+		await flushPromises();
+
+		expect(dialog()).not.toBeNull();
+		expect(argumentosDe('list_tags')).toHaveLength(2);
+	});
+
+	test('el cuerpo del borrado muestra el texto literal aunque la etiqueta lleve «$&»', async () => {
+		ponerTraduccion('views.tags.deleteBody', 'Se borra «{0}»');
+		const raro = 'budget$&2026';
+		({ view: wrapper } = await mountView([node(raro, raro, 1)]));
+		rowButton(wrapper, raro, 'delete')?.click();
+		await flushPromises();
+
+		expect(dialogText()).toContain(`Se borra «${raro}»`);
 	});
 
 	test('cancelar no borra nada', async () => {

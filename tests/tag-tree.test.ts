@@ -6,6 +6,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
 	isDescendantOrSelf,
+	normalizeTagPath,
 	TAG_SEPARATOR,
 	tagLeaf,
 	tagSegments,
@@ -65,5 +66,24 @@ describe('isDescendantOrSelf', () => {
 	test('un ancestro no cuelga de su descendiente ni un tramo del medio cuenta', () => {
 		expect(isDescendantOrSelf('viaje', 'viaje|japón')).toBe(false);
 		expect(isDescendantOrSelf('otro|viaje', 'viaje')).toBe(false);
+	});
+});
+
+describe('normalizeTagPath', () => {
+	test('recorta cada tramo y reúne con la barra', () => {
+		expect(normalizeTagPath(' viaje | japón ')).toBe('viaje|japón');
+	});
+
+	test('descarta los tramos vacíos', () => {
+		expect(normalizeTagPath('viaje||tokio')).toBe('viaje|tokio');
+	});
+
+	test('una ruta sin tramos da cadena vacía', () => {
+		expect(normalizeTagPath('|')).toBe('');
+		expect(normalizeTagPath('  ')).toBe('');
+	});
+
+	test('un tag plano pasa recortado', () => {
+		expect(normalizeTagPath(' playa ')).toBe('playa');
 	});
 });

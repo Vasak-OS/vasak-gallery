@@ -1422,4 +1422,75 @@ mod tests {
         assert!(delete_tag(String::new()).is_err());
         assert!(delete_tag(" | ".into()).is_err());
     }
+
+    #[test]
+    fn la_reescritura_parte_del_sidecar_y_no_de_la_cache_vieja() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("parte-del-sidecar");
+        // La cache quedó con ["a","old"]; otra aplicación dejó ["a","new"] en el sidecar.
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &["a", "old"]);
+        let externo = xmp::build_xmp(&xmp::XmpMetadata {
+            tags: lista(&["a", "new"]),
+            ..Default::default()
+        });
+        xmp::write_sidecar_atomic(&ruta, &externo).unwrap();
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_rename(t, "a", "b")).unwrap();
+
+        assert_eq!(cambiadas, 1);
+        assert_eq!(en_sidecar(&ruta), Some(lista(&["b", "new"])));
+        assert_eq!(en_base(&db, &ruta), lista(&["b", "new"]));
+    }
+
+    #[test]
+    fn sin_sidecar_la_reescritura_parte_de_la_cache() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("sin-sidecar");
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &[]);
+        db.set_tags(&ruta.to_string_lossy(), &lista(&["a", "x"]))
+            .unwrap();
+        assert!(!xmp::sidecar_path(&ruta).exists());
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_rename(t, "a", "b")).unwrap();
+
+        assert_eq!(cambiadas, 1);
+        assert_eq!(en_base(&db, &ruta), lista(&["b", "x"]));
+        assert_eq!(en_sidecar(&ruta), Some(lista(&["b", "x"])));
+    }
+
+    #[test]
+    fn una_grafia_vieja_se_reescribe_sin_contar_como_cambio_si_nada_se_mueve() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("grafia-sin-cambio");
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &["playa | sol"]);
+        let antes = xmp::read_sidecar_raw(&ruta).unwrap();
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_rename(t, "viaje", "x")).unwrap();
+
+        assert_eq!(
+            cambiadas, 0,
+            "no se reescribe sólo por normalizar la grafía"
+        );
+        assert_eq!(xmp::read_sidecar_raw(&ruta).unwrap(), antes);
+    }
+
+    #[test]
+    fn renombrar_hacia_la_propia_descendencia_falla_sin_tocar_la_base() {
+        assert!(rename_tag("a".into(), "a|b".into()).is_err());
+        assert!(rename_tag(" a ".into(), " a | b | c ".into()).is_err());
+    }
+
+    #[test]
+    fn mover_una_rama_hacia_arriba_o_a_otra_rama_sigue_valiendo() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("mover-rama");
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &["a|b"]);
+
+        rewrite_library(&db, |t| tag_tree::apply_rename(t, "a|b", "a")).unwrap();
+        assert_eq!(en_base(&db, &ruta), lista(&["a"]));
+
+        rewrite_library(&db, |t| tag_tree::apply_rename(t, "a", "z|y")).unwrap();
+        assert_eq!(en_base(&db, &ruta), lista(&["z|y"]));
+        assert_eq!(en_sidecar(&ruta), Some(lista(&["z|y"])));
+    }
 }
