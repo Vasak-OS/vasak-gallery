@@ -10,6 +10,8 @@ import { ActionButton } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import type { Album, MediaItem } from '@/types/gallery';
+import Lightbox from '@/components/Lightbox.vue';
+import MediaCard from '@/components/ui/MediaCard.vue';
 import AlbumsView from '@/views/AlbumsView.vue';
 import {
 	argumentosDe,
@@ -298,5 +300,70 @@ describe('quitar una foto del álbum', () => {
 
 		expect(argumentosDe('remove_from_album')).toHaveLength(0);
 		expect(invocaciones.some((i) => i.comando === 'remove_from_album')).toBe(false);
+	});
+});
+
+describe('actualizar', () => {
+	test('con un álbum elegido reconsulta la lista y también sus ítems', async () => {
+		({ view: wrapper } = await withPlayaOpen());
+		expect(argumentosDe('album_items')).toHaveLength(1);
+		expect(argumentosDe('list_albums')).toHaveLength(1);
+
+		await actionButton(wrapper, 'views.albums.reload')?.trigger('click');
+		await flushPromises();
+
+		expect(argumentosDe('list_albums')).toHaveLength(2);
+		expect(argumentosDe('album_items')).toHaveLength(2);
+		expect(argumentosDe('album_items')[1]).toEqual({ albumId: 1 });
+	});
+
+	test('sin álbum elegido sólo reconsulta la lista', async () => {
+		({ view: wrapper } = await mountView());
+
+		await actionButton(wrapper, 'views.albums.reload')?.trigger('click');
+		await flushPromises();
+
+		expect(argumentosDe('list_albums')).toHaveLength(2);
+		expect(argumentosDe('album_items')).toHaveLength(0);
+	});
+});
+
+describe('editar desde el visor de un álbum', () => {
+	const updated: MediaItem = { ...photo(11), rating: 4, tags: ['viaje'] };
+
+	async function withViewerOpen() {
+		const mounted = await withPlayaOpen();
+		await mounted.view.find('button[data-media-id="10"]').trigger('click');
+		await flushPromises();
+		return mounted.view;
+	}
+
+	const cardOf = (view: VueWrapper, id: number) =>
+		view.findAllComponents(MediaCard).find((c) => c.props('item').id === id);
+
+	for (const evento of ['metadata-updated', 'capture-date-updated']) {
+		test(`${evento} se refleja en la grilla y en el visor`, async () => {
+			wrapper = await withViewerOpen();
+			const lightbox = wrapper.findComponent(Lightbox);
+			expect(lightbox.props('isOpen')).toBe(true);
+
+			lightbox.vm.$emit(evento, updated);
+			await flushPromises();
+
+			expect(cardOf(wrapper, 11)?.props('item').rating).toBe(4);
+			expect(cardOf(wrapper, 11)?.props('item').tags).toEqual(['viaje']);
+			expect(cardOf(wrapper, 10)?.props('item').rating).toBeUndefined();
+			const inViewer = wrapper.findComponent(Lightbox).props('items').find((i: MediaItem) => i.id === 11);
+			expect(inViewer?.rating).toBe(4);
+		});
+	}
+
+	test('si el actualizado es el abierto, cambia también currentItem', async () => {
+		wrapper = await withViewerOpen();
+
+		wrapper.findComponent(Lightbox).vm.$emit('metadata-updated', { ...photo(10), rating: 5 });
+		await flushPromises();
+
+		expect(wrapper.findComponent(Lightbox).props('currentItem')?.rating).toBe(5);
 	});
 });

@@ -284,9 +284,18 @@ async function openAddToAlbum() {
 	}
 }
 
-/** Vuelca la selección actual a `albumId`, avisa cuántas entraron y cierra. */
-async function addSelectionTo(albumId: number) {
-	const ids = (gridRef.value?.selectedItems() ?? []).map((item: MediaItem) => item.id);
+/** Los ids de lo que está marcado ahora en la grilla. */
+function currentSelectionIds(): number[] {
+	return (gridRef.value?.selectedItems() ?? []).map((item: MediaItem) => item.id);
+}
+
+/**
+ * Vuelca `ids` a `albumId`, avisa cuántas entraron y cierra. Los ids se pasan
+ * (no se releen acá): entre que se eligió el álbum y que resuelve el `invoke`, la
+ * persona podría cambiar la marcación, y el lote tiene que caer sobre lo que
+ * confirmó.
+ */
+async function addSelectionTo(albumId: number, ids: number[]) {
 	if (ids.length === 0 || adding.value) return;
 	adding.value = true;
 	try {
@@ -304,15 +313,26 @@ async function addSelectionTo(albumId: number) {
 	}
 }
 
-/** Crea un álbum nuevo con el nombre escrito y le vuelca la selección. */
+/**
+ * Crea un álbum nuevo con el nombre escrito y le vuelca la selección. Congela los
+ * ids antes de crear (la marcación podría cambiar durante el `await`); si la
+ * persona cerró el diálogo mientras se creaba, el álbum queda creado pero no se
+ * agrega nada. El álbum nuevo se suma a la lista: si el agregado falla, queda como
+ * destino para reintentar en vez de crear otro álbum homónimo.
+ */
 async function createAlbumAndAdd() {
 	if (!canCreateAlbum.value) return;
+	const ids = currentSelectionIds();
 	adding.value = true;
 	try {
 		const album = await createAlbum(newAlbumName.value);
+		albumsForAdd.value = [...albumsForAdd.value, album];
+		newAlbumName.value = '';
 		// `addSelectionTo` toma su propio `adding`; se libera antes para no trabarlo.
 		adding.value = false;
-		await addSelectionTo(album.id);
+		// Si se canceló mientras se creaba, no se agrega: el álbum ya quedó creado.
+		if (!addOpen.value) return;
+		await addSelectionTo(album.id, ids);
 	} catch (e) {
 		adding.value = false;
 		notify(
@@ -569,7 +589,7 @@ async function createAlbumAndAdd() {
                 type="button"
                 class="flex w-full items-center justify-between gap-2 rounded-corner-m px-3 py-2 text-left text-tx-main transition-colors duration-150 hover:bg-ui-hover"
                 :disabled="adding"
-                @click="addSelectionTo(album.id)"
+                @click="addSelectionTo(album.id, currentSelectionIds())"
               >
                 <span class="min-w-0 truncate text-body-m">{{ album.name }}</span>
                 <Chip :label="String(album.item_count)" />

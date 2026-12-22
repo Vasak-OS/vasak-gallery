@@ -23,7 +23,7 @@ import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
-import { argumentosDe, invocaciones, olvidarTodo, ponerTraduccion, responderInvoke } from './dobles';
+import { argumentosDe, diferirInvoke, invocaciones, olvidarTodo, ponerTraduccion, responderInvoke } from './dobles';
 
 let wrapper: VueWrapper | null = null;
 
@@ -413,6 +413,71 @@ describe('álbumes: selección y agregar al álbum', () => {
 		await flushPromises();
 
 		expect(dialog()?.textContent).toContain('views.gallery.addToAlbum.loadError');
+	});
+
+	test('el álbum recién creado queda en la lista y el nombre escrito se limpia', async () => {
+		responderInvoke('list_albums', []);
+		responderInvoke('create_album', album(9, 'Cumple'));
+		responderInvoke('add_to_album', new Error('sin base'));
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = 'Cumple';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+
+		// El agregado falló: el diálogo sigue abierto y el álbum nuevo es el destino del reintento.
+		expect(dialogButton('Cumple')).toBeDefined();
+		expect(input.value).toBe('');
+		responderInvoke('add_to_album', 1);
+		dialogButton('Cumple')?.click();
+		await flushPromises();
+		expect(argumentosDe('add_to_album')).toEqual([
+			{ albumId: 9, mediaIds: [1] },
+			{ albumId: 9, mediaIds: [1] },
+		]);
+	});
+
+	test('si se cierra el diálogo mientras se crea el álbum, no se agrega nada', async () => {
+		responderInvoke('list_albums', []);
+		responderInvoke('add_to_album', 1);
+		const creacion = diferirInvoke('create_album');
+		wrapper = await selecting([1]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+		const input = document.body.querySelector('[role="dialog"] input') as HTMLInputElement;
+		input.value = 'Cumple';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flushPromises();
+		dialogButton('views.gallery.addToAlbum.create')?.click();
+		await flushPromises();
+		expect(creacion.llamadas).toBe(1);
+
+		dialogButton('views.gallery.addToAlbum.cancel')?.click();
+		await flushPromises();
+		creacion.resolver(0, album(9, 'Cumple'));
+		await flushPromises();
+
+		expect(argumentosDe('add_to_album')).toHaveLength(0);
+		// La selección sigue: no se perdió nada.
+		expect(addButton(wrapper)?.props('disabled')).toBe(false);
+	});
+
+	test('elegir un álbum manda sólo lo que estaba marcado al hacer clic', async () => {
+		responderInvoke('list_albums', [album(1, 'Viaje')]);
+		responderInvoke('add_to_album', 1);
+		wrapper = await selecting([2]);
+		await addButton(wrapper)?.trigger('click');
+		await flushPromises();
+
+		dialogButton('Viaje')?.click();
+		await flushPromises();
+
+		expect(argumentosDe('add_to_album')).toEqual([{ albumId: 1, mediaIds: [2] }]);
 	});
 });
 

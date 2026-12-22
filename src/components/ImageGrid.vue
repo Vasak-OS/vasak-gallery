@@ -191,8 +191,11 @@ async function loadImages() {
 		error.value = err instanceof Error ? err.message : t('components.imageGrid.loadError');
 		// Una carga que falló no deja resultados de la consulta anterior: si no se
 		// vacían, `currentPaths()` seguiría devolviendo las rutas de la carpeta vieja
-		// y una acción en lote caería sobre ellas aunque ya se eligió otra.
+		// y una acción en lote caería sobre ellas aunque ya se eligió otra. Se limpia
+		// también la selección: si no, la barra seguiría ofreciendo «agregar al
+		// álbum» con un conteo que ya no corresponde a ninguna foto a la vista.
 		images.value = [];
+		selectedIds.clear();
 		emitTimeline();
 	} finally {
 		if (loadId === latestLoadId) isLoading.value = false;

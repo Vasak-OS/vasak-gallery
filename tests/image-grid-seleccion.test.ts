@@ -126,4 +126,21 @@ describe('la grilla en modo selección', () => {
 		expect(wrapper.vm.selectedItems().map((i: MediaItem) => i.id)).toEqual([2]);
 		expect(wrapper.vm.selectionCount).toBe(1);
 	});
+
+	test('si la recarga falla, la selección queda vacía junto con la grilla', async () => {
+		const wrapper = await mountGrid();
+		wrapper.vm.enterSelection();
+		await flushPromises();
+		await card(wrapper, 1).trigger('click');
+		await card(wrapper, 2).trigger('click');
+		expect(wrapper.vm.selectionCount).toBe(2);
+
+		responderInvoke('search_media', new Error('sin base'));
+		wrapper.vm.setSearch('falla');
+		await flushPromises();
+
+		expect(wrapper.vm.selectionCount).toBe(0);
+		expect(wrapper.vm.selectedItems()).toEqual([]);
+	});
 });
+

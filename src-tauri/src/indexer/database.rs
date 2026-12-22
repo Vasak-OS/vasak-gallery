@@ -986,10 +986,10 @@ impl Database {
     /// Agrega ítems a un álbum, idempotente: la clave primaria compuesta descarta
     /// los que ya estaban (`INSERT OR IGNORE`), así reagregar una selección que ya
     /// contiene miembros no los duplica ni falla. Un `media_id` que no está en el
-    /// índice lo descarta la clave foránea (también con `OR IGNORE`). Devuelve
-    /// cuántos miembros nuevos entraron de verdad. Los nuevos se numeran a
-    /// continuación del último `position` del álbum, para conservar el orden en
-    /// que se fueron agregando.
+    /// índice se saltea sin error (el `INSERT … SELECT` no encuentra la fila), sin
+    /// arrastrar a los válidos del mismo lote. Devuelve cuántos miembros nuevos
+    /// entraron de verdad. Los nuevos se numeran a continuación del último
+    /// `position` del álbum, para conservar el orden en que se fueron agregando.
     pub fn add_items_to_album(&self, album_id: i64, media_ids: &[i64]) -> SqliteResult<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -1000,9 +1000,15 @@ impl Database {
         )?;
         let mut added = 0;
         {
+            // `INSERT … SELECT` filtrando por una fila de `media_items` que exista:
+            // un `media_id` que no está en el índice no selecciona nada y se saltea
+            // sin error. (`INSERT OR IGNORE` NO se traga una violación de clave
+            // foránea: un id fantasma en el lote abortaría la transacción y
+            // revertiría también los válidos.) El `OR IGNORE` sigue descartando el
+            // duplicado de la clave primaria `(album_id, media_id)`.
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO album_items (album_id, media_id, position) \
-                 VALUES (?1, ?2, ?3)",
+                 SELECT ?1, m.id, ?3 FROM media_items m WHERE m.id = ?2",
             )?;
             for &media_id in media_ids {
                 next_position += 1;
@@ -1056,20 +1062,33 @@ impl Database {
         Ok(())
     }
 
-    /// Borra del índice las filas sin fecha corregida (`date_precision` nulo) y
-    /// devuelve las rutas de las que se conservan (las fijadas). «Limpiar caché» la
-    /// usa para no perder las correcciones: el reescaneo reconstruye lo borrado y el
-    /// upsert `ON CONFLICT` no vuelve a pisar la fecha de las filas fijadas.
+    /// Borra del índice las filas sin fecha corregida (`date_precision` nulo) que
+    /// además no pertenezcan a ningún álbum, y devuelve las rutas de las que se
+    /// conservan (las fijadas y las que están en algún álbum). «Limpiar caché» la
+    /// usa para no perder las correcciones ni vaciar los álbumes: el reescaneo
+    /// reconstruye lo borrado y el upsert `ON CONFLICT` no vuelve a pisar la fecha
+    /// de las filas fijadas.
     pub fn clear_unpinned(&self) -> SqliteResult<Vec<String>> {
         let conn = self.conn.lock().unwrap();
+        // También se conservan las filas que pertenecen a algún álbum: con el
+        // cascade de `album_items`, borrarlas se llevaría su membresía, y el
+        // reescaneo las re-indexa con un `id` nuevo que ya no la recupera. Un
+        // álbum es una colección manual: limpiar la caché no debe vaciarlo.
         let kept = {
             let mut stmt = conn.prepare(
-                "SELECT original_path FROM media_items WHERE date_precision IS NOT NULL",
+                "SELECT original_path FROM media_items \
+                 WHERE date_precision IS NOT NULL \
+                    OR id IN (SELECT media_id FROM album_items)",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<SqliteResult<Vec<String>>>()?
         };
-        conn.execute("DELETE FROM media_items WHERE date_precision IS NULL", [])?;
+        conn.execute(
+            "DELETE FROM media_items \
+             WHERE date_precision IS NULL \
+               AND id NOT IN (SELECT media_id FROM album_items)",
+            [],
+        )?;
         Ok(kept)
     }
 }
@@ -3142,5 +3161,41 @@ mod tests {
         }
 
         assert_eq!(rutas_del_album(&db, album), vec!["/a.jpg"]);
+    }
+
+    #[test]
+    fn limpiar_la_cache_conserva_las_fotos_que_estan_en_un_album() {
+        let db = Database::in_memory().unwrap();
+        let en_album = indexar(&db, "/en-album.jpg");
+        indexar(&db, "/suelta.jpg");
+        let album = db.create_album("Favoritas").unwrap();
+        db.add_items_to_album(album, &[en_album]).unwrap();
+
+        let conservadas = db.clear_unpinned().unwrap();
+
+        assert_eq!(conservadas, vec!["/en-album.jpg".to_string()]);
+        assert!(db.get_by_path("/en-album.jpg").unwrap().is_some());
+        assert!(db.get_by_path("/suelta.jpg").unwrap().is_none());
+        // La membresía sobrevive con el mismo id.
+        assert_eq!(rutas_del_album(&db, album), vec!["/en-album.jpg"]);
+        assert_eq!(db.list_albums().unwrap()[0].item_count, 1);
+    }
+
+    #[test]
+    fn un_lote_con_un_id_inexistente_agrega_los_validos_y_no_falla() {
+        let db = Database::in_memory().unwrap();
+        let valido = indexar(&db, "/valida.jpg");
+        let otro = indexar(&db, "/otra.jpg");
+        let album = db.create_album("Mixto").unwrap();
+
+        let nuevos = db
+            .add_items_to_album(album, &[valido, 999_999, otro])
+            .unwrap();
+
+        assert_eq!(nuevos, 2);
+        assert_eq!(
+            rutas_del_album(&db, album),
+            vec!["/valida.jpg", "/otra.jpg"]
+        );
     }
 }

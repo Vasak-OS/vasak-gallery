@@ -96,6 +96,16 @@ async function loadItems() {
 	}
 }
 
+/**
+ * «Actualizar»: recarga la lista de álbumes y, si sigue habiendo uno elegido,
+ * también sus ítems. Reconsultar sólo la lista dejaba el panel con un
+ * `itemsError` viejo aunque el backend ya se hubiera recuperado.
+ */
+async function reloadAll() {
+	await loadAlbums();
+	if (selectedId.value !== null) await loadItems();
+}
+
 // ─── Crear ────────────────────────────────────────────────────────────────────
 const createOpen = ref(false);
 const createName = ref('');
@@ -208,6 +218,26 @@ function openLightbox(item: MediaItem) {
 	lightbox.value = { isOpen: true, currentItem: item, items: items.value };
 }
 
+/**
+ * Refleja en la grilla del álbum y en el visor el puntaje, las etiquetas o la
+ * fecha que se acaban de guardar desde el visor. Sin esto, el visor seguiría
+ * mostrando los datos viejos de sus props al navegar y volver, y un segundo
+ * guardado pisaría al primero (el backend reemplaza la lista de etiquetas con la
+ * que recibe). Se actualiza por `id`: el ítem en `items`, la copia en
+ * `lightbox.items` y, si es el abierto, `lightbox.currentItem`.
+ */
+function applyItemUpdate(updated: MediaItem) {
+	items.value = items.value.map((item) =>
+		item.id === updated.id ? { ...item, ...updated } : item
+	);
+	lightbox.value.items = lightbox.value.items.map((item) =>
+		item.id === updated.id ? { ...item, ...updated } : item
+	);
+	if (lightbox.value.currentItem?.id === updated.id) {
+		lightbox.value.currentItem = { ...lightbox.value.currentItem, ...updated };
+	}
+}
+
 // ─── Menú contextual ──────────────────────────────────────────────────────────
 const { showMenu } = useGalleryContextMenu({
 	open: openLightbox,
@@ -252,7 +282,7 @@ function handleContextMenu(event: MouseEvent) {
           icon="view-refresh"
           :label="t('views.albums.reload')"
           :disabled="albumsLoading"
-          @click="loadAlbums"
+          @click="reloadAll"
         />
       </template>
     </PageHeader>
@@ -410,6 +440,8 @@ function handleContextMenu(event: MouseEvent) {
       :items="lightbox.items"
       @close="lightbox.isOpen = false"
       @navigate="lightbox.currentItem = $event"
+      @metadata-updated="applyItemUpdate"
+      @capture-date-updated="applyItemUpdate"
     />
   </div>
 </template>
