@@ -2512,4 +2512,127 @@ mod tests {
         assert!(db.clear_unpinned().unwrap().is_empty());
         assert!(db.get_by_path("/a.jpg").unwrap().is_none());
     }
+
+    // ─── Etiquetas jerárquicas ────────────────────────────────────────────────
+
+    /// Una base con tres imágenes etiquetadas a distinta profundidad.
+    fn con_etiquetas() -> Database {
+        let db = Database::in_memory().unwrap();
+        for (ruta, etiquetas) in [
+            ("/a.jpg", &["viaje|japón|tokio"][..]),
+            ("/b.jpg", &["viaje", "playa"][..]),
+            ("/c.jpg", &["viajes"][..]),
+            ("/d.jpg", &[][..]),
+        ] {
+            db.insert_or_update_media(&item(ruta, "image", "2024-03-15 10:00:00"))
+                .unwrap();
+            db.set_tags(ruta, &tags(etiquetas)).unwrap();
+        }
+        db
+    }
+
+    fn por_etiqueta(db: &Database, etiqueta: &str) -> Vec<String> {
+        let mut rutas: Vec<String> = db
+            .search(&MediaFilter {
+                tags: Some(etiqueta.to_string()),
+                ..MediaFilter::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|i| i.original_path)
+            .collect();
+        rutas.sort();
+        rutas
+    }
+
+    #[test]
+    fn el_conteo_de_etiquetas_suma_sobre_todas_las_imagenes() {
+        let db = con_etiquetas();
+        db.set_tags("/d.jpg", &tags(&["playa"])).unwrap();
+
+        let mut conteo = db.tag_counts().unwrap();
+        conteo.sort();
+
+        assert_eq!(
+            conteo,
+            vec![
+                ("playa".to_string(), 2),
+                ("viaje".to_string(), 1),
+                ("viajes".to_string(), 1),
+                ("viaje|japón|tokio".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn el_conteo_de_etiquetas_sin_imagenes_etiquetadas_es_vacio() {
+        assert!(una_imagen().tag_counts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn un_json_de_etiquetas_corrupto_cuenta_como_sin_etiquetas() {
+        let db = con_etiquetas();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE media_items SET tags = 'esto no es json' WHERE original_path = '/c.jpg'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut conteo = db.tag_counts().unwrap();
+        conteo.sort();
+
+        assert_eq!(
+            conteo,
+            vec![
+                ("playa".to_string(), 1),
+                ("viaje".to_string(), 1),
+                ("viaje|japón|tokio".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn filtrar_por_etiqueta_trae_tambien_a_los_descendientes() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, "viaje"), vec!["/a.jpg", "/b.jpg"]);
+        assert_eq!(por_etiqueta(&db, "viaje|japón"), vec!["/a.jpg"]);
+    }
+
+    #[test]
+    fn filtrar_por_etiqueta_no_confunde_un_prefijo_de_texto() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, "viajes"), vec!["/c.jpg"]);
+        assert!(!por_etiqueta(&db, "viaje").contains(&"/c.jpg".to_string()));
+    }
+
+    #[test]
+    fn la_etiqueta_del_filtro_se_normaliza() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, " viaje "), vec!["/a.jpg", "/b.jpg"]);
+        assert_eq!(por_etiqueta(&db, " viaje | japón "), vec!["/a.jpg"]);
+    }
+
+    #[test]
+    fn una_etiqueta_vacia_no_filtra() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, "").len(), 4);
+        assert_eq!(por_etiqueta(&db, " | ").len(), 4);
+    }
+
+    #[test]
+    fn la_etiqueta_se_combina_con_los_otros_filtros() {
+        let db = con_etiquetas();
+        let r = db
+            .search(&MediaFilter {
+                tags: Some("viaje".to_string()),
+                query: Some("a.jpg".to_string()),
+                ..MediaFilter::default()
+            })
+            .unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].original_path, "/a.jpg");
+    }
 }

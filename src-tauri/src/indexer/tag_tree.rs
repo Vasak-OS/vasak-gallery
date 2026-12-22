@@ -190,3 +190,229 @@ pub fn build_tag_tree(tag_counts: &[(String, usize)]) -> Vec<TagNode> {
         .map(|(name, child)| convert("", &name, child))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|t| t.to_string()).collect()
+    }
+
+    fn par(path: &str, count: usize) -> (String, usize) {
+        (path.to_string(), count)
+    }
+
+    #[test]
+    fn normalizar_recorta_cada_tramo() {
+        assert_eq!(
+            normalize_tag_path("  viaje | japón | tokio "),
+            Some("viaje|japón|tokio".to_string())
+        );
+    }
+
+    #[test]
+    fn normalizar_descarta_los_tramos_vacios() {
+        assert_eq!(
+            normalize_tag_path("viaje||tokio"),
+            Some("viaje|tokio".to_string())
+        );
+        assert_eq!(normalize_tag_path("|viaje|"), Some("viaje".to_string()));
+    }
+
+    #[test]
+    fn normalizar_una_ruta_sin_tramos_da_none() {
+        assert_eq!(normalize_tag_path("  "), None);
+        assert_eq!(normalize_tag_path("|"), None);
+        assert_eq!(normalize_tag_path(""), None);
+    }
+
+    #[test]
+    fn un_tag_plano_es_una_ruta_de_un_nivel() {
+        assert_eq!(normalize_tag_path("playa"), Some("playa".to_string()));
+        assert_eq!(tag_segments("playa"), vec!["playa"]);
+        assert_eq!(tag_leaf("playa"), "playa");
+    }
+
+    #[test]
+    fn los_tramos_y_la_hoja_salen_de_la_ruta() {
+        assert_eq!(
+            tag_segments("viaje|japón|tokio"),
+            vec!["viaje", "japón", "tokio"]
+        );
+        assert_eq!(tag_leaf("viaje|japón|tokio"), "tokio");
+    }
+
+    #[test]
+    fn una_ruta_vacia_no_tiene_tramos_ni_hoja() {
+        assert!(tag_segments("").is_empty());
+        assert!(tag_segments(" | ").is_empty());
+        assert_eq!(tag_leaf(""), "");
+    }
+
+    #[test]
+    fn uno_mismo_y_sus_descendientes_cuelgan_del_ancestro() {
+        assert!(is_descendant_or_self("viaje", "viaje"));
+        assert!(is_descendant_or_self("viaje|japón", "viaje"));
+        assert!(is_descendant_or_self("viaje|japón|tokio", "viaje"));
+        assert!(is_descendant_or_self("viaje|japón|tokio", "viaje|japón"));
+    }
+
+    #[test]
+    fn un_prefijo_de_texto_no_cuenta_como_ancestro() {
+        assert!(!is_descendant_or_self("viajes", "viaje"));
+        assert!(!is_descendant_or_self("viajes|japón", "viaje"));
+        assert!(!is_descendant_or_self("viaje", "viaje|japón"));
+        assert!(!is_descendant_or_self("otro|viaje", "viaje"));
+    }
+
+    #[test]
+    fn la_lista_se_recorta_por_tramo_y_se_deduplica() {
+        assert_eq!(normalize_tag_list(v(&["a| b", "a|b"])), v(&["a|b"]));
+    }
+
+    #[test]
+    fn la_lista_limpia_los_caracteres_invalidos_de_xml() {
+        assert_eq!(normalize_tag_list(v(&["a\u{0001}b"])), v(&["ab"]));
+        // Un tag que sólo tenía caracteres inválidos desaparece.
+        assert_eq!(normalize_tag_list(v(&["\u{0001}", "ok"])), v(&["ok"]));
+    }
+
+    #[test]
+    fn la_lista_conserva_el_orden_de_primera_aparicion() {
+        assert_eq!(
+            normalize_tag_list(v(&["c", "a", "c", "b", "a"])),
+            v(&["c", "a", "b"])
+        );
+    }
+
+    #[test]
+    fn la_lista_descarta_las_rutas_sin_tramos() {
+        assert_eq!(normalize_tag_list(v(&["|", "  ", "x"])), v(&["x"]));
+    }
+
+    #[test]
+    fn renombrar_cambia_la_etiqueta_exacta() {
+        assert_eq!(rewrite_rename("viaje", "viaje", "vacaciones"), "vacaciones");
+    }
+
+    #[test]
+    fn renombrar_cambia_el_prefijo_y_conserva_la_descendencia() {
+        assert_eq!(
+            rewrite_rename("viaje|japón", "viaje", "vacaciones"),
+            "vacaciones|japón"
+        );
+        assert_eq!(
+            rewrite_rename("viaje|japón|tokio", "viaje|japón", "asia"),
+            "asia|tokio"
+        );
+    }
+
+    #[test]
+    fn renombrar_deja_igual_lo_que_no_cuelga_del_origen() {
+        assert_eq!(rewrite_rename("viajes", "viaje", "vacaciones"), "viajes");
+        assert_eq!(rewrite_rename("playa", "viaje", "vacaciones"), "playa");
+        assert_eq!(
+            rewrite_rename("otro|viaje", "viaje", "vacaciones"),
+            "otro|viaje"
+        );
+    }
+
+    #[test]
+    fn aplicar_el_renombrado_mueve_la_rama_con_su_descendencia() {
+        let tags = v(&["viaje|japón|tokio", "playa", "viajes"]);
+        assert_eq!(
+            apply_rename(&tags, "viaje", "vacaciones"),
+            v(&["vacaciones|japón|tokio", "playa", "viajes"])
+        );
+    }
+
+    #[test]
+    fn fusionar_colapsa_los_duplicados_cuando_el_destino_ya_existe() {
+        let tags = v(&["viaje|japón", "vacaciones"]);
+        assert_eq!(
+            apply_rename(&tags, "viaje|japón", "vacaciones"),
+            v(&["vacaciones"])
+        );
+    }
+
+    #[test]
+    fn renombrar_conserva_el_orden_de_las_etiquetas() {
+        let tags = v(&["z", "viaje", "a"]);
+        assert_eq!(apply_rename(&tags, "viaje", "m"), v(&["z", "m", "a"]));
+    }
+
+    #[test]
+    fn el_destino_se_normaliza_al_renombrar() {
+        let tags = v(&["viaje"]);
+        assert_eq!(apply_rename(&tags, "viaje", " a | b "), v(&["a|b"]));
+    }
+
+    #[test]
+    fn borrar_se_lleva_el_nodo_y_su_descendencia() {
+        let tags = v(&["viaje", "viaje|japón", "viaje|japón|tokio", "playa"]);
+        assert_eq!(apply_delete(&tags, "viaje"), v(&["playa"]));
+        assert_eq!(apply_delete(&tags, "viaje|japón"), v(&["viaje", "playa"]));
+    }
+
+    #[test]
+    fn borrar_deja_las_etiquetas_con_el_mismo_prefijo_de_texto() {
+        let tags = v(&["viaje", "viajes", "viajes|japón"]);
+        assert_eq!(apply_delete(&tags, "viaje"), v(&["viajes", "viajes|japón"]));
+    }
+
+    #[test]
+    fn el_arbol_crea_los_nodos_intermedios_con_cuenta_cero() {
+        let tree = build_tag_tree(&[par("viaje|japón", 3)]);
+        assert_eq!(tree.len(), 1);
+        let root = &tree[0];
+        assert_eq!(root.name, "viaje");
+        assert_eq!(root.path, "viaje");
+        assert_eq!(root.count, 0);
+        assert_eq!(root.children.len(), 1);
+        let child = &root.children[0];
+        assert_eq!(child.name, "japón");
+        assert_eq!(child.path, "viaje|japón");
+        assert_eq!(child.count, 3);
+        assert!(child.children.is_empty());
+    }
+
+    #[test]
+    fn el_arbol_cuenta_exacto_en_cada_nivel() {
+        let tree = build_tag_tree(&[
+            par("viaje", 2),
+            par("viaje|japón", 5),
+            par("viaje|japón|tokio", 1),
+        ]);
+        assert_eq!(tree[0].count, 2);
+        assert_eq!(tree[0].children[0].count, 5);
+        assert_eq!(tree[0].children[0].children[0].count, 1);
+    }
+
+    #[test]
+    fn el_arbol_ordena_a_los_hermanos_por_nombre() {
+        let tree = build_tag_tree(&[
+            par("zeta", 1),
+            par("viaje|tokio", 1),
+            par("viaje|beijing", 1),
+            par("alfa", 1),
+        ]);
+        let raices: Vec<&str> = tree.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(raices, vec!["alfa", "viaje", "zeta"]);
+        let hijos: Vec<&str> = tree[1].children.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(hijos, vec!["beijing", "tokio"]);
+    }
+
+    #[test]
+    fn el_arbol_suma_las_rutas_que_normalizan_igual_y_salta_las_vacias() {
+        let tree = build_tag_tree(&[par("a| b", 1), par("a|b", 2), par("|", 9)]);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].children[0].path, "a|b");
+        assert_eq!(tree[0].children[0].count, 3);
+    }
+
+    #[test]
+    fn un_arbol_sin_etiquetas_esta_vacio() {
+        assert!(build_tag_tree(&[]).is_empty());
+    }
+}

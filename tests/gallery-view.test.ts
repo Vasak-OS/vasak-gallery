@@ -16,13 +16,13 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { ActionButton, PageHeader } from '@vasakgroup/vue-libvasak';
+import { ActionButton, Chip, PageHeader } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
-import { olvidarTodo, responderInvoke } from './dobles';
+import { argumentosDe, olvidarTodo, responderInvoke } from './dobles';
 
 let wrapper: VueWrapper | null = null;
 
@@ -49,15 +49,16 @@ function makeRouter() {
 		routes: [
 			{ path: '/', name: 'gallery', component: empty },
 			{ path: '/duplicates', name: 'duplicates', component: empty },
+			{ path: '/tags', name: 'tags', component: empty },
 		],
 	});
 }
 
 let router = makeRouter();
 
-async function mountView() {
+async function mountView(query: Record<string, string> = {}) {
 	router = makeRouter();
-	await router.push({ name: 'gallery' });
+	await router.push({ name: 'gallery', query });
 	await router.isReady();
 	// El escaneo espera eventos del backend que acá no llegan: se lo deja
 	// colgado y la grilla carga lo que hay.
@@ -96,6 +97,7 @@ describe('la cabecera', () => {
 			'document-open-recent',
 			'edit-copy',
 			'mark-location',
+			'tag',
 			'x-office-calendar',
 		]);
 		expect(wrapper.findComponent(PageHeader).text()).not.toMatch(/[🔄📋🖼🎬]/u);
@@ -157,5 +159,62 @@ describe('la línea de tiempo en una ventana angosta', () => {
 		await toggle(wrapper)?.trigger('click');
 
 		expect(wrapper.find('[data-timeline-overlay]').exists()).toBe(false);
+	});
+});
+
+describe('el filtro por etiqueta', () => {
+	/** El filtro de la última consulta de la grilla. */
+	const lastFilter = () => {
+		const calls = argumentosDe('search_media') as { filter: Record<string, unknown> }[];
+		return calls[calls.length - 1]?.filter;
+	};
+
+	test('el botón de etiquetas lleva al gestor', async () => {
+		wrapper = await mountView();
+
+		const button = wrapper.findAllComponents(ActionButton).find((b) => b.props('icon') === 'tag');
+		expect(button?.props('label')).toBe('views.gallery.tags');
+
+		await button?.trigger('click');
+		await flushPromises();
+
+		expect(router.currentRoute.value.name).toBe('tags');
+	});
+
+	test('sin ?tag= no hay pastilla y la grilla no filtra por etiqueta', async () => {
+		wrapper = await mountView();
+
+		expect(wrapper.findComponent(Chip).exists()).toBe(false);
+		expect(lastFilter()?.tags).toBeNull();
+	});
+
+	test('con ?tag= la grilla manda la etiqueta en search_media y se ve la pastilla', async () => {
+		wrapper = await mountView({ tag: 'viaje|japón' });
+
+		expect(lastFilter()?.tags).toBe('viaje|japón');
+		const chip = wrapper.findComponent(Chip);
+		expect(chip.exists()).toBe(true);
+		expect(chip.props('label')).toBe('viaje|japón');
+	});
+
+	test('cambiar ?tag= reconsulta la grilla con la etiqueta nueva', async () => {
+		wrapper = await mountView({ tag: 'viaje' });
+
+		await router.push({ name: 'gallery', query: { tag: 'playa' } });
+		await flushPromises();
+
+		expect(lastFilter()?.tags).toBe('playa');
+		expect(wrapper.findComponent(Chip).props('label')).toBe('playa');
+	});
+
+	test('quitar la pastilla saca la etiqueta de la URL y de la consulta', async () => {
+		wrapper = await mountView({ tag: 'viaje' });
+
+		await wrapper.findComponent(Chip).trigger('click');
+		await flushPromises();
+
+		expect(router.currentRoute.value.query.tag).toBeUndefined();
+		expect(wrapper.findComponent(Chip).exists()).toBe(false);
+		expect(lastFilter()?.tags).toBeNull();
 	});
 });
