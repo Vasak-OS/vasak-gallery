@@ -1,25 +1,28 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { useNotification } from '@/composables/useNotification';
+import { normalizeTagPath } from '@/composables/useTagTree';
 
 /** El puntaje máximo: cinco estrellas. */
 export const MAX_RATING = 5;
 
 /**
- * Limpia una lista de etiquetas: recorta cada una, descarta las vacías y quita
+ * Limpia una lista de etiquetas: normaliza la **ruta** de cada una (recorta cada
+ * tramo de la jerarquía, descarta los vacíos), tira las que quedan vacías y quita
  * las repetidas conservando el orden de la primera aparición.
  *
- * **No separa por comas**: una etiqueta es lo que se escribió en el campo, tal
- * cual, sin interpretarlo. Separar acá y no en el backend daría dos criterios;
- * el backend normaliza por su cuenta y esta función sólo da respuesta
- * inmediata en pantalla. La comparación distingue mayúsculas, igual que el
- * backend.
+ * **No separa por comas**: una etiqueta es lo que se escribió en el campo. Pero sí
+ * canoniza la jerarquía con el mismo criterio que el backend (`normalize_tag_path`),
+ * para que lo que la galería muestra y emite tras guardar coincida con lo que la
+ * base y el sidecar terminan teniendo —si no, `"a | b"` se veía como una etiqueta
+ * distinta de la guardada `"a|b"` y aparecían pastillas duplicadas—. La comparación
+ * distingue mayúsculas, igual que el backend.
  */
 export function normalizeTags(raw: string[]): string[] {
 	const seen = new Set<string>();
 	const result: string[] = [];
 	for (const entry of raw) {
-		const tag = entry.trim();
+		const tag = normalizeTagPath(entry);
 		if (tag === '' || seen.has(tag)) continue;
 		seen.add(tag);
 		result.push(tag);

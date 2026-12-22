@@ -26,6 +26,9 @@ views:
     dateTo: Hasta
     duplicates: Duplicados
     map: Mapa
+    tags: Etiquetas
+    tagFilter: Etiqueta
+    clearTagFilter: Quitar el filtro de etiqueta
     shiftDates: Desplazar fechas
     shift:
       title: Desplazar fechas de captura
@@ -63,6 +66,36 @@ views:
     loading: Cargando el mapa…
     loadError: 'No se pudo cargar el mapa: {0}'
     empty: No hay fotos con ubicación
+  tags:
+    section: Vasak Gallery
+    title: Etiquetas
+    back: Volver a la galería
+    reload: Actualizar
+    loading: Cargando las etiquetas…
+    loadError: 'No se pudieron cargar las etiquetas: {0}'
+    empty: Todavía no hay etiquetas
+    expand: Expandir
+    collapse: Contraer
+    filter: Ver las fotos
+    rename: Renombrar
+    delete: Borrar
+    photoCount: '{0} fotos'
+    renameTitle: Renombrar etiqueta
+    renameLabel: Nueva ruta de la etiqueta
+    renameHint: 'Usá «|» para separar los niveles de la jerarquía, p. ej. viaje|japón|tokio.'
+    renameConfirm: Renombrar
+    mergeConfirm: Fusionar
+    mergeWarning: '«{0}» ya existe: las dos ramas se fusionarán.'
+    invalidDescendant: No se puede mover una etiqueta dentro de una de sus subetiquetas.
+    cancel: Cancelar
+    deleteTitle: ¿Borrar la etiqueta?
+    deleteBody: '«{0}» y todas sus subetiquetas se quitan de cada foto. Las fotos quedan.'
+    deleteConfirm: Borrar
+    renamed: '{0} fotos actualizadas'
+    deleted: '{0} fotos actualizadas'
+    renameError: 'No se pudo renombrar la etiqueta: {0}'
+    deleteError: 'No se pudo borrar la etiqueta: {0}'
+    partialChangeWarning: Algunas fotos ya podrían haber cambiado antes del error. Se recargó el árbol; revisá el resultado y reintentá si hace falta.
 
 components:
   contextMenu:

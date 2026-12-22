@@ -56,12 +56,15 @@ const searchQuery = ref('');
 const folder = ref('');
 const dateFrom = ref('');
 const dateTo = ref('');
+/** La etiqueta jerárquica activa; trae también sus descendientes. Vacío no filtra. */
+const tag = ref('');
 
 /** Hay algún filtro puesto: la grilla vacía es «no hay coincidencias», no «no hay nada». */
 const hasActiveFilter = computed(
 	() =>
-		Boolean(searchQuery.value.trim() || folder.value || dateFrom.value || dateTo.value) ||
-		mediaType.value !== 'all'
+		Boolean(
+			searchQuery.value.trim() || folder.value || dateFrom.value || dateTo.value || tag.value
+		) || mediaType.value !== 'all'
 );
 const scanProgress = ref<{ processed: number; total: number } | null>(null);
 let scanUnlisteners: Array<() => void> = [];
@@ -134,6 +137,7 @@ async function loadImages() {
 				folder: folder.value || null,
 				dateFrom: dateFrom.value || null,
 				dateTo: dateTo.value || null,
+				tags: tag.value || null,
 			},
 		});
 		if (loadId !== latestLoadId) return;
@@ -229,6 +233,12 @@ function setDateRange(from: string, to: string) {
 	void loadImages();
 }
 
+/** Fija la etiqueta jerárquica activa (vacío la quita) y reconsulta la grilla. */
+function setTag(value: string) {
+	tag.value = value;
+	void loadImages();
+}
+
 function sortBy(order: SortOrder) {
 	sortOrder.value = order;
 	emitTimeline();
@@ -298,6 +308,7 @@ defineExpose({
 	setSearch,
 	setFolder,
 	setDateRange,
+	setTag,
 	sortBy,
 	scrollToMonth,
 	currentPaths,

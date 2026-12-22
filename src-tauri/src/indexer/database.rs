@@ -47,6 +47,11 @@ pub struct MediaFilter {
     pub date_from: Option<String>,
     /// Hasta esta fecha, inclusive (`YYYY-MM-DD`).
     pub date_to: Option<String>,
+    /// Una etiqueta jerárquica: trae la imagen si tiene esa etiqueta o alguna
+    /// descendiente (`"viaje"` incluye `"viaje|japón|tokio"`). Se resuelve en
+    /// Rust tras la consulta, no en SQL, porque las etiquetas viven como JSON en
+    /// la columna `tags` y SQLite no indexa su contenido.
+    pub tags: Option<String>,
 }
 
 /// El nombre del archivo y la carpeta salen del `original_path` en SQL, sin
@@ -778,10 +783,56 @@ impl Database {
         sql.push_str(" ORDER BY created_at DESC");
 
         let mut stmt = conn.prepare(&sql)?;
-        let items = stmt
+        let mut items = stmt
             .query_map(params_from_iter(args.iter()), row_to_item)?
             .collect::<Result<Vec<_>, _>>()?;
+
+        // El filtro por etiqueta es inclusivo de descendientes y se resuelve
+        // acá: las etiquetas son JSON en la columna `tags`, así que no entran en
+        // el `WHERE`. Una etiqueta vacía no filtra, igual que los demás campos.
+        if let Some(tag) = non_empty(&filter.tags) {
+            if let Some(tag) = crate::indexer::tag_tree::normalize_tag_path(&tag) {
+                items.retain(|item| {
+                    item.tags.iter().any(|owned| {
+                        // La etiqueta guardada se normaliza antes de comparar: una
+                        // grafía vieja (`"viaje | japón"`, que el escaneo importa tal
+                        // cual) también cuenta como descendiente de `"viaje"`.
+                        crate::indexer::tag_tree::normalize_tag_path(owned).is_some_and(|owned| {
+                            crate::indexer::tag_tree::is_descendant_or_self(&owned, &tag)
+                        })
+                    })
+                });
+            }
+        }
+
         Ok(items)
+    }
+
+    /// Cuenta, sobre todas las imágenes, en cuántas aparece cada etiqueta canónica.
+    /// Es la materia prima del árbol del gestor ([`crate::indexer::tag_tree::build_tag_tree`]).
+    /// Las etiquetas se recorren en Rust porque viven como JSON en la columna
+    /// `tags`; un JSON corrupto cuenta como «sin etiquetas» y no rompe el conteo.
+    ///
+    /// Las etiquetas de cada imagen se **normalizan y deduplican** antes de sumar,
+    /// con [`crate::indexer::tag_tree::normalize_tag_list`]: una imagen que por su
+    /// grafía vieja tenga `"a| b"` y `"a|b"` cuenta una sola vez para `"a|b"`
+    /// —`TagNode.count` es cantidad de imágenes—, mientras que la misma etiqueta en
+    /// imágenes distintas sigue sumando por separado.
+    pub fn tag_counts(&self) -> SqliteResult<Vec<(String, usize)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT tags FROM media_items WHERE tags IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for row in rows {
+            let json = row?;
+            if let Ok(tags) = serde_json::from_str::<Vec<String>>(&json) {
+                for tag in crate::indexer::tag_tree::normalize_tag_list(tags) {
+                    *counts.entry(tag).or_default() += 1;
+                }
+            }
+        }
+        Ok(counts.into_iter().collect())
     }
 
     /// Las carpetas de origen distintas del índice (el directorio de cada
@@ -919,6 +970,7 @@ mod tests {
             folder: s("\t"),
             date_from: s(" "),
             date_to: s(""),
+            tags: s("  "),
         };
         assert_eq!(nombres(&sembrada(), f).len(), 6);
     }
@@ -2470,5 +2522,167 @@ mod tests {
 
         assert!(db.clear_unpinned().unwrap().is_empty());
         assert!(db.get_by_path("/a.jpg").unwrap().is_none());
+    }
+
+    // ─── Etiquetas jerárquicas ────────────────────────────────────────────────
+
+    /// Una base con tres imágenes etiquetadas a distinta profundidad.
+    fn con_etiquetas() -> Database {
+        let db = Database::in_memory().unwrap();
+        for (ruta, etiquetas) in [
+            ("/a.jpg", &["viaje|japón|tokio"][..]),
+            ("/b.jpg", &["viaje", "playa"][..]),
+            ("/c.jpg", &["viajes"][..]),
+            ("/d.jpg", &[][..]),
+        ] {
+            db.insert_or_update_media(&item(ruta, "image", "2024-03-15 10:00:00"))
+                .unwrap();
+            db.set_tags(ruta, &tags(etiquetas)).unwrap();
+        }
+        db
+    }
+
+    fn por_etiqueta(db: &Database, etiqueta: &str) -> Vec<String> {
+        let mut rutas: Vec<String> = db
+            .search(&MediaFilter {
+                tags: Some(etiqueta.to_string()),
+                ..MediaFilter::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|i| i.original_path)
+            .collect();
+        rutas.sort();
+        rutas
+    }
+
+    #[test]
+    fn el_conteo_de_etiquetas_suma_sobre_todas_las_imagenes() {
+        let db = con_etiquetas();
+        db.set_tags("/d.jpg", &tags(&["playa"])).unwrap();
+
+        let mut conteo = db.tag_counts().unwrap();
+        conteo.sort();
+
+        assert_eq!(
+            conteo,
+            vec![
+                ("playa".to_string(), 2),
+                ("viaje".to_string(), 1),
+                ("viajes".to_string(), 1),
+                ("viaje|japón|tokio".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn el_conteo_de_etiquetas_sin_imagenes_etiquetadas_es_vacio() {
+        assert!(una_imagen().tag_counts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn un_json_de_etiquetas_corrupto_cuenta_como_sin_etiquetas() {
+        let db = con_etiquetas();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE media_items SET tags = 'esto no es json' WHERE original_path = '/c.jpg'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut conteo = db.tag_counts().unwrap();
+        conteo.sort();
+
+        assert_eq!(
+            conteo,
+            vec![
+                ("playa".to_string(), 1),
+                ("viaje".to_string(), 1),
+                ("viaje|japón|tokio".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn filtrar_por_etiqueta_trae_tambien_a_los_descendientes() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, "viaje"), vec!["/a.jpg", "/b.jpg"]);
+        assert_eq!(por_etiqueta(&db, "viaje|japón"), vec!["/a.jpg"]);
+    }
+
+    #[test]
+    fn filtrar_por_etiqueta_no_confunde_un_prefijo_de_texto() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, "viajes"), vec!["/c.jpg"]);
+        assert!(!por_etiqueta(&db, "viaje").contains(&"/c.jpg".to_string()));
+    }
+
+    #[test]
+    fn la_etiqueta_del_filtro_se_normaliza() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, " viaje "), vec!["/a.jpg", "/b.jpg"]);
+        assert_eq!(por_etiqueta(&db, " viaje | japón "), vec!["/a.jpg"]);
+    }
+
+    #[test]
+    fn una_etiqueta_vacia_no_filtra() {
+        let db = con_etiquetas();
+        assert_eq!(por_etiqueta(&db, "").len(), 4);
+        assert_eq!(por_etiqueta(&db, " | ").len(), 4);
+    }
+
+    #[test]
+    fn la_etiqueta_se_combina_con_los_otros_filtros() {
+        let db = con_etiquetas();
+        let r = db
+            .search(&MediaFilter {
+                tags: Some("viaje".to_string()),
+                query: Some("a.jpg".to_string()),
+                ..MediaFilter::default()
+            })
+            .unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].original_path, "/a.jpg");
+    }
+
+    /// Inserta una imagen con el JSON de etiquetas tal cual, sin pasar por
+    /// `set_tags`: así entra una grafía vieja, como la que importa el escaneo.
+    fn con_json_de_etiquetas(db: &Database, ruta: &str, json: &str) {
+        db.insert_or_update_media(&item(ruta, "image", "2024-03-15 10:00:00"))
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET tags = ?1 WHERE original_path = ?2",
+            params![json, ruta],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn una_imagen_con_dos_grafias_de_la_misma_ruta_cuenta_una_vez() {
+        let db = Database::in_memory().unwrap();
+        con_json_de_etiquetas(&db, "/a.jpg", r#"["a| b","a|b"]"#);
+
+        assert_eq!(db.tag_counts().unwrap(), vec![("a|b".to_string(), 1)]);
+    }
+
+    #[test]
+    fn la_misma_etiqueta_en_dos_imagenes_cuenta_dos() {
+        let db = Database::in_memory().unwrap();
+        con_json_de_etiquetas(&db, "/a.jpg", r#"["a|b"]"#);
+        con_json_de_etiquetas(&db, "/b.jpg", r#"["a | b"]"#);
+
+        assert_eq!(db.tag_counts().unwrap(), vec![("a|b".to_string(), 2)]);
+    }
+
+    #[test]
+    fn el_filtro_trae_una_etiqueta_guardada_con_grafia_vieja() {
+        let db = Database::in_memory().unwrap();
+        con_json_de_etiquetas(&db, "/vieja.jpg", r#"["viaje | japón"]"#);
+        con_json_de_etiquetas(&db, "/otra.jpg", r#"["viajes | japón"]"#);
+
+        assert_eq!(por_etiqueta(&db, "viaje"), vec!["/vieja.jpg"]);
     }
 }

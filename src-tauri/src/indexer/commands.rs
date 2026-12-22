@@ -4,7 +4,8 @@ use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::photo_info::{read_photo_metadata, PhotoMetadata};
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
-use crate::indexer::xmp::{self, normalize_tags, SidecarEdit};
+use crate::indexer::tag_tree::{self, TagNode};
+use crate::indexer::xmp::{self, SidecarEdit};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -87,17 +88,41 @@ fn commit_sidecar_edit(
     edit: SidecarEdit,
     cache_update: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    commit_sidecar_change(
+        image_path,
+        |_previous| Ok(Some((edit, ()))),
+        |()| cache_update(),
+    )
+    .map(|_changed| ())
+}
+
+/// Como [`commit_sidecar_edit`], pero la edición se **calcula a partir del
+/// sidecar actual**, leído bajo el candado. `plan` recibe el XML previo (o `None`
+/// si no hay sidecar) y devuelve la edición junto con el dato que la cache
+/// necesita, o `None` si no hay nada que cambiar. Lo usa la reescritura en lote
+/// de etiquetas: tiene que transformar lo que el sidecar tiene **ahora** —la
+/// fuente de verdad— y no una foto vieja de la cache, que otra aplicación pudo
+/// haber dejado atrás. Devuelve si hubo cambios que escribir.
+fn commit_sidecar_change<T>(
+    image_path: &Path,
+    plan: impl FnOnce(Option<&str>) -> Result<Option<(SidecarEdit, T)>, String>,
+    cache_update: impl FnOnce(&T) -> Result<(), String>,
+) -> Result<bool, String> {
     with_path_lock(image_path, || {
         // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
         // lectura: un sidecar ilegible no se pisa, se propaga el error.
         let previous = xmp::read_sidecar_raw(image_path)
             .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
 
+        let Some((edit, data)) = plan(previous.as_deref())? else {
+            return Ok(false);
+        };
+
         let new_xml = xmp::update_xmp(previous.as_deref().unwrap_or(""), &edit);
         xmp::write_sidecar_atomic(image_path, &new_xml)
             .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
 
-        if let Err(cache_err) = cache_update() {
+        if let Err(cache_err) = cache_update(&data) {
             // La cache falló: se restaura el sidecar para no dejar el par
             // desincronizado. El candado por ruta mantiene toda esta ventana
             // (escribir → cache → revertir) cerrada al escaneo, que toma el mismo
@@ -123,7 +148,7 @@ fn commit_sidecar_edit(
                 )),
             };
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -145,18 +170,122 @@ pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
     })
 }
 
-/// Fija las etiquetas de una imagen. Normaliza (recorta, descarta vacíos, quita
-/// duplicados), escribe el sidecar XMP preservando el resto del documento —el
-/// puntaje y las demás propiedades— y actualiza la cache, de forma transaccional.
+/// Fija las etiquetas de una imagen. Normaliza por tramos y como lista (recorta
+/// cada nivel de la jerarquía, descarta vacíos, quita duplicados), escribe el
+/// sidecar XMP preservando el resto del documento —el puntaje y las demás
+/// propiedades— y actualiza la cache, de forma transaccional.
 #[tauri::command]
 pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
-    let tags = normalize_tags(tags);
+    let tags = tag_tree::normalize_tag_list(tags);
 
     commit_sidecar_edit(Path::new(&path), SidecarEdit::Tags(tags.clone()), || {
         get_db()
             .set_tags(&path, &tags)
             .map_err(|e| format!("Database error: {e}"))
     })
+}
+
+/// El árbol de etiquetas de toda la biblioteca, para el gestor. Cada nodo trae su
+/// ruta completa, su hoja y cuántas imágenes tienen esa etiqueta exacta; los
+/// nodos intermedios aparecen aunque nadie los tenga como etiqueta (`"viaje"`
+/// existe si hay `"viaje|japón"`).
+#[tauri::command]
+pub fn list_tags() -> Result<Vec<TagNode>, String> {
+    list_tags_impl(get_db())
+}
+
+fn list_tags_impl(db: &Database) -> Result<Vec<TagNode>, String> {
+    let counts = db
+        .tag_counts()
+        .map_err(|e| format!("Database error: {e}"))?;
+    Ok(tag_tree::build_tag_tree(&counts))
+}
+
+/// Renombra una etiqueta —o la fusiona con otra que ya exista— en toda la
+/// biblioteca: mueve el nodo `from` a `to` arrastrando su descendencia
+/// (`"viaje"`→`"vacaciones"` también mueve `"viaje|japón"`). Si `to` ya existe,
+/// las dos ramas quedan fundidas. Devuelve cuántas imágenes cambiaron.
+#[tauri::command]
+pub fn rename_tag(from: String, to: String) -> Result<usize, String> {
+    let from = tag_tree::normalize_tag_path(&from)
+        .ok_or_else(|| "La etiqueta de origen está vacía".to_string())?;
+    let to = tag_tree::normalize_tag_path(&to)
+        .ok_or_else(|| "La etiqueta de destino está vacía".to_string())?;
+    // Renombrar una etiqueta dentro de su propia descendencia (`"a"`→`"a|b"`) no
+    // es una fusión: movería el destino en vez de preservarlo y, al reintentar
+    // tras un fallo, le iría sumando tramos. Se rechaza. Mover una rama hacia
+    // arriba (`"a|b"`→`"a"`) o hacia otra rama disjunta sigue valiendo.
+    if from != to && tag_tree::is_descendant_or_self(&to, &from) {
+        return Err(
+            "No se puede renombrar una etiqueta dentro de su propia descendencia".to_string(),
+        );
+    }
+    rewrite_library(get_db(), |tags| tag_tree::apply_rename(tags, &from, &to))
+}
+
+/// Borra una etiqueta y toda su descendencia en toda la biblioteca (`"viaje"` se
+/// lleva `"viaje|japón|tokio"`, pero deja `"viajes"`). Devuelve cuántas imágenes
+/// cambiaron.
+#[tauri::command]
+pub fn delete_tag(tag: String) -> Result<usize, String> {
+    let tag =
+        tag_tree::normalize_tag_path(&tag).ok_or_else(|| "La etiqueta está vacía".to_string())?;
+    rewrite_library(get_db(), |tags| tag_tree::apply_delete(tags, &tag))
+}
+
+/// Recorre toda la biblioteca aplicando `rewrite` a las etiquetas de cada imagen
+/// y, donde el resultado cambia, reescribe el sidecar XMP y la cache de forma
+/// transaccional ([`commit_sidecar_change`]). Devuelve cuántas imágenes cambiaron.
+///
+/// Las etiquetas que transforma son las que el **sidecar tiene ahora**, leídas
+/// bajo el candado por ruta: el sidecar es la fuente de verdad y otra aplicación
+/// pudo haberlo cambiado desde el último escaneo, así que partir de la cache
+/// perdería esas etiquetas ajenas. La cache sólo entra como respaldo cuando no
+/// hay sidecar legible. El «no cambió nada» se decide contra la forma canónica de
+/// esas etiquetas, para no reescribir una imagen sólo por normalizar su grafía.
+///
+/// No es atómico entre imágenes: cada sidecar se mueve por su cuenta —lo
+/// inherente a tener la verdad en un sidecar por foto— y un fallo a mitad de
+/// camino deja hecho lo ya hecho. Ante el primer fallo de escritura corta y lo
+/// reporta.
+fn rewrite_library(
+    db: &Database,
+    rewrite: impl Fn(&[String]) -> Vec<String>,
+) -> Result<usize, String> {
+    let items = db
+        .search(&MediaFilter::default())
+        .map_err(|e| format!("Database error: {e}"))?;
+
+    let mut changed = 0usize;
+    for item in items {
+        let path = item.original_path.clone();
+        let cache_tags = item.tags.clone();
+        let committed = commit_sidecar_change(
+            Path::new(&path),
+            |previous| {
+                // La verdad es el sidecar; la cache sólo cubre el caso sin sidecar.
+                let current = match previous {
+                    Some(xml) => xmp::parse_xmp(xml).tags,
+                    None => cache_tags.clone(),
+                };
+                let baseline = tag_tree::normalize_tag_list(current.clone());
+                let next = rewrite(&current);
+                if next == baseline {
+                    Ok(None)
+                } else {
+                    Ok(Some((SidecarEdit::Tags(next.clone()), next)))
+                }
+            },
+            |next| {
+                db.set_tags(&path, next)
+                    .map_err(|e| format!("Database error: {e}"))
+            },
+        )?;
+        if committed {
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// La fecha de captura a fijar, que puede venir incompleta: sólo el año (copias
@@ -1106,5 +1235,262 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Etiquetas jerárquicas: la orquestación sobre la biblioteca ───────────
+
+    fn lista(v: &[&str]) -> Vec<String> {
+        v.iter().map(|t| t.to_string()).collect()
+    }
+
+    /// Siembra una imagen del directorio con sus etiquetas, en la base y en el
+    /// sidecar (la verdad de cada foto), y devuelve su ruta.
+    fn foto_con_etiquetas(
+        db: &Database,
+        dir: &DirTemporal,
+        nombre: &str,
+        etiquetas: &[&str],
+    ) -> PathBuf {
+        let ruta = dir.0.join(nombre);
+        let texto = ruta.to_string_lossy().to_string();
+        db.insert_or_update_media(&item(&texto, "2024-03-15 10:00:00"))
+            .unwrap();
+        db.set_tags(&texto, &lista(etiquetas)).unwrap();
+        if !etiquetas.is_empty() {
+            commit_sidecar_edit(&ruta, SidecarEdit::Tags(lista(etiquetas)), || Ok(())).unwrap();
+        }
+        ruta
+    }
+
+    fn en_base(db: &Database, ruta: &Path) -> Vec<String> {
+        db.get_by_path(&ruta.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .tags
+    }
+
+    fn en_sidecar(ruta: &Path) -> Option<Vec<String>> {
+        xmp::read_sidecar(ruta).map(|m| m.tags)
+    }
+
+    #[test]
+    fn el_arbol_de_etiquetas_trae_intermedios_en_cero_y_hojas_con_su_cuenta() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("arbol");
+        foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón"]);
+        foto_con_etiquetas(&db, &dir, "b.jpg", &["viaje|japón|tokio", "playa"]);
+        foto_con_etiquetas(&db, &dir, "c.jpg", &["viaje|japón"]);
+
+        let arbol = list_tags_impl(&db).unwrap();
+
+        let raices: Vec<&str> = arbol.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(raices, vec!["playa", "viaje"]);
+        assert_eq!(arbol[0].count, 1);
+        let viaje = &arbol[1];
+        assert_eq!(viaje.count, 0, "el intermedio no es una etiqueta exacta");
+        let japon = &viaje.children[0];
+        assert_eq!(japon.path, "viaje|japón");
+        assert_eq!(japon.count, 2);
+        assert_eq!(japon.children[0].path, "viaje|japón|tokio");
+        assert_eq!(japon.children[0].count, 1);
+    }
+
+    #[test]
+    fn la_biblioteca_sin_etiquetas_da_un_arbol_vacio() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("arbol-vacio");
+        foto_con_etiquetas(&db, &dir, "a.jpg", &[]);
+
+        assert!(list_tags_impl(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn renombrar_mueve_la_rama_en_la_base_y_en_el_sidecar_y_cuenta_lo_justo() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("renombra");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón|tokio", "playa"]);
+        let b = foto_con_etiquetas(&db, &dir, "b.jpg", &["viaje"]);
+        let c = foto_con_etiquetas(&db, &dir, "c.jpg", &["viajes", "playa"]);
+        let d = foto_con_etiquetas(&db, &dir, "d.jpg", &[]);
+
+        let cambiadas =
+            rewrite_library(&db, |t| tag_tree::apply_rename(t, "viaje", "vacaciones")).unwrap();
+
+        assert_eq!(cambiadas, 2, "c y d no tienen esa rama");
+        assert_eq!(
+            en_base(&db, &a),
+            lista(&["vacaciones|japón|tokio", "playa"])
+        );
+        assert_eq!(
+            en_sidecar(&a),
+            Some(lista(&["vacaciones|japón|tokio", "playa"]))
+        );
+        assert_eq!(en_base(&db, &b), lista(&["vacaciones"]));
+        assert_eq!(en_sidecar(&b), Some(lista(&["vacaciones"])));
+        assert_eq!(en_base(&db, &c), lista(&["viajes", "playa"]));
+        assert_eq!(en_sidecar(&c), Some(lista(&["viajes", "playa"])));
+        assert!(en_base(&db, &d).is_empty());
+        assert!(!xmp::sidecar_path(&d).exists(), "d no se toca");
+    }
+
+    #[test]
+    fn fusionar_funde_las_ramas_y_deduplica() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("fusiona");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón", "vacaciones"]);
+        let b = foto_con_etiquetas(&db, &dir, "b.jpg", &["viaje|japón|tokio"]);
+
+        let cambiadas = rewrite_library(&db, |t| {
+            tag_tree::apply_rename(t, "viaje|japón", "vacaciones")
+        })
+        .unwrap();
+
+        assert_eq!(cambiadas, 2);
+        assert_eq!(en_base(&db, &a), lista(&["vacaciones"]));
+        assert_eq!(en_sidecar(&a), Some(lista(&["vacaciones"])));
+        assert_eq!(en_base(&db, &b), lista(&["vacaciones|tokio"]));
+        assert_eq!(en_sidecar(&b), Some(lista(&["vacaciones|tokio"])));
+    }
+
+    #[test]
+    fn borrar_se_lleva_la_descendencia_y_deja_a_viajes() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("borra-tag");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje|japón", "playa", "viajes"]);
+        let b = foto_con_etiquetas(&db, &dir, "b.jpg", &["playa"]);
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_delete(t, "viaje")).unwrap();
+
+        assert_eq!(cambiadas, 1);
+        assert_eq!(en_base(&db, &a), lista(&["playa", "viajes"]));
+        assert_eq!(en_sidecar(&a), Some(lista(&["playa", "viajes"])));
+        assert_eq!(en_base(&db, &b), lista(&["playa"]));
+    }
+
+    #[test]
+    fn borrar_la_ultima_etiqueta_deja_la_imagen_sin_etiquetas() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("borra-ultima");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje"]);
+
+        assert_eq!(
+            rewrite_library(&db, |t| tag_tree::apply_delete(t, "viaje")).unwrap(),
+            1
+        );
+
+        assert!(en_base(&db, &a).is_empty());
+        assert_eq!(en_sidecar(&a), Some(Vec::new()));
+    }
+
+    #[test]
+    fn si_no_cambia_nada_no_se_cuenta_ni_se_escribe() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("sin-cambios");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["playa"]);
+        let antes = xmp::read_sidecar_raw(&a).unwrap();
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_delete(t, "viaje")).unwrap();
+
+        assert_eq!(cambiadas, 0);
+        assert_eq!(xmp::read_sidecar_raw(&a).unwrap(), antes);
+    }
+
+    #[test]
+    fn si_el_sidecar_no_se_puede_escribir_corta_con_error_y_no_toca_la_base() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("corta");
+        let a = foto_con_etiquetas(&db, &dir, "a.jpg", &["viaje"]);
+        // Un directorio donde va el sidecar: escribirlo falla.
+        std::fs::remove_file(xmp::sidecar_path(&a)).unwrap();
+        std::fs::create_dir(xmp::sidecar_path(&a)).unwrap();
+
+        let r = rewrite_library(&db, |t| tag_tree::apply_rename(t, "viaje", "vacaciones"));
+
+        assert!(r.is_err());
+        assert_eq!(en_base(&db, &a), lista(&["viaje"]));
+    }
+
+    #[test]
+    fn renombrar_con_una_etiqueta_vacia_falla_sin_tocar_la_base() {
+        assert!(rename_tag(String::new(), "x".into()).is_err());
+        assert!(rename_tag("x".into(), " | ".into()).is_err());
+        assert!(rename_tag("  ".into(), "  ".into()).is_err());
+    }
+
+    #[test]
+    fn borrar_una_etiqueta_vacia_falla_sin_tocar_la_base() {
+        assert!(delete_tag(String::new()).is_err());
+        assert!(delete_tag(" | ".into()).is_err());
+    }
+
+    #[test]
+    fn la_reescritura_parte_del_sidecar_y_no_de_la_cache_vieja() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("parte-del-sidecar");
+        // La cache quedó con ["a","old"]; otra aplicación dejó ["a","new"] en el sidecar.
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &["a", "old"]);
+        let externo = xmp::build_xmp(&xmp::XmpMetadata {
+            tags: lista(&["a", "new"]),
+            ..Default::default()
+        });
+        xmp::write_sidecar_atomic(&ruta, &externo).unwrap();
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_rename(t, "a", "b")).unwrap();
+
+        assert_eq!(cambiadas, 1);
+        assert_eq!(en_sidecar(&ruta), Some(lista(&["b", "new"])));
+        assert_eq!(en_base(&db, &ruta), lista(&["b", "new"]));
+    }
+
+    #[test]
+    fn sin_sidecar_la_reescritura_parte_de_la_cache() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("sin-sidecar");
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &[]);
+        db.set_tags(&ruta.to_string_lossy(), &lista(&["a", "x"]))
+            .unwrap();
+        assert!(!xmp::sidecar_path(&ruta).exists());
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_rename(t, "a", "b")).unwrap();
+
+        assert_eq!(cambiadas, 1);
+        assert_eq!(en_base(&db, &ruta), lista(&["b", "x"]));
+        assert_eq!(en_sidecar(&ruta), Some(lista(&["b", "x"])));
+    }
+
+    #[test]
+    fn una_grafia_vieja_se_reescribe_sin_contar_como_cambio_si_nada_se_mueve() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("grafia-sin-cambio");
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &["playa | sol"]);
+        let antes = xmp::read_sidecar_raw(&ruta).unwrap();
+
+        let cambiadas = rewrite_library(&db, |t| tag_tree::apply_rename(t, "viaje", "x")).unwrap();
+
+        assert_eq!(
+            cambiadas, 0,
+            "no se reescribe sólo por normalizar la grafía"
+        );
+        assert_eq!(xmp::read_sidecar_raw(&ruta).unwrap(), antes);
+    }
+
+    #[test]
+    fn renombrar_hacia_la_propia_descendencia_falla_sin_tocar_la_base() {
+        assert!(rename_tag("a".into(), "a|b".into()).is_err());
+        assert!(rename_tag(" a ".into(), " a | b | c ".into()).is_err());
+    }
+
+    #[test]
+    fn mover_una_rama_hacia_arriba_o_a_otra_rama_sigue_valiendo() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("mover-rama");
+        let ruta = foto_con_etiquetas(&db, &dir, "a.jpg", &["a|b"]);
+
+        rewrite_library(&db, |t| tag_tree::apply_rename(t, "a|b", "a")).unwrap();
+        assert_eq!(en_base(&db, &ruta), lista(&["a"]));
+
+        rewrite_library(&db, |t| tag_tree::apply_rename(t, "a", "z|y")).unwrap();
+        assert_eq!(en_base(&db, &ruta), lista(&["z|y"]));
+        assert_eq!(en_sidecar(&ruta), Some(lista(&["z|y"])));
     }
 }
