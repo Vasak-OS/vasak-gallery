@@ -4,7 +4,8 @@ use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::photo_info::{read_photo_metadata, PhotoMetadata};
 use crate::indexer::scanner::{scan_media_directories, ScanProgress};
-use crate::indexer::xmp::{self, normalize_tags, SidecarEdit};
+use crate::indexer::tag_tree::{self, TagNode};
+use crate::indexer::xmp::{self, SidecarEdit};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -145,18 +146,84 @@ pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
     })
 }
 
-/// Fija las etiquetas de una imagen. Normaliza (recorta, descarta vacíos, quita
-/// duplicados), escribe el sidecar XMP preservando el resto del documento —el
-/// puntaje y las demás propiedades— y actualiza la cache, de forma transaccional.
+/// Fija las etiquetas de una imagen. Normaliza por tramos y como lista (recorta
+/// cada nivel de la jerarquía, descarta vacíos, quita duplicados), escribe el
+/// sidecar XMP preservando el resto del documento —el puntaje y las demás
+/// propiedades— y actualiza la cache, de forma transaccional.
 #[tauri::command]
 pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
-    let tags = normalize_tags(tags);
+    let tags = tag_tree::normalize_tag_list(tags);
 
     commit_sidecar_edit(Path::new(&path), SidecarEdit::Tags(tags.clone()), || {
         get_db()
             .set_tags(&path, &tags)
             .map_err(|e| format!("Database error: {e}"))
     })
+}
+
+/// El árbol de etiquetas de toda la biblioteca, para el gestor. Cada nodo trae su
+/// ruta completa, su hoja y cuántas imágenes tienen esa etiqueta exacta; los
+/// nodos intermedios aparecen aunque nadie los tenga como etiqueta (`"viaje"`
+/// existe si hay `"viaje|japón"`).
+#[tauri::command]
+pub fn list_tags() -> Result<Vec<TagNode>, String> {
+    let counts = get_db()
+        .tag_counts()
+        .map_err(|e| format!("Database error: {e}"))?;
+    Ok(tag_tree::build_tag_tree(&counts))
+}
+
+/// Renombra una etiqueta —o la fusiona con otra que ya exista— en toda la
+/// biblioteca: mueve el nodo `from` a `to` arrastrando su descendencia
+/// (`"viaje"`→`"vacaciones"` también mueve `"viaje|japón"`). Si `to` ya existe,
+/// las dos ramas quedan fundidas. Devuelve cuántas imágenes cambiaron.
+#[tauri::command]
+pub fn rename_tag(from: String, to: String) -> Result<usize, String> {
+    let from = tag_tree::normalize_tag_path(&from)
+        .ok_or_else(|| "La etiqueta de origen está vacía".to_string())?;
+    let to = tag_tree::normalize_tag_path(&to)
+        .ok_or_else(|| "La etiqueta de destino está vacía".to_string())?;
+    rewrite_library(|tags| tag_tree::apply_rename(tags, &from, &to))
+}
+
+/// Borra una etiqueta y toda su descendencia en toda la biblioteca (`"viaje"` se
+/// lleva `"viaje|japón|tokio"`, pero deja `"viajes"`). Devuelve cuántas imágenes
+/// cambiaron.
+#[tauri::command]
+pub fn delete_tag(tag: String) -> Result<usize, String> {
+    let tag =
+        tag_tree::normalize_tag_path(&tag).ok_or_else(|| "La etiqueta está vacía".to_string())?;
+    rewrite_library(|tags| tag_tree::apply_delete(tags, &tag))
+}
+
+/// Recorre toda la biblioteca aplicando `rewrite` a las etiquetas de cada imagen
+/// y, donde el resultado cambia, reescribe el sidecar XMP y la cache de forma
+/// transaccional ([`commit_sidecar_edit`]). Devuelve cuántas imágenes cambiaron.
+///
+/// No es atómico entre imágenes: cada sidecar se mueve por su cuenta —lo
+/// inherente a tener la verdad en un sidecar por foto— y un fallo a mitad de
+/// camino deja hecho lo ya hecho. Ante el primer fallo de escritura corta y lo
+/// reporta.
+fn rewrite_library(rewrite: impl Fn(&[String]) -> Vec<String>) -> Result<usize, String> {
+    let items = get_db()
+        .search(&MediaFilter::default())
+        .map_err(|e| format!("Database error: {e}"))?;
+
+    let mut changed = 0usize;
+    for item in items {
+        let next = rewrite(&item.tags);
+        if next == item.tags {
+            continue;
+        }
+        let path = item.original_path.clone();
+        commit_sidecar_edit(Path::new(&path), SidecarEdit::Tags(next.clone()), || {
+            get_db()
+                .set_tags(&path, &next)
+                .map_err(|e| format!("Database error: {e}"))
+        })?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 /// La fecha de captura a fijar, que puede venir incompleta: sólo el año (copias

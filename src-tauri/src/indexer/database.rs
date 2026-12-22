@@ -47,6 +47,11 @@ pub struct MediaFilter {
     pub date_from: Option<String>,
     /// Hasta esta fecha, inclusive (`YYYY-MM-DD`).
     pub date_to: Option<String>,
+    /// Una etiqueta jerárquica: trae la imagen si tiene esa etiqueta o alguna
+    /// descendiente (`"viaje"` incluye `"viaje|japón|tokio"`). Se resuelve en
+    /// Rust tras la consulta, no en SQL, porque las etiquetas viven como JSON en
+    /// la columna `tags` y SQLite no indexa su contenido.
+    pub tags: Option<String>,
 }
 
 /// El nombre del archivo y la carpeta salen del `original_path` en SQL, sin
@@ -778,10 +783,45 @@ impl Database {
         sql.push_str(" ORDER BY created_at DESC");
 
         let mut stmt = conn.prepare(&sql)?;
-        let items = stmt
+        let mut items = stmt
             .query_map(params_from_iter(args.iter()), row_to_item)?
             .collect::<Result<Vec<_>, _>>()?;
+
+        // El filtro por etiqueta es inclusivo de descendientes y se resuelve
+        // acá: las etiquetas son JSON en la columna `tags`, así que no entran en
+        // el `WHERE`. Una etiqueta vacía no filtra, igual que los demás campos.
+        if let Some(tag) = non_empty(&filter.tags) {
+            if let Some(tag) = crate::indexer::tag_tree::normalize_tag_path(&tag) {
+                items.retain(|item| {
+                    item.tags
+                        .iter()
+                        .any(|owned| crate::indexer::tag_tree::is_descendant_or_self(owned, &tag))
+                });
+            }
+        }
+
         Ok(items)
+    }
+
+    /// Cuenta, sobre todas las imágenes, cuántas tienen cada etiqueta exacta.
+    /// Es la materia prima del árbol del gestor ([`crate::indexer::tag_tree::build_tag_tree`]).
+    /// Las etiquetas se recorren en Rust porque viven como JSON en la columna
+    /// `tags`; un JSON corrupto cuenta como «sin etiquetas» y no rompe el conteo.
+    pub fn tag_counts(&self) -> SqliteResult<Vec<(String, usize)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT tags FROM media_items WHERE tags IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for row in rows {
+            let json = row?;
+            if let Ok(tags) = serde_json::from_str::<Vec<String>>(&json) {
+                for tag in tags {
+                    *counts.entry(tag).or_default() += 1;
+                }
+            }
+        }
+        Ok(counts.into_iter().collect())
     }
 
     /// Las carpetas de origen distintas del índice (el directorio de cada
@@ -919,6 +959,7 @@ mod tests {
             folder: s("\t"),
             date_from: s(" "),
             date_to: s(""),
+            tags: s("  "),
         };
         assert_eq!(nombres(&sembrada(), f).len(), 6);
     }

@@ -22,6 +22,11 @@ export const router = createRouter({
 					name: 'map',
 					component: () => import('@/views/MapView.vue'),
 				},
+				{
+					path: 'tags',
+					name: 'tags',
+					component: () => import('@/views/TagManagerView.vue'),
+				},
 			],
 		},
 		{

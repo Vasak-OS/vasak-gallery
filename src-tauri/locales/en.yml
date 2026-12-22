@@ -26,6 +26,9 @@ views:
     dateTo: To
     duplicates: Duplicates
     map: Map
+    tags: Tags
+    tagFilter: Tag
+    clearTagFilter: Remove the tag filter
     shiftDates: Shift dates
     shift:
       title: Shift capture dates
@@ -63,6 +66,34 @@ views:
     loading: Loading the map…
     loadError: 'Could not load the map: {0}'
     empty: No photos with a location
+  tags:
+    section: Vasak Gallery
+    title: Tags
+    back: Back to the gallery
+    reload: Refresh
+    loading: Loading the tags…
+    loadError: 'Could not load the tags: {0}'
+    empty: No tags yet
+    expand: Expand
+    collapse: Collapse
+    filter: View the photos
+    rename: Rename
+    delete: Delete
+    photoCount: '{0} photos'
+    renameTitle: Rename tag
+    renameLabel: New tag path
+    renameHint: 'Use “|” to separate the hierarchy levels, e.g. travel|japan|tokyo.'
+    renameConfirm: Rename
+    mergeConfirm: Merge
+    mergeWarning: '“{0}” already exists: the two branches will be merged.'
+    cancel: Cancel
+    deleteTitle: Delete tag?
+    deleteBody: '“{0}” and all its sub-tags will be removed from every photo. The photos stay.'
+    deleteConfirm: Delete
+    renamed: '{0} photos updated'
+    deleted: '{0} photos updated'
+    renameError: 'Could not rename the tag: {0}'
+    deleteError: 'Could not delete the tag: {0}'
 
 components:
   contextMenu:

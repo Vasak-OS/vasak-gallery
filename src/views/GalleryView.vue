@@ -4,6 +4,7 @@ import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
 	Checkbox,
+	Chip,
 	Dialog,
 	DialogBody,
 	DialogContent,
@@ -15,8 +16,8 @@ import {
 	SearchField,
 	SelectField,
 } from '@vasakgroup/vue-libvasak';
-import { computed, onMounted, ref } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
@@ -26,7 +27,31 @@ import type { LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 
 const { t } = useI18n();
 const router = useRouter();
+const route = useRoute();
 const { notify } = useNotification();
+
+// ─── Filtro por etiqueta ─────────────────────────────────────────────────────
+// La etiqueta activa viaja en la URL (`?tag=viaje|japón`): así el gestor de
+// etiquetas abre la galería ya filtrada con un `router.push`, y el filtro
+// sobrevive a recargar la vista. La grilla la resuelve inclusiva de
+// descendientes; acá sólo se dibuja la pastilla para quitarla.
+const activeTag = computed(() => {
+	// Con interrogación: en la aplicación siempre hay ruta, pero un montaje de
+	// prueba de la vista sin enrutador no la tiene, y no debe reventar por eso.
+	const value = route?.query.tag;
+	return typeof value === 'string' ? value : '';
+});
+
+function applyTag() {
+	gridRef.value?.setTag(activeTag.value);
+}
+
+function clearTag() {
+	// Sacar la etiqueta de la URL; el watch la saca de la grilla.
+	const query = { ...route.query };
+	delete query.tag;
+	void router.push({ name: 'gallery', query });
+}
 
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
 /** Mantiene en sync la grilla y el visor con el puntaje y las etiquetas guardados. */
@@ -110,7 +135,11 @@ function onFolderChange(value: string) {
 
 onMounted(() => {
 	void loadFolders();
+	applyTag();
 });
+
+// El gestor de etiquetas navega acá cambiando `?tag=`; reflejarlo en la grilla.
+watch(activeTag, applyTag);
 
 function onTimelineUpdated(entries: TimelineEntry[]) {
 	timelineEntries.value = entries;
@@ -227,6 +256,7 @@ async function applyShift() {
         <ActionButton variant="secondary" icon="document-open-recent" :label="t('views.gallery.shiftDates')" :disabled="Boolean(gridRef?.isLoading || gridRef?.error)" @click="openShift" />
         <ActionButton variant="secondary" icon="edit-copy" :label="t('views.gallery.duplicates')" @click="router.push({ name: 'duplicates' })" />
         <ActionButton variant="secondary" icon="mark-location" :label="t('views.gallery.map')" @click="router.push({ name: 'map' })" />
+        <ActionButton variant="secondary" icon="tag" :label="t('views.gallery.tags')" @click="router.push({ name: 'tags' })" />
         <ActionButton
           class="@min-[30rem]/window:hidden"
           variant="secondary"
@@ -281,6 +311,16 @@ async function applyShift() {
           />
         </label>
       </div>
+      <!-- La etiqueta activa, para verla y quitarla. Al hacer clic se saca. -->
+      <Chip
+        v-if="activeTag"
+        :label="activeTag"
+        :caption="t('views.gallery.tagFilter')"
+        icon="edit-clear"
+        interactive
+        :title="t('views.gallery.clearTagFilter')"
+        @click="clearTag"
+      />
     </div>
 
     <!-- Cuerpo: área scrolleable + sidebar derecho -->
