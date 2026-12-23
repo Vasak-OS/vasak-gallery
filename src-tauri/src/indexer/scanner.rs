@@ -1617,4 +1617,56 @@ mod tests {
 
         assert_eq!(nota(&db, &foto), None);
     }
+
+    /// El recorrido de `scan_directories` (reconciliar → procesar) sobre una
+    /// carpeta, sin `Window`: es lo que hace el reindexado al terminar una
+    /// importación. Devuelve cuántos candidatos reprocesó.
+    fn reindexar(db: &Database, dir: &Path, thumbs: &Path) -> usize {
+        let mut procesados = 0;
+        for entry in WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            let path = entry.path();
+            let media_type = if is_image(path) { "image" } else { "video" };
+            if reconcile_entry(db, path, media_type) {
+                assert!(process_candidate(db, path, media_type, Some(thumbs)));
+                procesados += 1;
+            }
+        }
+        procesados
+    }
+
+    #[test]
+    fn el_reindexado_tras_importar_deja_lo_copiado_en_el_indice_sin_reprocesar_lo_que_ya_estaba() {
+        let tmp = Temp::new("reindexado-importar");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let origen = tmp.0.join("tarjeta");
+        std::fs::create_dir_all(&origen).unwrap();
+        guardar(&origen, "a.png", false, 0.0);
+        guardar(&origen, "b.png", false, 2.0);
+        let destino = tmp.0.join("biblioteca/Importado");
+
+        let r = crate::indexer::import::import_into(&db, &origen, &destino).unwrap();
+        assert_eq!(r.copied, 2);
+        assert_eq!(
+            db.count().unwrap(),
+            0,
+            "importar no indexa: lo hace el escaneo"
+        );
+
+        assert_eq!(reindexar(&db, &destino, &thumbs), 2);
+        assert_eq!(db.count().unwrap(), 2);
+        let filtro = crate::indexer::database::MediaFilter {
+            folder: Some("Importado".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(db.search(&filtro).unwrap().len(), 2);
+
+        // Un segundo reindexado de la misma carpeta no reprocesa nada.
+        assert_eq!(reindexar(&db, &destino, &thumbs), 0);
+        assert_eq!(db.count().unwrap(), 2);
+    }
 }

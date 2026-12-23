@@ -94,6 +94,7 @@ describe('la cabecera', () => {
 			.map((b) => b.props('icon'));
 		expect(icons).toEqual([
 			'view-refresh',
+			'document-save',
 			'view-grid',
 			'image-x-generic',
 			'video-x-generic',
@@ -106,6 +107,14 @@ describe('la cabecera', () => {
 			'x-office-calendar',
 		]);
 		expect(wrapper.findComponent(PageHeader).text()).not.toMatch(/[🔄📋🖼🎬]/u);
+	});
+
+	test('la cabecera tiene el botón de importar, con su texto', async () => {
+		wrapper = await mountView();
+
+		const button = wrapper.findAllComponents(ActionButton).find((b) => b.props('icon') === 'document-save');
+
+		expect(button?.props('label')).toBe('views.gallery.import');
 	});
 
 	test('el botón de duplicados lleva a la vista de duplicados', async () => {

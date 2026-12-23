@@ -3939,4 +3939,40 @@ mod tests {
         assert_eq!(db.tag_suggestions("tr", 10).unwrap(), ["trabajo", "tren"]);
         assert_eq!(db.tag_suggestions("", 1).unwrap(), ["trabajo"]);
     }
+
+    fn item_con_tamano(path: &str, file_size: i64) -> MediaItem {
+        MediaItem {
+            file_size,
+            ..item(path, "image", "2024-01-01 10:00:00")
+        }
+    }
+
+    #[test]
+    fn las_rutas_por_tamano_devuelven_solo_las_que_miden_lo_pedido() {
+        let db = Database::in_memory().unwrap();
+        for (ruta, tamano) in [
+            ("/a.jpg", 10),
+            ("/b.jpg", 20),
+            ("/c.jpg", 10),
+            ("/d.jpg", 30),
+        ] {
+            db.insert_or_update_media(&item_con_tamano(ruta, tamano))
+                .unwrap();
+        }
+
+        let mut rutas = db.paths_with_file_sizes(&[10, 30]).unwrap();
+        rutas.sort();
+
+        assert_eq!(rutas, ["/a.jpg", "/c.jpg", "/d.jpg"]);
+    }
+
+    #[test]
+    fn las_rutas_por_tamano_sin_coincidencia_o_sin_tamanos_dan_vacio() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item_con_tamano("/a.jpg", 10))
+            .unwrap();
+
+        assert!(db.paths_with_file_sizes(&[99]).unwrap().is_empty());
+        assert!(db.paths_with_file_sizes(&[]).unwrap().is_empty());
+    }
 }

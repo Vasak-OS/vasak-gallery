@@ -285,3 +285,260 @@ fn unique_destination(library_root: &Path) -> PathBuf {
     }
     destination
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::database::MediaItem;
+    use chrono::TimeZone;
+    use std::time::SystemTime;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-import-{}-{}",
+                name,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Escribe un archivo (creando las carpetas) y le fija el mtime a una hora
+    /// local conocida: los videos agrupan por mtime, así se controla la carpeta
+    /// sin depender de EXIF.
+    fn escribir(path: &Path, contenido: &[u8], (y, mo, d, h, mi): (i32, u32, u32, u32, u32)) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contenido).unwrap();
+        let hora: SystemTime = chrono::Local
+            .with_ymd_and_hms(y, mo, d, h, mi, 0)
+            .unwrap()
+            .into();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(hora)
+            .unwrap();
+    }
+
+    const DIEZ: (i32, u32, u32, u32, u32) = (2024, 5, 1, 10, 30);
+    const ONCE: (i32, u32, u32, u32, u32) = (2024, 5, 1, 11, 5);
+
+    fn indexar(db: &Database, path: &Path, file_size: i64) {
+        let ruta = path.to_string_lossy().to_string();
+        db.insert_or_update_media(&MediaItem {
+            id: 0,
+            original_path: ruta.clone(),
+            thumbnail_path: format!("{ruta}.thumb"),
+            media_type: "video".to_string(),
+            created_at: "2024-01-01 10:00:00".to_string(),
+            file_size,
+            rating: None,
+            tags: Vec::new(),
+            date_precision: None,
+            description: None,
+        })
+        .unwrap();
+    }
+
+    fn nombres(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn un_archivo_identico_a_uno_ya_indexado_se_saltea() {
+        let tmp = Temp::new("dedup-indice");
+        let db = Database::in_memory().unwrap();
+        let existente = tmp.0.join("biblioteca/viejo.mp4");
+        escribir(&existente, b"mismo contenido", DIEZ);
+        indexar(&db, &existente, b"mismo contenido".len() as i64);
+        escribir(&tmp.0.join("tarjeta/IMG_1.mp4"), b"mismo contenido", DIEZ);
+        let destino = tmp.0.join("destino");
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &destino).unwrap();
+
+        assert_eq!((r.copied, r.skipped, r.errors), (0, 1, 0));
+        assert!(
+            !destino.exists(),
+            "no hay nada que copiar: no se crea la carpeta"
+        );
+    }
+
+    #[test]
+    fn el_mismo_tamano_con_otro_contenido_no_cuenta_como_duplicado() {
+        let tmp = Temp::new("dedup-tamano");
+        let db = Database::in_memory().unwrap();
+        let existente = tmp.0.join("biblioteca/viejo.mp4");
+        escribir(&existente, b"contenido AAAA", DIEZ);
+        indexar(&db, &existente, 14);
+        escribir(&tmp.0.join("tarjeta/IMG_1.mp4"), b"contenido BBBB", DIEZ);
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &tmp.0.join("destino")).unwrap();
+
+        assert_eq!((r.copied, r.skipped), (1, 0));
+    }
+
+    #[test]
+    fn dos_origenes_identicos_entre_si_se_copian_una_sola_vez() {
+        let tmp = Temp::new("dedup-origen");
+        let db = Database::in_memory().unwrap();
+        escribir(&tmp.0.join("tarjeta/a.mp4"), b"igual", DIEZ);
+        escribir(&tmp.0.join("tarjeta/sub/b.mp4"), b"igual", DIEZ);
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &tmp.0.join("destino")).unwrap();
+
+        assert_eq!((r.copied, r.skipped, r.errors), (1, 1, 0));
+    }
+
+    #[test]
+    fn los_archivos_se_agrupan_en_una_subcarpeta_por_hora_de_captura() {
+        let tmp = Temp::new("horas");
+        let db = Database::in_memory().unwrap();
+        escribir(&tmp.0.join("tarjeta/a.mp4"), b"uno", DIEZ);
+        escribir(&tmp.0.join("tarjeta/b.mp4"), b"dos", ONCE);
+        escribir(&tmp.0.join("tarjeta/c.mp4"), b"tres", (2024, 5, 1, 10, 59));
+        let destino = tmp.0.join("destino");
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &destino).unwrap();
+
+        assert_eq!(r.copied, 3);
+        assert_eq!(nombres(&destino), ["2024-05-01 10", "2024-05-01 11"]);
+        assert_eq!(nombres(&destino.join("2024-05-01 10")), ["a.mp4", "c.mp4"]);
+        assert_eq!(nombres(&destino.join("2024-05-01 11")), ["b.mp4"]);
+    }
+
+    #[test]
+    fn la_copia_conserva_la_fecha_de_modificacion_del_original() {
+        let tmp = Temp::new("mtime");
+        let db = Database::in_memory().unwrap();
+        let origen = tmp.0.join("tarjeta/a.mp4");
+        escribir(&origen, b"uno", DIEZ);
+        let destino = tmp.0.join("destino");
+
+        import_into(&db, &tmp.0.join("tarjeta"), &destino).unwrap();
+
+        let copia = destino.join("2024-05-01 10/a.mp4");
+        assert_eq!(
+            copia.metadata().unwrap().modified().unwrap(),
+            origen.metadata().unwrap().modified().unwrap()
+        );
+    }
+
+    #[test]
+    fn dos_archivos_distintos_con_el_mismo_nombre_se_copian_sin_pisarse() {
+        let tmp = Temp::new("colision");
+        let db = Database::in_memory().unwrap();
+        escribir(&tmp.0.join("tarjeta/100/clip.mp4"), b"contenido A", DIEZ);
+        escribir(&tmp.0.join("tarjeta/200/clip.mp4"), b"contenido B", DIEZ);
+        let destino = tmp.0.join("destino");
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &destino).unwrap();
+
+        assert_eq!((r.copied, r.skipped, r.errors), (2, 0, 0));
+        let hora = destino.join("2024-05-01 10");
+        assert_eq!(nombres(&hora), ["clip (1).mp4", "clip.mp4"]);
+        let mut contenidos = vec![
+            fs::read(hora.join("clip.mp4")).unwrap(),
+            fs::read(hora.join("clip (1).mp4")).unwrap(),
+        ];
+        contenidos.sort();
+        assert_eq!(
+            contenidos,
+            [b"contenido A".to_vec(), b"contenido B".to_vec()]
+        );
+    }
+
+    #[test]
+    fn importar_sobre_una_carpeta_con_el_mismo_nombre_no_pisa_lo_que_habia() {
+        let tmp = Temp::new("no-pisa");
+        let db = Database::in_memory().unwrap();
+        let destino = tmp.0.join("destino");
+        let previo = destino.join("2024-05-01 10/clip.mp4");
+        fs::create_dir_all(previo.parent().unwrap()).unwrap();
+        fs::write(&previo, b"ORIGINAL").unwrap();
+        escribir(&tmp.0.join("tarjeta/clip.mp4"), b"NUEVO", DIEZ);
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &destino).unwrap();
+
+        assert_eq!(r.copied, 1);
+        assert_eq!(fs::read(&previo).unwrap(), b"ORIGINAL");
+        assert_eq!(
+            fs::read(destino.join("2024-05-01 10/clip (1).mp4")).unwrap(),
+            b"NUEVO"
+        );
+    }
+
+    #[test]
+    fn un_origen_inexistente_es_un_error() {
+        let tmp = Temp::new("sin-origen");
+        let db = Database::in_memory().unwrap();
+
+        let r = import_into(&db, &tmp.0.join("no-existe"), &tmp.0.join("destino"));
+
+        assert!(r.is_err());
+        assert!(!tmp.0.join("destino").exists());
+    }
+
+    #[test]
+    fn un_archivo_que_no_es_media_se_ignora() {
+        let tmp = Temp::new("no-media");
+        let db = Database::in_memory().unwrap();
+        escribir(&tmp.0.join("tarjeta/notas.txt"), b"texto", DIEZ);
+        escribir(&tmp.0.join("tarjeta/a.mp4"), b"video", DIEZ);
+        let destino = tmp.0.join("destino");
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &destino).unwrap();
+
+        assert_eq!((r.copied, r.skipped, r.errors), (1, 0, 0));
+        assert_eq!(nombres(&destino.join("2024-05-01 10")), ["a.mp4"]);
+    }
+
+    #[test]
+    fn la_hora_de_captura_ilegible_cae_en_la_carpeta_sin_fecha() {
+        assert_eq!(hour_bucket("2024-05-01 10:30:00"), "2024-05-01 10");
+        assert_eq!(hour_bucket("fecha rota"), "sin-fecha");
+        assert_eq!(hour_bucket(""), "sin-fecha");
+    }
+
+    #[test]
+    fn el_destino_unico_no_reusa_una_carpeta_existente() {
+        let tmp = Temp::new("unico");
+        let primero = unique_destination(&tmp.0);
+        fs::create_dir_all(&primero).unwrap();
+
+        let segundo = unique_destination(&tmp.0);
+
+        assert_ne!(primero, segundo);
+        assert!(!segundo.exists());
+    }
+
+    #[test]
+    fn importar_a_la_biblioteca_crea_una_carpeta_nueva_dentro_de_ella() {
+        let tmp = Temp::new("media");
+        let db = Database::in_memory().unwrap();
+        escribir(&tmp.0.join("tarjeta/a.mp4"), b"video", DIEZ);
+        let biblioteca = tmp.0.join("biblioteca");
+
+        let r = import_media(&db, &tmp.0.join("tarjeta"), &biblioteca).unwrap();
+
+        assert_eq!(r.copied, 1);
+        assert_eq!(r.destination.parent().unwrap(), biblioteca);
+        assert!(r.destination.join("2024-05-01 10/a.mp4").is_file());
+    }
+}
