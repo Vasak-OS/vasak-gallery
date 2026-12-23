@@ -13,6 +13,7 @@ import 'leaflet/dist/leaflet.css';
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import { useRouter } from 'vue-router';
 import Lightbox from '@/components/Lightbox.vue';
+import { OSM_ATTRIBUTION, OSM_TILE_URL } from '@/tools/osm';
 import type { LightboxState, MediaItem } from '@/types/gallery';
 
 /** Una foto geolocalizada: el ítem de siempre más sus coordenadas. */
@@ -35,17 +36,9 @@ const map = shallowRef<L.Map | null>(null);
 /** El visor, con su propio estado: esta vista es su propia ruta. */
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
 
-// OpenStreetMap: datos de mapa abiertos, sin servicio propietario ni telemetría
-// (decisión 2 de privacidad). La plantilla de teselas va como literal de
-// plantilla a propósito: la guardia de diseño (tests/design-guard.test.ts)
-// prohíbe un literal entre comillas que termine en «.png» —caza los iconos
-// propios del repositorio—, y el origen de los datos de un mapa no es un icono.
-const OSM_TILE_URL = `https://tile.openstreetmap.org/{z}/{x}/{y}.png`;
-// La atribución lleva el enlace a la licencia, como pide la política de uso de
-// OpenStreetMap. Leaflet la dibuja como HTML; acá el texto es fijo y de este
-// archivo, no entra nada de la persona.
-const OSM_ATTRIBUTION =
-	'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>';
+// La URL de teselas y la atribución de OpenStreetMap viven en `@/tools/osm`: las
+// comparte con el mini-mapa del visor, y así el host al que se sale a la red por
+// un mapa es uno solo (ver ese módulo y la CSP de `tauri.conf.json`).
 
 function openAt(item: GeoItem) {
 	lightbox.value = { isOpen: true, currentItem: item, items: points.value };

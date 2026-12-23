@@ -38,6 +38,7 @@ import {
 	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import LocationMiniMap from '@/components/LocationMiniMap.vue';
 import {
 	type CaptureDateFields,
 	effectiveCreatedAt,
@@ -46,6 +47,7 @@ import {
 	parseCreatedAt,
 	useCaptureDate,
 } from '@/composables/useCaptureDate';
+import { useEmbeddedMap } from '@/composables/useEmbeddedMap';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
 import {
 	addTag,
@@ -596,6 +598,11 @@ async function submitCaptureDate() {
 // mapa— hasta que la persona lo pide. Nada de red automática al abrir el visor.
 
 const { loadMetadata } = usePhotoMetadata();
+
+// Si el mini-mapa embebido de la ubicación está permitido (preferencia del
+// sistema `gallery.embed_map`, apagada por omisión). Reactiva: si se apaga en
+// «Configuración», el mapa desaparece sin reabrir el visor.
+const { embedMap } = useEmbeddedMap();
 
 const showInfo = ref(false);
 const photoMeta = ref<PhotoMetadata | null>(null);
@@ -1170,10 +1177,18 @@ const mediaSrc = computed(() =>
 
               <!-- ── Ubicación GPS ──
                    Las coordenadas se muestran siempre que las haya; abrir el
-                   mapa es una acción explícita de la persona. -->
+                   mapa es una acción explícita de la persona. El mini-mapa
+                   embebido sólo aparece si la preferencia del sistema está
+                   encendida (`embedMap`): recién ahí se piden teselas a la red
+                   (vasak-gallery#98, follow-up de #86). -->
               <div v-if="photoMeta?.coordinates" class="flex min-w-0 flex-col gap-1">
                 <dt class="text-tx-muted">{{ t('components.lightbox.info.location') }}</dt>
                 <dd class="m-0 flex min-w-0 flex-col gap-1">
+                  <LocationMiniMap
+                    v-if="embedMap"
+                    :lat="photoMeta.coordinates.lat"
+                    :lon="photoMeta.coordinates.lon"
+                  />
                   <span class="font-mono text-tx-main">{{ latitudeText }}</span>
                   <span class="font-mono text-tx-main">{{ longitudeText }}</span>
                   <ActionButton

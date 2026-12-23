@@ -222,6 +222,7 @@ components:
       dimensions: Dimensiones
       size: Tamaño
       location: Ubicación
+      mapLabel: Mapa de la ubicación de la foto
       openMap: Ver en el mapa
       empty: Esta foto no tiene datos EXIF
       north: N
