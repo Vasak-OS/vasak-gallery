@@ -66,10 +66,18 @@ function clearTag() {
 }
 
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
+/** Compara dos listas de etiquetas por contenido y orden. */
+function sameTags(a: string[] | undefined, b: string[] | undefined): boolean {
+	const left = a ?? [];
+	const right = b ?? [];
+	return left.length === right.length && left.every((tag, index) => tag === right[index]);
+}
+
 /** Mantiene en sync la grilla y el visor con el puntaje, las etiquetas y la nota guardados. */
 function onMetadataUpdated(updated: MediaItem) {
-	// El valor previo, para saber si la descripción cambió (el único metadato de
-	// este camino que puede cambiar la membresía de una búsqueda de texto).
+	// El valor previo, para saber si la descripción o las etiquetas cambiaron
+	// (los metadatos de este camino que pueden cambiar la membresía de una
+	// búsqueda de texto o de un filtro por etiqueta).
 	const previous = lightbox.value.items.find((item) => item.id === updated.id);
 	lightbox.value.items = lightbox.value.items.map((item) =>
 		item.id === updated.id ? { ...item, ...updated } : item
@@ -79,14 +87,17 @@ function onMetadataUpdated(updated: MediaItem) {
 	// Con un filtro por etiqueta activo, editar las etiquetas cambia la membresía:
 	// quitarle la última etiqueta que coincide saca la foto del filtro, y dejarla
 	// en su lugar la mostraría de más, con el conteo de la línea de tiempo y
-	// `currentPaths()` desfasados. Lo mismo con la descripción cuando hay una
-	// búsqueda de texto activa: la búsqueda unificada mira la nota, así que
-	// quitarle la palabra que la hacía aparecer debe sacarla de los resultados.
-	// Reconsultar reacomoda todo (igual que al corregir la fecha); sin filtro de
-	// etiqueta ni ese caso alcanza con cambiar el ítem en su lugar, que es más
-	// barato y no reordena la grilla por un puntaje.
+	// `currentPaths()` desfasados. Lo mismo con una búsqueda de texto activa: la
+	// búsqueda unificada mira la nota y las etiquetas, así que quitarle la
+	// palabra o la etiqueta que la hacía aparecer debe sacarla de los resultados
+	// (si no, queda en la grilla y en `currentPaths()`, que alimenta los cambios
+	// de fecha por lote). Reconsultar reacomoda todo (igual que al corregir la
+	// fecha); sin filtro de etiqueta ni ese caso alcanza con cambiar el ítem en
+	// su lugar, que es más barato y no reordena la grilla por un puntaje.
 	const descriptionChanged = (previous?.description ?? null) !== (updated.description ?? null);
-	if (activeTag.value || (descriptionChanged && searchText.value.trim() !== '')) {
+	const tagsChanged = !sameTags(previous?.tags, updated.tags);
+	const textSearchActive = searchText.value.trim() !== '';
+	if (activeTag.value || (textSearchActive && (descriptionChanged || tagsChanged))) {
 		void gridRef.value?.loadImages();
 	} else {
 		gridRef.value?.updateItem(updated);

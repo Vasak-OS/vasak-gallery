@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 import { SearchField } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import ImageGrid from '@/components/ImageGrid.vue';
+import Lightbox from '@/components/Lightbox.vue';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
 import { argumentosDe, diferirInvoke, olvidarTodo, responderInvoke } from './dobles';
@@ -386,5 +388,49 @@ describe('la lista delega el clic y el movimiento en el panel', () => {
 		await flushPromises();
 
 		expect(campo(wrapper).props('modelValue')).toBe('tokio-2');
+	});
+});
+
+describe('editar las etiquetas desde el visor con una búsqueda de texto', () => {
+	const searches = () => argumentosDe('search_media').length;
+	const conEtiqueta: MediaItem = { ...anItem, tags: ['tokio'], rating: 2 };
+
+	/** Vista con la foto abierta en el visor y, si se da, ese texto ya buscado. */
+	async function conVisorAbierto(texto: string) {
+		const view = await mountView();
+		view.findComponent(ImageGrid).vm.$emit('image-clicked', { item: conEtiqueta, items: [conEtiqueta] });
+		await flushPromises();
+		if (texto) await escribir(view, texto);
+		return view;
+	}
+
+	test('con texto en la búsqueda, quitar la etiqueta reconsulta: la foto puede salir de los resultados', async () => {
+		wrapper = await conVisorAbierto('tokio');
+		const before = searches();
+
+		wrapper.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conEtiqueta, tags: [] });
+		await flushPromises();
+
+		expect(searches()).toBe(before + 1);
+	});
+
+	test('sin texto ni filtro por etiqueta, cambiar sólo las etiquetas no reconsulta', async () => {
+		wrapper = await conVisorAbierto('');
+		const before = searches();
+
+		wrapper.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conEtiqueta, tags: [] });
+		await flushPromises();
+
+		expect(searches()).toBe(before);
+	});
+
+	test('con texto en la búsqueda, cambiar sólo el puntaje (mismas etiquetas) no reconsulta', async () => {
+		wrapper = await conVisorAbierto('tokio');
+		const before = searches();
+
+		wrapper.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conEtiqueta, rating: 5 });
+		await flushPromises();
+
+		expect(searches()).toBe(before);
 	});
 });
