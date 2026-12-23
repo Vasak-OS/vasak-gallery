@@ -1192,6 +1192,27 @@ const mediaSrc = computed(() =>
             @error="onVideoError"
           />
 
+          <!-- ── Descripción / nota (también en video) ──
+               La misma nota libre que las imágenes, guardada en `dc:description`
+               del sidecar; el estado y el guardado son los mismos (agnósticos al
+               tipo). Va arriba a la izquierda para no pelearse con los controles
+               de abajo; con el `TextArea` enfocado el teclado es del campo (ver
+               `isEditableTarget`), así el espacio escribe en vez de pausar. -->
+          <div
+            class="absolute left-4 top-16 z-10 flex min-w-0 max-w-sm flex-col gap-1 rounded-corner-m border border-ui-line bg-ui-overlay p-2 shadow-surface-s"
+            data-description
+          >
+            <TextArea
+              :model-value="description"
+              :rows="2"
+              lazy
+              :maxlength="2000"
+              :aria-label="t('components.lightbox.descriptionLabel')"
+              :placeholder="t('components.lightbox.descriptionPlaceholder')"
+              @update:model-value="onDescriptionChange"
+            />
+          </div>
+
           <!-- Error state: el vacío de la librería, con el icono del tema donde
                había un 🎬 escrito. -->
           <div
