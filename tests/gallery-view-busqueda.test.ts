@@ -12,7 +12,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
-import { argumentosDe, olvidarTodo, responderInvoke } from './dobles';
+import { argumentosDe, diferirInvoke, olvidarTodo, responderInvoke } from './dobles';
 
 let wrapper: VueWrapper | null = null;
 
@@ -234,5 +234,53 @@ describe('cerrar al tocar afuera', () => {
 		await flushPromises();
 
 		expect(opciones(wrapper).length).toBeGreaterThan(0);
+	});
+});
+
+describe('una carga de sugerencias tardía no reabre la lista cerrada', () => {
+	/** Lista abierta con un primer prefijo y una segunda consulta todavía en vuelo. */
+	async function conCargaEnVuelo() {
+		const view = await mountView();
+		const sugerencias = diferirInvoke('search_suggestions');
+		await escribir(view, 'tok');
+		sugerencias.resolver(0, ['viaje|japón|tokio']);
+		await flushPromises();
+		expect(opciones(view)).toHaveLength(1);
+
+		await escribir(view, 'toki');
+		expect(sugerencias.llamadas).toBe(2);
+		return { view, sugerencias };
+	}
+
+	test('elegir una sugerencia mientras la consulta sigue en vuelo no la reabre al llegar', async () => {
+		const { view, sugerencias } = await conCargaEnVuelo();
+
+		await opciones(view)[0].trigger('click');
+		sugerencias.resolver(1, ['tokio-2']);
+		await flushPromises();
+
+		expect(opciones(view)).toHaveLength(0);
+		expect(view.find('[role="listbox"]').exists()).toBe(false);
+	});
+
+	test('Escape con la consulta en vuelo tampoco la reabre al llegar', async () => {
+		const { view, sugerencias } = await conCargaEnVuelo();
+
+		await view.find('input').trigger('keydown', { key: 'Escape' });
+		sugerencias.resolver(1, ['tokio-2']);
+		await flushPromises();
+
+		expect(view.find('[role="listbox"]').exists()).toBe(false);
+	});
+
+	test('un clic afuera con la consulta en vuelo tampoco la reabre al llegar', async () => {
+		const { view, sugerencias } = await conCargaEnVuelo();
+
+		document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+		await flushPromises();
+		sugerencias.resolver(1, ['tokio-2']);
+		await flushPromises();
+
+		expect(view.find('[role="listbox"]').exists()).toBe(false);
 	});
 });
