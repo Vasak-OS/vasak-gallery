@@ -1684,4 +1684,32 @@ mod tests {
         assert_eq!(reindexar(&db, &destino, &thumbs), 0);
         assert_eq!(db.count().unwrap(), 2);
     }
+
+    #[test]
+    fn scan_paths_indexa_lo_nuevo_avisa_el_progreso_y_la_segunda_pasada_no_reprocesa() {
+        let tmp = Temp::new("scan-paths");
+        let thumbs = tmp.0.join("thumbs");
+        let dir = tmp.0.join("fotos");
+        std::fs::create_dir_all(&dir).unwrap();
+        guardar(&dir, "a.png", false, 0.0);
+        guardar(&dir, "b.png", false, 2.0);
+        let db = Database::in_memory().unwrap();
+        let avisos = std::sync::Mutex::new(Vec::<(usize, usize)>::new());
+        let sumidero = |p: &ScanProgress| avisos.lock().unwrap().push((p.total_found, p.processed));
+
+        let primera = scan_paths(&db, std::slice::from_ref(&dir), Some(&thumbs), sumidero).unwrap();
+
+        assert_eq!(
+            (primera.total_found, primera.processed, primera.errors),
+            (2, 2, 0)
+        );
+        assert_eq!(db.count().unwrap(), 2);
+        assert_eq!(avisos.lock().unwrap().last(), Some(&(2, 2)));
+
+        avisos.lock().unwrap().clear();
+        let segunda = scan_paths(&db, std::slice::from_ref(&dir), Some(&thumbs), sumidero).unwrap();
+
+        assert_eq!((segunda.total_found, segunda.processed), (0, 0));
+        assert_eq!(db.count().unwrap(), 2);
+    }
 }

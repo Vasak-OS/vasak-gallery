@@ -566,4 +566,53 @@ mod tests {
         assert_eq!(r.destination.parent().unwrap(), biblioteca);
         assert!(r.destination.join("2024-05-01 10/a.mp4").is_file());
     }
+
+    fn guardar_imagen(dir: &Path, name: &str, fase: f32) {
+        fs::create_dir_all(dir).unwrap();
+        let img = image::ImageBuffer::from_fn(320, 240, |x, y| {
+            let t = x as f32 / 320.0 * 9.0 + fase + (y as f32 / 240.0) * 2.0;
+            let v = (128.0 + 100.0 * t.sin()) as u8;
+            image::Rgb([v, v, v])
+        });
+        image::DynamicImage::ImageRgb8(img)
+            .save(dir.join(name))
+            .unwrap();
+    }
+
+    #[test]
+    fn importar_y_reindexar_deja_lo_copiado_indexado_y_la_reimportacion_lo_saltea() {
+        let tmp = Temp::new("e2e");
+        let db = Database::in_memory().unwrap();
+        let origen = tmp.0.join("tarjeta");
+        guardar_imagen(&origen, "a.png", 0.0);
+        guardar_imagen(&origen, "b.png", 2.0);
+        let biblioteca = tmp.0.join("biblioteca");
+        let thumbs = tmp.0.join("thumbs");
+        let avisos = std::sync::Mutex::new(Vec::<usize>::new());
+        let sumidero =
+            |p: &crate::indexer::scanner::ScanProgress| avisos.lock().unwrap().push(p.processed);
+
+        let r = import_and_reindex(&db, &origen, &biblioteca, Some(&thumbs), sumidero).unwrap();
+
+        assert_eq!((r.copied, r.skipped, r.errors), (2, 0, 0));
+        assert_eq!(r.destination.parent().unwrap(), biblioteca);
+        assert_eq!(db.count().unwrap(), 2);
+        let carpeta = r
+            .destination
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let filtro = crate::indexer::database::MediaFilter {
+            folder: Some(carpeta),
+            ..Default::default()
+        };
+        assert_eq!(db.search(&filtro).unwrap().len(), 2);
+        assert_eq!(avisos.lock().unwrap().last(), Some(&2));
+
+        let otra = import_and_reindex(&db, &origen, &biblioteca, Some(&thumbs), sumidero).unwrap();
+
+        assert_eq!((otra.copied, otra.skipped), (0, 2));
+        assert_eq!(db.count().unwrap(), 2);
+    }
 }
