@@ -1718,4 +1718,28 @@ mod tests {
         assert_eq!((segunda.total_found, segunda.processed), (0, 0));
         assert_eq!(db.count().unwrap(), 2);
     }
+
+    #[test]
+    fn scan_paths_no_rellena_el_hash_de_imagenes_fuera_de_las_carpetas_escaneadas() {
+        let tmp = Temp::new("scan-sin-backfill");
+        let thumbs = tmp.0.join("thumbs");
+        let otra = tmp.0.join("otra");
+        let nueva = tmp.0.join("nueva");
+        std::fs::create_dir_all(&otra).unwrap();
+        std::fs::create_dir_all(&nueva).unwrap();
+        let ajena = guardar(&otra, "ajena.png", false, 0.0);
+        guardar(&nueva, "nueva.png", false, 2.0);
+        let db = Database::in_memory().unwrap();
+        alta(&db, &ajena, "image");
+        assert_eq!(db.images_missing_phash().unwrap().len(), 1);
+
+        scan_paths(&db, std::slice::from_ref(&nueva), Some(&thumbs), |_| {}).unwrap();
+
+        // El relleno de la biblioteca entera es de `scan_directories`: un escaneo
+        // acotado (la importación) no toca lo que está fuera de su carpeta.
+        assert_eq!(
+            db.images_missing_phash().unwrap(),
+            vec![ajena.to_string_lossy().to_string()]
+        );
+    }
 }

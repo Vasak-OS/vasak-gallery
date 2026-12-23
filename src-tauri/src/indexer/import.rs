@@ -681,4 +681,60 @@ mod tests {
         assert_eq!((otra.copied, otra.skipped), (0, 2));
         assert_eq!(db.count().unwrap(), 2);
     }
+
+    #[test]
+    fn el_reindexado_que_falla_cuenta_como_error_de_la_importacion() {
+        let tmp = Temp::new("reindex-falla");
+        let db = Database::in_memory().unwrap();
+        let origen = tmp.0.join("tarjeta");
+        guardar_imagen(&origen, "a.png", 0.0);
+        // Una carpeta de miniaturas que en realidad es un archivo: no se puede
+        // crear, así que el reindexado no puede indexar lo copiado.
+        let miniaturas = tmp.0.join("no-es-carpeta");
+        fs::write(&miniaturas, b"x").unwrap();
+
+        let r = import_and_reindex(
+            &db,
+            &origen,
+            &tmp.0.join("biblioteca"),
+            Some(&miniaturas),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(r.copied, 1);
+        assert!(r.errors >= 1, "errors = {}", r.errors);
+        assert_eq!(db.count().unwrap(), 0);
+    }
+
+    /// Devuelve los permisos al salir para que la carpeta temporal se pueda borrar.
+    struct Restaurar(PathBuf);
+
+    impl Drop for Restaurar {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn una_subcarpeta_ilegible_del_origen_cuenta_como_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Temp::new("subcarpeta-ilegible");
+        let db = Database::in_memory().unwrap();
+        escribir(&tmp.0.join("tarjeta/a.mp4"), b"video", DIEZ);
+        let cerrada = tmp.0.join("tarjeta/cerrada");
+        fs::create_dir_all(&cerrada).unwrap();
+        fs::set_permissions(&cerrada, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restaurar = Restaurar(cerrada.clone());
+        if fs::read_dir(&cerrada).is_ok() {
+            // Corriendo como root los permisos no bloquean: no hay error que forzar.
+            return;
+        }
+
+        let r = import_into(&db, &tmp.0.join("tarjeta"), &tmp.0.join("destino")).unwrap();
+
+        assert_eq!(r.copied, 1);
+        assert!(r.errors >= 1, "errors = {}", r.errors);
+    }
 }
