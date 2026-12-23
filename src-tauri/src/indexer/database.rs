@@ -869,6 +869,29 @@ impl Database {
         Ok(paths)
     }
 
+    /// Las rutas de las filas del índice cuyo `file_size` está en `sizes`. Sirve
+    /// a la importación para acotar la deduplicación por contenido: sólo hace
+    /// falta abrir y hashear los archivos de la biblioteca que miden lo mismo que
+    /// algún archivo de origen; los demás no pueden ser idénticos byte a byte.
+    /// `sizes` llega ya en lotes acotados (el que llama lo trocea) para no pasar
+    /// del límite de variables ligadas de SQLite. Con `sizes` vacío no consulta.
+    pub fn paths_with_file_sizes(&self, sizes: &[i64]) -> SqliteResult<Vec<String>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = vec!["?"; sizes.len()].join(",");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT original_path FROM media_items WHERE file_size IN ({placeholders})"
+        ))?;
+        let paths = stmt
+            .query_map(rusqlite::params_from_iter(sizes.iter()), |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     /// Los grupos de candidatos a duplicado del índice.
     ///
     /// Toma todas las imágenes que tienen hash perceptual, las agrupa por
@@ -3915,5 +3938,41 @@ mod tests {
         }
         assert_eq!(db.tag_suggestions("tr", 10).unwrap(), ["trabajo", "tren"]);
         assert_eq!(db.tag_suggestions("", 1).unwrap(), ["trabajo"]);
+    }
+
+    fn item_con_tamano(path: &str, file_size: i64) -> MediaItem {
+        MediaItem {
+            file_size,
+            ..item(path, "image", "2024-01-01 10:00:00")
+        }
+    }
+
+    #[test]
+    fn las_rutas_por_tamano_devuelven_solo_las_que_miden_lo_pedido() {
+        let db = Database::in_memory().unwrap();
+        for (ruta, tamano) in [
+            ("/a.jpg", 10),
+            ("/b.jpg", 20),
+            ("/c.jpg", 10),
+            ("/d.jpg", 30),
+        ] {
+            db.insert_or_update_media(&item_con_tamano(ruta, tamano))
+                .unwrap();
+        }
+
+        let mut rutas = db.paths_with_file_sizes(&[10, 30]).unwrap();
+        rutas.sort();
+
+        assert_eq!(rutas, ["/a.jpg", "/c.jpg", "/d.jpg"]);
+    }
+
+    #[test]
+    fn las_rutas_por_tamano_sin_coincidencia_o_sin_tamanos_dan_vacio() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item_con_tamano("/a.jpg", 10))
+            .unwrap();
+
+        assert!(db.paths_with_file_sizes(&[99]).unwrap().is_empty());
+        assert!(db.paths_with_file_sizes(&[]).unwrap().is_empty());
     }
 }

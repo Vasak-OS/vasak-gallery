@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { open as openFolderDialog } from '@tauri-apps/plugin-dialog';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
 	AlertMessage,
 	EmptyState,
 	LoadingState,
+	ProgressBar,
 	SectionHeading,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
@@ -29,6 +31,10 @@ const emit = defineEmits<{
 	'image-clicked': [{ item: MediaItem; items: MediaItem[] }];
 	'scan-started': [];
 	'scan-completed': [{ total: number; errors: number }];
+	/** Terminó una importación: copiados, salteados por ya estar indexados y errores. */
+	'import-completed': [{ copied: number; skipped: number; errors: number }];
+	/** La importación falló antes de copiar nada; trae el mensaje de error. */
+	'import-failed': [string];
 	'timeline-updated': [entries: TimelineEntry[]];
 	/** Se puntuó una foto desde la grilla con el teclado y ya está guardada. */
 	'metadata-updated': [item: MediaItem];
@@ -53,6 +59,10 @@ const { saveRating } = useMediaMetadata();
 const images = ref<MediaItemWithLoading[]>([]);
 const isLoading = ref(false);
 const isScanning = ref(false);
+// La importación reutiliza el estado ocupado del escaneo (el reindexado del
+// final ES un escaneo), pero se marca aparte para mostrar su propio mensaje de
+// avance y no abrir dos importaciones a la vez.
+const isImporting = ref(false);
 const error = ref<string | null>(null);
 const mediaType = ref<FilterType>('all');
 const sortOrder = ref<SortOrder>('newest');
@@ -381,13 +391,105 @@ async function scanMedia() {
 	}
 }
 
+/**
+ * Importa media desde una carpeta, una tarjeta o una cámara: abre el selector de
+ * carpeta nativo y, si se elige un origen, dispara la importación en el backend.
+ * El backend copia a una carpeta nueva de la biblioteca y reindexa lo copiado,
+ * emitiendo los mismos `scan_progress` que un escaneo (de ahí que se muestre el
+ * avance) y, al terminar, `import_completed` con el recuento (o `import_failed`).
+ */
+async function importMedia() {
+	if (isScanning.value || isImporting.value) return;
+
+	let source: string | null = null;
+	try {
+		const picked = await openFolderDialog({
+			directory: true,
+			multiple: false,
+			title: t('components.imageGrid.importTitle'),
+		});
+		source = typeof picked === 'string' ? picked : null;
+	} catch (err) {
+		// Si el selector de carpeta falla, avisar en vez de quedarse en silencio.
+		console.error('Import dialog error:', err);
+		emit('import-failed', err instanceof Error ? err.message : String(err));
+		return;
+	}
+	// Se canceló el diálogo: no se importa nada y no se toca el estado.
+	if (!source) return;
+
+	isImporting.value = true;
+	isScanning.value = true;
+	scanProgress.value = null;
+	emit('scan-started');
+	clearScanListeners();
+
+	try {
+		scanUnlisteners.push(
+			await listen<{ total_found: number; processed: number; errors: number }>(
+				'scan_progress',
+				(event) => {
+					scanProgress.value = {
+						processed: event.payload.processed,
+						total: event.payload.total_found,
+					};
+				}
+			)
+		);
+		scanUnlisteners.push(
+			await listen<{ destination: string; copied: number; skipped: number; errors: number }>(
+				'import_completed',
+				async (event) => {
+					await loadImages();
+					emit('scan-completed', { total: event.payload.copied, errors: event.payload.errors });
+					emit('import-completed', {
+						copied: event.payload.copied,
+						skipped: event.payload.skipped,
+						errors: event.payload.errors,
+					});
+					isScanning.value = false;
+					isImporting.value = false;
+					scanProgress.value = null;
+					clearScanListeners();
+				}
+			)
+		);
+		scanUnlisteners.push(
+			await listen<string>('import_failed', (event) => {
+				emit('import-failed', event.payload);
+				isScanning.value = false;
+				isImporting.value = false;
+				scanProgress.value = null;
+				clearScanListeners();
+			})
+		);
+		await invoke('import_media', { source });
+	} catch (err) {
+		// El comando rechazó antes de arrancar (p. ej. no se pudo resolver la
+		// carpeta de la biblioteca): avisar, soltar los listeners que se hubieran
+		// registrado y limpiar el estado.
+		console.error('Import error:', err);
+		emit('import-failed', err instanceof Error ? err.message : String(err));
+		isScanning.value = false;
+		isImporting.value = false;
+		scanProgress.value = null;
+		clearScanListeners();
+	}
+}
+
 // ─── Labels ───────────────────────────────────────────────────────────────────
 
 // El t() del plugin no interpola, así que los {0}/{1} se reemplazan a mano.
 const scanningMessage = computed(() => {
 	const progress = scanProgress.value;
-	if (!progress) return t('components.imageGrid.scanning');
-	return t('components.imageGrid.scanningProgress')
+	const idleKey = isImporting.value
+		? 'components.imageGrid.importing'
+		: 'components.imageGrid.scanning';
+	if (!progress) return t(idleKey);
+	const progressKey = isImporting.value
+		? 'components.imageGrid.importingProgress'
+		: 'components.imageGrid.scanningProgress';
+	return t(progressKey)
 		.replace('{0}', String(progress.processed))
 		.replace('{1}', String(progress.total));
 });
@@ -395,6 +497,15 @@ const scanningMessage = computed(() => {
 const itemCountLabel = computed(() =>
 	t('components.imageGrid.itemCount').replace('{0}', String(images.value.length))
 );
+
+// El porcentaje para la banda de avance cuando ya hay fotos a la vista. `null`
+// —indeterminado— mientras no llegó el primer `scan_progress` (el back avisa
+// cada 10 archivos): la barra se muestra en movimiento sin un número falso.
+const scanPercent = computed(() => {
+	const progress = scanProgress.value;
+	if (!progress || progress.total === 0) return null;
+	return Math.round((progress.processed / progress.total) * 100);
+});
 
 // ─── Actions ──────────────────────────────────────────────────────────────────
 
@@ -491,6 +602,7 @@ defineExpose({
 	updateItem,
 	loadImages,
 	scanMedia,
+	importMedia,
 	filterByType,
 	setSearch,
 	setFolder,
@@ -551,6 +663,19 @@ defineExpose({
     </EmptyState>
 
     <template v-else>
+      <!-- Avance no bloqueante: el estado de carga a pantalla completa es sólo
+           para la galería vacía; con fotos a la vista, el escaneo y la
+           importación muestran su progreso en una banda pegada arriba sin tapar
+           la grilla (si no, una importación sobre una biblioteca ya poblada no
+           daría ninguna señal). -->
+      <div
+        v-if="isScanning"
+        class="sticky top-0 z-10 p-2 @min-[40rem]:p-3"
+        data-scan-progress
+      >
+        <ProgressBar :value="scanPercent" :label="scanningMessage" show-value />
+      </div>
+
       <section
         v-for="group in groupedByMonth"
         :key="group.key"

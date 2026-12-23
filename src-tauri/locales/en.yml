@@ -14,6 +14,10 @@ views:
     section: Vasak Gallery
     title: Gallery
     scan: Scan
+    import: Import
+    importDone: 'Imported {0} photos; {1} were already in the library.'
+    importDoneErrors: 'Imported {0} photos; {1} were already there; {2} could not be imported.'
+    importError: 'Could not import: {0}'
     filterAll: All
     filterImages: Images
     filterVideos: Videos
@@ -179,6 +183,9 @@ components:
     loadError: Failed to load the images
     scanning: Scanning…
     scanningProgress: 'Scanning… {0}/{1}'
+    importing: Importing…
+    importingProgress: 'Importing… {0}/{1}'
+    importTitle: Choose the folder, card or camera
     empty: No images or videos available
     emptyFiltered: Nothing matches your search
     scanNow: Scan now

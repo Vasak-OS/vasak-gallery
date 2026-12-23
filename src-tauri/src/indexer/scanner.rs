@@ -151,6 +151,21 @@ fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
     exif_datetime.unwrap_or_else(|| mtime_datetime(path))
 }
 
+/// La fecha de captura de un archivo —la misma regla que usa el escaneo— sin
+/// pasar por el índice: el EXIF de la imagen con respaldo en el mtime, y el mtime
+/// a secas para los videos (no llevan EXIF). La usa la importación para agrupar
+/// los archivos por hora de captura antes de copiarlos, para que el agrupado
+/// coincida con la fecha que la galería terminará mostrando. Devuelve el formato
+/// `YYYY-MM-DD HH:MM:SS`.
+pub(crate) fn capture_datetime_for(path: &Path, media_type: &str) -> String {
+    let exif_dt = if media_type == "image" {
+        read_image_exif(path).and_then(|(dt, _)| dt)
+    } else {
+        None
+    };
+    capture_datetime(exif_dt, path)
+}
+
 /// Refresca el puntaje y los tags de una imagen ya indexada desde su sidecar
 /// XMP —la fuente de verdad, que viaja con la foto—, sin tocar la miniatura. Es
 /// lo barato que se hace en cada escaneo para una foto que no cambió: así una
@@ -426,12 +441,57 @@ pub async fn scan_media_directories(
     db: &Database,
     window: &Window,
 ) -> Result<ScanProgress, String> {
-    let media_dirs = get_media_directories();
-    info!("Scanning media directories: {:?}", media_dirs);
+    scan_directories(db, window, &get_media_directories()).await
+}
 
+/// Escanea un conjunto concreto de directorios en vez de las carpetas fijas de
+/// la biblioteca. Es el núcleo de [`scan_media_directories`] —que le pasa
+/// `get_media_directories()`— y también lo usa la importación para reindexar
+/// sólo la carpeta recién copiada, sin recorrer la biblioteca entera. Comparte
+/// toda la mecánica (reconciliación por firma, procesamiento en paralelo,
+/// relleno de hash y GPS), así que una ruta ya indexada se saltea igual y el
+/// reindexado de lo importado no reprocesa lo que ya estaba.
+pub async fn scan_directories(
+    db: &Database,
+    window: &Window,
+    media_dirs: &[PathBuf],
+) -> Result<ScanProgress, String> {
     // La carpeta de miniaturas se resuelve una vez: la usan la invalidación por
-    // firma (abajo) y el relleno de hashes (al final).
+    // firma (dentro del núcleo) y el relleno de hashes (al final).
     let thumbnails_dir = crate::indexer::thumbnail::get_thumbnails_dir().ok();
+    let progress = scan_paths(db, media_dirs, thumbnails_dir.as_deref(), |progress| {
+        let _ = window.emit("scan_progress", progress.clone());
+    })?;
+
+    // Los rellenos recorren la biblioteca ENTERA (sus consultas no filtran por
+    // ruta), así que van sólo en el escaneo de la biblioteca completa, no en el
+    // núcleo `scan_paths`: una importación reindexa sólo su carpeta y no debe
+    // re-decodificar ni releer el EXIF de toda la biblioteca en cada import. Las
+    // rutas nuevas ya salen con hash y GPS de `process_candidate`; el relleno es
+    // sólo para las filas viejas anteriores a esas columnas.
+    if let Some(dir) = thumbnails_dir.as_deref() {
+        backfill_missing_phash(db, dir);
+    }
+    backfill_missing_gps(db);
+
+    Ok(progress)
+}
+
+/// El núcleo del escaneo, sin dependencia de Tauri: recibe la carpeta de
+/// miniaturas y un sumidero de progreso en vez de una `Window` —igual que
+/// `process_candidate` recibe `thumbnails_dir` para poder probarse sobre una
+/// carpeta temporal—, así todo el recorrido (reconciliación por firma,
+/// procesamiento en paralelo, relleno de hash y GPS) se prueba sin una ventana
+/// real. `on_progress` se llama con el avance cada 10 archivos y al terminar:
+/// `scan_directories` le pasa un cierre que lo emite a la interfaz, y la
+/// importación, uno que lo reenvía como su propio avance.
+pub fn scan_paths(
+    db: &Database,
+    media_dirs: &[PathBuf],
+    thumbnails_dir: Option<&Path>,
+    on_progress: impl Fn(&ScanProgress) + Sync,
+) -> Result<ScanProgress, String> {
+    info!("Scanning media directories: {:?}", media_dirs);
 
     // Collect the media files that need (re)processing first (sequential, cheap).
     // Una ruta ya vista no se saltea sin más: se compara su firma (mtime+size)
@@ -439,7 +499,7 @@ pub async fn scan_media_directories(
     // editó in situ, se la reencola para reindexarla; las anteriores a la firma
     // se rellenan. Todo eso vive en `reconcile_entry`.
     let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
-    for dir in &media_dirs {
+    for dir in media_dirs {
         for entry in WalkDir::new(dir)
             .follow_links(false) // avoid symlink loops / double scans
             .into_iter()
@@ -467,35 +527,25 @@ pub async fn scan_media_directories(
     // Generate thumbnails in parallel (CPU/IO bound). DB writes serialise on the
     // connection mutex; progress is emitted throttled to the UI.
     candidates.par_iter().for_each(|(path, media_type)| {
-        if !process_candidate(db, path, media_type, thumbnails_dir.as_deref()) {
+        if !process_candidate(db, path, media_type, thumbnails_dir) {
             errors.fetch_add(1, Ordering::Relaxed);
         }
 
         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
         if done.is_multiple_of(10) || done == total {
-            let _ = window.emit(
-                "scan_progress",
-                ScanProgress {
-                    total_found: total,
-                    processed: done,
-                    errors: errors.load(Ordering::Relaxed),
-                },
-            );
+            on_progress(&ScanProgress {
+                total_found: total,
+                processed: done,
+                errors: errors.load(Ordering::Relaxed),
+            });
         }
     });
 
-    // Las imágenes que ya estaban en el índice se saltearon arriba (el
-    // `continue`), así que las anteriores a esta versión no pasaron por el
-    // cálculo del hash. Se les completa ahora, una vez, para que la detección de
-    // duplicados valga también sobre una biblioteca ya armada.
-    if let Some(dir) = &thumbnails_dir {
-        backfill_missing_phash(db, dir);
-    }
-
-    // Lo mismo con la ubicación GPS: las imágenes que ya estaban en el índice no
-    // pasaron por la lectura del EXIF, así que se les lee ahora, una vez, para
-    // que el mapa valga también sobre una biblioteca ya armada.
-    backfill_missing_gps(db);
+    // Los rellenos de hash y GPS recorren la biblioteca ENTERA y NO van acá: los
+    // corre `scan_directories` (el escaneo de la biblioteca completa) después de
+    // este núcleo. Una importación llama a `scan_paths` sólo sobre su carpeta
+    // nueva y no tiene por qué re-decodificar ni releer el EXIF de toda la
+    // biblioteca; las rutas nuevas ya salen con hash y GPS de `process_candidate`.
 
     Ok(ScanProgress {
         total_found: total,
@@ -1587,5 +1637,109 @@ mod tests {
         apply_sidecar_to_cache(&db, &foto, "video", &existing).unwrap();
 
         assert_eq!(nota(&db, &foto), None);
+    }
+
+    /// El recorrido de `scan_directories` (reconciliar → procesar) sobre una
+    /// carpeta, sin `Window`: es lo que hace el reindexado al terminar una
+    /// importación. Devuelve cuántos candidatos reprocesó.
+    fn reindexar(db: &Database, dir: &Path, thumbs: &Path) -> usize {
+        let mut procesados = 0;
+        for entry in WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            let path = entry.path();
+            let media_type = if is_image(path) { "image" } else { "video" };
+            if reconcile_entry(db, path, media_type) {
+                assert!(process_candidate(db, path, media_type, Some(thumbs)));
+                procesados += 1;
+            }
+        }
+        procesados
+    }
+
+    #[test]
+    fn el_reindexado_tras_importar_deja_lo_copiado_en_el_indice_sin_reprocesar_lo_que_ya_estaba() {
+        let tmp = Temp::new("reindexado-importar");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let origen = tmp.0.join("tarjeta");
+        std::fs::create_dir_all(&origen).unwrap();
+        guardar(&origen, "a.png", false, 0.0);
+        guardar(&origen, "b.png", false, 2.0);
+        let destino = tmp.0.join("biblioteca/Importado");
+
+        let r = crate::indexer::import::import_into(&db, &origen, &destino).unwrap();
+        assert_eq!(r.copied, 2);
+        assert_eq!(
+            db.count().unwrap(),
+            0,
+            "importar no indexa: lo hace el escaneo"
+        );
+
+        assert_eq!(reindexar(&db, &destino, &thumbs), 2);
+        assert_eq!(db.count().unwrap(), 2);
+        let filtro = crate::indexer::database::MediaFilter {
+            folder: Some("Importado".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(db.search(&filtro).unwrap().len(), 2);
+
+        // Un segundo reindexado de la misma carpeta no reprocesa nada.
+        assert_eq!(reindexar(&db, &destino, &thumbs), 0);
+        assert_eq!(db.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn scan_paths_indexa_lo_nuevo_avisa_el_progreso_y_la_segunda_pasada_no_reprocesa() {
+        let tmp = Temp::new("scan-paths");
+        let thumbs = tmp.0.join("thumbs");
+        let dir = tmp.0.join("fotos");
+        std::fs::create_dir_all(&dir).unwrap();
+        guardar(&dir, "a.png", false, 0.0);
+        guardar(&dir, "b.png", false, 2.0);
+        let db = Database::in_memory().unwrap();
+        let avisos = std::sync::Mutex::new(Vec::<(usize, usize)>::new());
+        let sumidero = |p: &ScanProgress| avisos.lock().unwrap().push((p.total_found, p.processed));
+
+        let primera = scan_paths(&db, std::slice::from_ref(&dir), Some(&thumbs), sumidero).unwrap();
+
+        assert_eq!(
+            (primera.total_found, primera.processed, primera.errors),
+            (2, 2, 0)
+        );
+        assert_eq!(db.count().unwrap(), 2);
+        assert_eq!(avisos.lock().unwrap().last(), Some(&(2, 2)));
+
+        avisos.lock().unwrap().clear();
+        let segunda = scan_paths(&db, std::slice::from_ref(&dir), Some(&thumbs), sumidero).unwrap();
+
+        assert_eq!((segunda.total_found, segunda.processed), (0, 0));
+        assert_eq!(db.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn scan_paths_no_rellena_el_hash_de_imagenes_fuera_de_las_carpetas_escaneadas() {
+        let tmp = Temp::new("scan-sin-backfill");
+        let thumbs = tmp.0.join("thumbs");
+        let otra = tmp.0.join("otra");
+        let nueva = tmp.0.join("nueva");
+        std::fs::create_dir_all(&otra).unwrap();
+        std::fs::create_dir_all(&nueva).unwrap();
+        let ajena = guardar(&otra, "ajena.png", false, 0.0);
+        guardar(&nueva, "nueva.png", false, 2.0);
+        let db = Database::in_memory().unwrap();
+        alta(&db, &ajena, "image");
+        assert_eq!(db.images_missing_phash().unwrap().len(), 1);
+
+        scan_paths(&db, std::slice::from_ref(&nueva), Some(&thumbs), |_| {}).unwrap();
+
+        // El relleno de la biblioteca entera es de `scan_directories`: un escaneo
+        // acotado (la importación) no toca lo que está fuera de su carpeta.
+        assert_eq!(
+            db.images_missing_phash().unwrap(),
+            vec![ajena.to_string_lossy().to_string()]
+        );
     }
 }
