@@ -3821,6 +3821,35 @@ mod tests {
         assert_eq!(r, ["IMG_001.jpg"]);
     }
 
+    #[test]
+    fn la_etiqueta_de_grafia_vieja_se_encuentra_con_la_grafia_canonica() {
+        // El escaneo importa `"viaje | japón"` tal cual; el autocompletado ofrece
+        // `"viaje|japón"`, y elegirla tiene que traer la foto.
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/f/a.jpg", None, &["viaje | japón"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "viaje|japón"), ["a.jpg"]);
+    }
+
+    #[test]
+    fn la_etiqueta_de_grafia_vieja_sigue_encontrandose_con_texto_libre() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/f/a.jpg", None, &["viaje | japón"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "japón"), ["a.jpg"]);
+        assert_eq!(buscar(&db, "viaje | japón"), ["a.jpg"]);
+    }
+
+    #[test]
+    fn la_grafia_canonica_no_trae_fotos_de_otra_etiqueta() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/f/a.jpg", None, &["viaje | japón"]))
+            .unwrap();
+        db.insert_or_update_media(&con_tags("/f/b.jpg", None, &["viaje|china"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "viaje|japón"), ["a.jpg"]);
+    }
+
     fn conteos(pares: &[(&str, usize)]) -> Vec<(String, usize)> {
         pares.iter().map(|(t, n)| (t.to_string(), *n)).collect()
     }

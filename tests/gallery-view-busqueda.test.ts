@@ -238,49 +238,121 @@ describe('cerrar al tocar afuera', () => {
 });
 
 describe('una carga de sugerencias tardía no reabre la lista cerrada', () => {
-	/** Lista abierta con un primer prefijo y una segunda consulta todavía en vuelo. */
-	async function conCargaEnVuelo() {
-		const view = await mountView();
+	// Escribir esconde la lista vieja, así que lo que se puede cerrar con una
+	// consulta en vuelo es la búsqueda inmediata: Enter sin opción resaltada (o la
+	// cruz del campo), que cierra la lista y busca ya.
+
+	test('Enter con la consulta en vuelo busca y la respuesta tardía no abre la lista', async () => {
+		wrapper = await mountView();
 		const sugerencias = diferirInvoke('search_suggestions');
-		await escribir(view, 'tok');
+		await escribir(wrapper, 'tok');
+		expect(sugerencias.llamadas).toBe(1);
+
+		await wrapper.find('input').trigger('keydown', { key: 'Enter' });
+		await flushPromises();
 		sugerencias.resolver(0, ['viaje|japón|tokio']);
 		await flushPromises();
-		expect(opciones(view)).toHaveLength(1);
 
-		await escribir(view, 'toki');
+		expect(ultimoFiltro().query).toBe('tok');
+		expect(wrapper.find('[role="listbox"]').exists()).toBe(false);
+		expect(campo(wrapper).props('expanded')).toBe(false);
+	});
+
+	test('una respuesta vieja no pisa a la de un texto más nuevo', async () => {
+		wrapper = await mountView();
+		const sugerencias = diferirInvoke('search_suggestions');
+		await escribir(wrapper, 'tok');
+		await escribir(wrapper, 'toki');
 		expect(sugerencias.llamadas).toBe(2);
-		return { view, sugerencias };
-	}
 
-	test('elegir una sugerencia mientras la consulta sigue en vuelo no la reabre al llegar', async () => {
-		const { view, sugerencias } = await conCargaEnVuelo();
-
-		await opciones(view)[0].trigger('click');
-		sugerencias.resolver(1, ['tokio-2']);
+		sugerencias.resolver(1, ['nueva']);
+		await flushPromises();
+		sugerencias.resolver(0, ['vieja']);
 		await flushPromises();
 
-		expect(opciones(view)).toHaveLength(0);
-		expect(view.find('[role="listbox"]').exists()).toBe(false);
+		const textos = opciones(wrapper).map((o) => o.text());
+		expect(textos).toHaveLength(1);
+		expect(textos[0]).toContain('nueva');
+	});
+});
+
+describe('la lista cerrada a propósito y el rebote', () => {
+	const tecla = (view: VueWrapper, key: string) => view.find('input').trigger('keydown', { key });
+
+	test('tras Escape, volver a escribir reabre la lista y la grilla busca el texto nuevo', async () => {
+		wrapper = await mountView();
+		await escribir(wrapper, 'tok');
+		await tecla(wrapper, 'Escape');
+		expect(opciones(wrapper)).toHaveLength(0);
+
+		await escribir(wrapper, 'toki');
+
+		expect(ultimoFiltro().query).toBe('toki');
+		expect(opciones(wrapper).length).toBeGreaterThan(0);
 	});
 
-	test('Escape con la consulta en vuelo tampoco la reabre al llegar', async () => {
-		const { view, sugerencias } = await conCargaEnVuelo();
-
-		await view.find('input').trigger('keydown', { key: 'Escape' });
-		sugerencias.resolver(1, ['tokio-2']);
+	test('tras elegir una sugerencia, escribir de nuevo vuelve a sugerir', async () => {
+		wrapper = await mountView();
+		await escribir(wrapper, 'tok');
+		await opciones(wrapper)[0].trigger('click');
 		await flushPromises();
+		expect(opciones(wrapper)).toHaveLength(0);
 
-		expect(view.find('[role="listbox"]').exists()).toBe(false);
+		await escribir(wrapper, 'viaj');
+
+		expect(argumentosDe('search_suggestions').at(-1)).toEqual({ prefix: 'viaj', limit: 8 });
+		expect(opciones(wrapper).length).toBeGreaterThan(0);
 	});
 
-	test('un clic afuera con la consulta en vuelo tampoco la reabre al llegar', async () => {
-		const { view, sugerencias } = await conCargaEnVuelo();
+	test('escribir esconde la lista vieja y Enter antes del rebote busca el texto nuevo, no la sugerencia vieja', async () => {
+		wrapper = await mountView();
+		await escribir(wrapper, 'tok');
+		await tecla(wrapper, 'ArrowDown');
+		expect(opciones(wrapper)[0].attributes('aria-selected')).toBe('true');
+		const antes = filtros().length;
 
-		document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
-		await flushPromises();
-		sugerencias.resolver(1, ['tokio-2']);
+		await wrapper.find('input').setValue('toki');
+		expect(opciones(wrapper)).toHaveLength(0);
+		await tecla(wrapper, 'Enter');
 		await flushPromises();
 
-		expect(view.find('[role="listbox"]').exists()).toBe(false);
+		expect(filtros().slice(antes).map((f) => f.query)).toEqual(['toki']);
+		expect(campo(wrapper).props('modelValue')).toBe('toki');
+	});
+
+	test('al escribir, la lista de la consulta anterior desaparece hasta que llega la fresca', async () => {
+		wrapper = await mountView();
+		await escribir(wrapper, 'tok');
+		expect(opciones(wrapper).length).toBeGreaterThan(0);
+
+		wrapper.findComponent(SearchField).vm.$emit('update:modelValue', 'toki');
+		await flushPromises();
+		expect(opciones(wrapper)).toHaveLength(0);
+		expect(campo(wrapper).props('expanded')).toBe(false);
+
+		jest.advanceTimersByTime(200);
+		await flushPromises();
+		expect(opciones(wrapper).length).toBeGreaterThan(0);
+	});
+});
+
+describe('la lista delega el clic y el movimiento en el panel', () => {
+	test('el movimiento del ratón sobre una opción la resalta', async () => {
+		wrapper = await mountView();
+		await escribir(wrapper, 'views.gallery.filterVid');
+
+		await opciones(wrapper)[0].trigger('mousemove');
+
+		expect(opciones(wrapper)[0].attributes('aria-selected')).toBe('true');
+	});
+
+	test('un clic sobre el texto interior de una opción elige esa opción', async () => {
+		wrapper = await mountView();
+		await escribir(wrapper, 'tok');
+
+		await opciones(wrapper)[1].find('span').trigger('click');
+		await flushPromises();
+
+		expect(campo(wrapper).props('modelValue')).toBe('tokio-2');
 	});
 });
