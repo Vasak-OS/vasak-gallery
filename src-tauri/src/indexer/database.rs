@@ -3830,7 +3830,7 @@ mod tests {
 
     #[test]
     fn las_sugerencias_del_mismo_rango_van_por_uso_y_luego_alfabeticas() {
-        let c = conteos(&[("beta", 2), ("alfa", 2), ("azul", 9), ("axiom", 2)]);
+        let c = conteos(&[("beta", 2), ("axiom", 2), ("alfa", 2), ("azul", 9)]);
         // "beta" sólo contiene la «a» (rango 2): va último pese a empatar en uso.
         assert_eq!(
             rank_tag_suggestions(&c, "a", 10),
