@@ -80,10 +80,50 @@ describe('el campo de descripción', () => {
 		expect(shown(wrapper)).toBe('');
 	});
 
-	test('no aparece en un video', async () => {
-		const video = makeItem(1, { media_type: 'video' });
+	test('también aparece en un video y trae la nota guardada', async () => {
+		const video = makeItem(1, {
+			media_type: 'video',
+			original_path: '/home/pato/Videos/clip.mp4',
+			description: 'Mi cumple',
+		});
 		const wrapper = await openViewer(video, [video]);
-		expect(field(wrapper).exists()).toBe(false);
+
+		expect(document.body.querySelector('[data-description]')).not.toBeNull();
+		expect(field(wrapper).exists()).toBe(true);
+		expect(shown(wrapper)).toBe('Mi cumple');
+	});
+
+	test('en un video, al salir del campo guarda con la ruta del video y avisa al padre', async () => {
+		const video = makeItem(1, {
+			media_type: 'video',
+			original_path: '/home/pato/Videos/clip.mp4',
+		});
+		const wrapper = await openViewer(video, [video]);
+		ecoDeDescripcion();
+
+		await leaveWith(wrapper, '  Nota del video  ');
+
+		expect(argumentosDe('set_description')).toEqual([
+			{ path: '/home/pato/Videos/clip.mp4', description: 'Nota del video' },
+		]);
+		const avisos = updates(wrapper);
+		expect(avisos).toHaveLength(1);
+		expect(avisos[0]?.id).toBe(1);
+		expect(avisos[0]?.description).toBe('Nota del video');
+		expect(shown(wrapper)).toBe('Nota del video');
+	});
+
+	test('en un video, vaciar el campo limpia la nota', async () => {
+		const video = makeItem(1, { media_type: 'video', description: 'vieja' });
+		const wrapper = await openViewer(video, [video]);
+		ecoDeDescripcion();
+
+		await leaveWith(wrapper, ' ');
+
+		expect(argumentosDe('set_description')).toEqual([
+			{ path: video.original_path, description: null },
+		]);
+		expect(updates(wrapper)[0]?.description).toBeNull();
 	});
 
 	test('es perezoso: avisa al salir del campo y no en cada tecla', async () => {
