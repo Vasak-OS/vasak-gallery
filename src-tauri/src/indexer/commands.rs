@@ -191,19 +191,38 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
 /// y **limpia** el campo. Escribe `dc:description` en el sidecar XMP preservando
 /// el resto del documento —puntaje, tags, fecha y demás propiedades— y refleja la
 /// nota en la cache, de forma transaccional ([`commit_sidecar_edit`]).
+///
+/// Devuelve la nota **tal como quedó guardada** (ya normalizada), para que el
+/// front muestre y propague ese valor canónico y no el texto crudo que mandó: si
+/// no, un carácter que XML no admite (p. ej. un tabulador vertical) se vería en la
+/// galería aunque en el sidecar y la cache se haya guardado sin él.
 #[tauri::command]
-pub fn set_description(path: String, description: Option<String>) -> Result<(), String> {
+pub fn set_description(
+    path: String,
+    description: Option<String>,
+) -> Result<Option<String>, String> {
+    set_description_impl(get_db(), &path, description)
+}
+
+/// El cuerpo de [`set_description`] con la base recibida, para poder probarlo
+/// sin la base global (mismo patrón que `find_duplicate_groups_impl`).
+fn set_description_impl(
+    db: &Database,
+    path: &str,
+    description: Option<String>,
+) -> Result<Option<String>, String> {
     let description = xmp::normalize_description(description.as_deref());
 
     commit_sidecar_edit(
-        Path::new(&path),
+        Path::new(path),
         SidecarEdit::Description(description.clone()),
         || {
-            get_db()
-                .set_description(&path, description.as_deref())
+            db.set_description(path, description.as_deref())
                 .map_err(|e| format!("Database error: {e}"))
         },
-    )
+    )?;
+
+    Ok(description)
 }
 
 /// El árbol de etiquetas de toda la biblioteca, para el gestor. Cada nodo trae su
@@ -1881,5 +1900,43 @@ mod tests {
 
         assert_eq!(r, Err("boom".to_string()));
         assert!(!xmp::sidecar_path(&img).exists());
+    }
+
+    // ── set_description devuelve la nota canónica (CodeRabbit, #101) ──────────
+
+    #[test]
+    fn set_description_devuelve_la_nota_normalizada_y_es_la_que_se_guarda() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-canonica");
+        let img = foto_indexada(&db, &dir);
+        let ruta = img.to_string_lossy().to_string();
+
+        // Un tabulador vertical no es XML válido: el backend lo saca y recorta.
+        let r = set_description_impl(&db, &ruta, Some("  a\u{b}b  ".into())).unwrap();
+
+        assert_eq!(r.as_deref(), Some("ab"));
+        assert_eq!(nota_en_base(&db, &img).as_deref(), Some("ab"));
+        assert_eq!(
+            xmp::read_sidecar(&img).unwrap().description.as_deref(),
+            Some("ab")
+        );
+    }
+
+    #[test]
+    fn set_description_con_una_nota_en_blanco_devuelve_none_y_limpia() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-canonica-vacia");
+        let img = foto_indexada(&db, &dir);
+        let ruta = img.to_string_lossy().to_string();
+        set_description_impl(&db, &ruta, Some("previa".into())).unwrap();
+
+        assert_eq!(
+            set_description_impl(&db, &ruta, Some("\u{b} \n".into())),
+            Ok(None)
+        );
+        assert_eq!(set_description_impl(&db, &ruta, None), Ok(None));
+
+        assert_eq!(nota_en_base(&db, &img), None);
+        assert_eq!(xmp::read_sidecar(&img).unwrap().description, None);
     }
 }

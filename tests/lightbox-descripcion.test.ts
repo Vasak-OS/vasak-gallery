@@ -49,6 +49,11 @@ async function openViewer(current: MediaItem, items: MediaItem[]) {
 	return wrapper;
 }
 
+/** Un backend que devuelve la nota tal como la recibió. */
+function ecoDeDescripcion() {
+	responderInvoke('set_description', (args: unknown) => (args as { description: string | null }).description);
+}
+
 const field = (w: VueWrapper) => w.findComponent(TextArea);
 const shown = (w: VueWrapper) => field(w).props('modelValue');
 const updates = (w: VueWrapper) =>
@@ -90,7 +95,7 @@ describe('el campo de descripción', () => {
 	test('escribir sin salir del campo no guarda nada', async () => {
 		const a = makeItem(1);
 		const wrapper = await openViewer(a, [a]);
-		responderInvoke('set_description', undefined);
+		ecoDeDescripcion();
 
 		const area = document.body.querySelector<HTMLTextAreaElement>('textarea');
 		if (!area) throw new Error('no hay textarea');
@@ -107,7 +112,7 @@ describe('guardar al salir del campo', () => {
 	test('manda la nota normalizada y avisa al padre con la foto actualizada', async () => {
 		const a = makeItem(1, { rating: 3 });
 		const wrapper = await openViewer(a, [a]);
-		responderInvoke('set_description', undefined);
+		ecoDeDescripcion();
 
 		await leaveWith(wrapper, '  Una nota  ');
 
@@ -124,7 +129,7 @@ describe('guardar al salir del campo', () => {
 	test('vaciar el campo limpia la nota: se manda null y se avisa null', async () => {
 		const a = makeItem(1, { description: 'vieja' });
 		const wrapper = await openViewer(a, [a]);
-		responderInvoke('set_description', undefined);
+		ecoDeDescripcion();
 
 		await leaveWith(wrapper, '   ');
 
@@ -136,7 +141,7 @@ describe('guardar al salir del campo', () => {
 	test('salir sin cambios reales no escribe el sidecar de nuevo', async () => {
 		const a = makeItem(1, { description: 'igual' });
 		const wrapper = await openViewer(a, [a]);
-		responderInvoke('set_description', undefined);
+		ecoDeDescripcion();
 
 		await leaveWith(wrapper, 'igual');
 		await leaveWith(wrapper, '  igual \n');
@@ -148,7 +153,7 @@ describe('guardar al salir del campo', () => {
 	test('salir vacío de una foto sin nota tampoco guarda', async () => {
 		const a = makeItem(1);
 		const wrapper = await openViewer(a, [a]);
-		responderInvoke('set_description', undefined);
+		ecoDeDescripcion();
 
 		await leaveWith(wrapper, '  ');
 
@@ -213,7 +218,7 @@ describe('sincronizar la descripción con la foto', () => {
 		expect(set.llamadas).toBe(1);
 
 		await wrapper.setProps({ currentItem: b });
-		set.resolver(0);
+		set.resolver(0, 'nota de A');
 		await flushPromises();
 
 		expect(shown(wrapper)).toBe('de B');
@@ -222,5 +227,112 @@ describe('sincronizar la descripción con la foto', () => {
 		expect(avisos).toHaveLength(1);
 		expect(avisos[0]?.id).toBe(1);
 		expect(avisos[0]?.description).toBe('nota de A');
+	});
+});
+
+describe('ediciones seguidas de la descripción', () => {
+	test('restaurar la nota confirmada antes de que vuelva el guardado anterior igual se guarda', async () => {
+		const a = makeItem(1, { description: 'old' });
+		const set = diferirInvoke('set_description');
+		const wrapper = await openViewer(a, [a]);
+
+		await leaveWith(wrapper, 'new');
+		expect(set.llamadas).toBe(1);
+		// Antes de que vuelva el primero se restaura la nota confirmada: el prop
+		// sigue diciendo «old», pero lo último que se pidió fue «new».
+		await leaveWith(wrapper, 'old');
+
+		set.resolver(0, 'new');
+		await flushPromises();
+		expect(set.llamadas).toBe(2);
+		set.resolver(1, 'old');
+		await flushPromises();
+
+		expect(argumentosDe('set_description')).toEqual([
+			{ path: a.original_path, description: 'new' },
+			{ path: a.original_path, description: 'old' },
+		]);
+		expect(shown(wrapper)).toBe('old');
+		expect(updates(wrapper).at(-1)?.description).toBe('old');
+	});
+
+	test('dos ediciones rápidas se guardan en orden: la segunda espera a la primera', async () => {
+		const a = makeItem(1);
+		const set = diferirInvoke('set_description');
+		const wrapper = await openViewer(a, [a]);
+
+		await leaveWith(wrapper, 'uno');
+		await leaveWith(wrapper, 'dos');
+
+		// Encadenadas: la segunda no sale hasta que vuelve la primera.
+		expect(set.llamadas).toBe(1);
+		set.resolver(0, 'uno');
+		await flushPromises();
+		expect(set.llamadas).toBe(2);
+		set.resolver(1, 'dos');
+		await flushPromises();
+
+		expect(argumentosDe('set_description')).toEqual([
+			{ path: a.original_path, description: 'uno' },
+			{ path: a.original_path, description: 'dos' },
+		]);
+		expect(shown(wrapper)).toBe('dos');
+	});
+
+	test('el eco de un guardado superado por una edición más nueva no pisa el borrador', async () => {
+		const a = makeItem(1);
+		const set = diferirInvoke('set_description');
+		const wrapper = await openViewer(a, [a]);
+
+		await leaveWith(wrapper, 'uno');
+		await leaveWith(wrapper, 'dos');
+
+		set.resolver(0, 'uno');
+		await flushPromises();
+
+		// Volvió «uno» pero ya se pidió «dos»: el campo no retrocede.
+		expect(shown(wrapper)).toBe('dos');
+		set.resolver(1, 'dos');
+		await flushPromises();
+		expect(shown(wrapper)).toBe('dos');
+	});
+
+	test('si el guardado falla y no hay nada más nuevo, el campo vuelve a la nota confirmada', async () => {
+		const a = makeItem(1, { description: 'confirmada' });
+		const set = diferirInvoke('set_description');
+		const wrapper = await openViewer(a, [a]);
+
+		await leaveWith(wrapper, 'rota');
+		set.rechazar(0);
+		await flushPromises();
+
+		expect(shown(wrapper)).toBe('confirmada');
+		expect(updates(wrapper)).toEqual([]);
+	});
+
+	test('si falla un guardado superado por uno más nuevo, el borrador no se revierte', async () => {
+		const a = makeItem(1, { description: 'confirmada' });
+		const set = diferirInvoke('set_description');
+		const wrapper = await openViewer(a, [a]);
+
+		await leaveWith(wrapper, 'uno');
+		await leaveWith(wrapper, 'dos');
+		set.rechazar(0);
+		await flushPromises();
+
+		expect(shown(wrapper)).toBe('dos');
+		// El guardado de «dos» sigue su curso aunque el anterior falló.
+		expect(set.llamadas).toBe(2);
+	});
+
+	test('el backend devuelve la nota canónica y es la que se muestra y se avisa al padre', async () => {
+		const a = makeItem(1);
+		const wrapper = await openViewer(a, [a]);
+		responderInvoke('set_description', 'ab');
+
+		await leaveWith(wrapper, 'a\u000bb');
+
+		expect(shown(wrapper)).toBe('ab');
+		expect(updates(wrapper)[0]?.description).toBe('ab');
 	});
 });

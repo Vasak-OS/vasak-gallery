@@ -107,9 +107,11 @@ export function useMediaMetadata() {
 	}
 
 	/**
-	 * Guardar la descripción de una imagen. Devuelve la nota guardada (`null` si
-	 * quedó vacía y se limpió), o `undefined` si el backend falló (ya avisó con una
-	 * notificación de error).
+	 * Guardar la descripción de una imagen. Devuelve la nota **tal como la guardó el
+	 * backend** —ya normalizada: `null` si quedó vacía y se limpió—, no el texto
+	 * crudo que se mandó, así lo que la galería muestra coincide con lo que quedó en
+	 * el sidecar y la cache (el backend saca además los caracteres que XML no
+	 * admite). `undefined` si el backend falló (ya avisó con una notificación).
 	 */
 	async function saveDescription(
 		path: string,
@@ -117,8 +119,8 @@ export function useMediaMetadata() {
 	): Promise<string | null | undefined> {
 		const value = normalizeDescription(description);
 		try {
-			await invoke('set_description', { path, description: value });
-			return value;
+			const stored = await invoke<string | null>('set_description', { path, description: value });
+			return stored;
 		} catch (error) {
 			notify(t('notifications.descriptionError').replace('{0}', String(error)), 'error');
 			return undefined;

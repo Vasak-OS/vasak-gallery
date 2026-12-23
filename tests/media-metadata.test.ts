@@ -233,9 +233,14 @@ describe('normalizeDescription', () => {
 	});
 });
 
+/** Un backend que devuelve la nota tal como la recibió (ya normalizada por el front). */
+function ecoDeDescripcion() {
+	responderInvoke('set_description', (args: unknown) => (args as { description: string | null }).description);
+}
+
 describe('saveDescription', () => {
 	test('manda al backend la nota normalizada y la devuelve', async () => {
-		responderInvoke('set_description', undefined);
+		ecoDeDescripcion();
 		const { saveDescription } = useMediaMetadata();
 
 		expect(await saveDescription('/a.jpg', '  Cumpleaños  ')).toBe('Cumpleaños');
@@ -245,7 +250,7 @@ describe('saveDescription', () => {
 	});
 
 	test('una nota en blanco se manda como null y limpia el campo', async () => {
-		responderInvoke('set_description', undefined);
+		ecoDeDescripcion();
 		const { saveDescription } = useMediaMetadata();
 
 		expect(await saveDescription('/a.jpg', '   ')).toBeNull();
@@ -268,5 +273,21 @@ describe('saveDescription', () => {
 		expect(notifications.value[0]?.tone).toBe('error');
 		expect(notifications.value[0]?.message).toContain('No se pudo guardar la descripción');
 		expect(notifications.value[0]?.message).toContain('disco lleno');
+	});
+
+	test('devuelve la nota canónica que resolvió el backend, no el texto que se mandó', async () => {
+		// El backend saca los caracteres que XML no admite (aquí un tabulador vertical).
+		responderInvoke('set_description', 'ab');
+		const { saveDescription } = useMediaMetadata();
+
+		expect(await saveDescription('/a.jpg', 'a\u000bb')).toBe('ab');
+		expect(argumentosDe('set_description')).toEqual([{ path: '/a.jpg', description: 'a\u000bb' }]);
+	});
+
+	test('si el backend devuelve null (la nota quedó vacía) devuelve null y no el input', async () => {
+		responderInvoke('set_description', null);
+		const { saveDescription } = useMediaMetadata();
+
+		expect(await saveDescription('/a.jpg', '\u000b')).toBeNull();
 	});
 });

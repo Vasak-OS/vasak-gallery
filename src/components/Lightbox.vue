@@ -286,6 +286,20 @@ const tags = ref<string[]>([]);
 const newTag = ref('');
 /** El borrador de la descripción, que se guarda al salir del campo. */
 const description = ref('');
+/**
+ * Los guardados de la descripción se serializan en una cola, como los de las
+ * etiquetas: si dos ediciones rápidas salieran en paralelo podrían escribirse al
+ * revés y ganar la vieja.
+ */
+let descriptionQueue: Promise<unknown> = Promise.resolve();
+/**
+ * El último valor de descripción **pedido a guardar** para la foto actual, ya
+ * normalizado. Se compara contra él —no contra el prop, que llega atrasado— para
+ * no re-guardar lo mismo y para que una restauración al valor viejo, hecha antes
+ * de que vuelva un guardado anterior, igual se guarde. Al cambiar de foto se
+ * resincroniza en `syncMetadata`.
+ */
+let lastRequestedDescription: string | null = null;
 
 /**
  * Sincroniza el estado local con `currentItem`. Con la misma foto y guardados
@@ -298,8 +312,12 @@ function syncMetadata(keepPendingTags = false) {
 	rating.value = props.currentItem?.rating ?? null;
 	// El borrador de la descripción se descarta sólo al cambiar de foto (cuando
 	// `keepPendingTags` es `false`): con la misma foto, lo que llega es el eco de
-	// un guardado y pisarlo borraría lo que se está escribiendo.
-	if (!keepPendingTags) description.value = props.currentItem?.description ?? '';
+	// un guardado y pisarlo borraría lo que se está escribiendo. El «último pedido»
+	// se resincroniza con la nota de la foto nueva.
+	if (!keepPendingTags) {
+		description.value = props.currentItem?.description ?? '';
+		lastRequestedDescription = normalizeDescription(props.currentItem?.description ?? null);
+	}
 	if (keepPendingTags && pendingFor(props.currentItem) > 0) return;
 	tags.value = [...(props.currentItem?.tags ?? [])];
 }
@@ -406,19 +424,41 @@ async function submitTag() {
 /**
  * Guarda la descripción al salir del campo. Normaliza antes de comparar, así un
  * blur sin cambios reales —o que sólo agregó o sacó espacios— no escribe el
- * sidecar de nuevo. Una nota vacía limpia el campo (`null`). Si se cambió de foto
- * mientras volvía la respuesta, el estado local no se toca; la grilla igual se
- * actualiza por id.
+ * sidecar de nuevo. La comparación es contra el **último valor pedido** (no contra
+ * el prop, que llega atrasado): si se escribe «nueva», sale el guardado, y antes de
+ * que vuelva se restaura «vieja» y se vuelve a salir, ese segundo blur igual guarda
+ * «vieja» en vez de saltearlo. Los guardados se encadenan para que lleguen en orden.
+ *
+ * El eco de un guardado sólo se pinta si no lo superó una edición más nueva, y sólo
+ * si se sigue en la misma foto; si no, el estado local no se toca (la grilla igual
+ * se actualiza por id). Una nota vacía limpia el campo (`null`).
  */
 async function commitDescription() {
 	const target = props.currentItem;
 	if (!target) return;
-	const current = normalizeDescription(target.description ?? null);
 	const next = normalizeDescription(description.value);
-	if (next === current) return;
-	const saved = await saveDescription(target.original_path, next);
-	if (saved === undefined) return;
-	if (isSamePhoto(props.currentItem, target)) description.value = saved ?? '';
+	if (next === lastRequestedDescription) return;
+	lastRequestedDescription = next;
+	const request = descriptionQueue.then(() => saveDescription(target.original_path, next));
+	descriptionQueue = request.catch(() => undefined);
+	const saved = await request;
+	// ¿Otra edición más nueva reemplazó a ésta mientras se guardaba?
+	const superseded = lastRequestedDescription !== next;
+	if (saved === undefined) {
+		// Falló y nada más nuevo lo reemplazó: se vuelve a la nota confirmada.
+		if (isSamePhoto(props.currentItem, target) && !superseded) {
+			const confirmed = normalizeDescription(
+				props.items.find((i) => i.id === target.id)?.description ?? target.description ?? null
+			);
+			lastRequestedDescription = confirmed;
+			description.value = confirmed ?? '';
+		}
+		return;
+	}
+	if (isSamePhoto(props.currentItem, target) && !superseded) {
+		lastRequestedDescription = saved;
+		description.value = saved ?? '';
+	}
 	emitUpdated(target, { description: saved });
 }
 
