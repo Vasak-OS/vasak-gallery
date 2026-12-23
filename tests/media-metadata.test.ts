@@ -14,14 +14,17 @@ import {
 	clampRating,
 	MAX_RATING,
 	nextRating,
+	normalizeDescription,
 	normalizeTags,
 	removeTag,
 	useMediaMetadata,
 } from '@/composables/useMediaMetadata';
-import { argumentosDe, invocaciones, olvidarTodo, responderInvoke } from './dobles';
+import { useNotification } from '@/composables/useNotification';
+import { argumentosDe, invocaciones, olvidarTodo, ponerTraduccion, responderInvoke } from './dobles';
 
 afterEach(() => {
 	olvidarTodo();
+	useNotification().notifications.value.splice(0);
 });
 
 describe('normalizeTags', () => {
@@ -210,5 +213,60 @@ describe('useMediaMetadata', () => {
 		const { saveTags } = useMediaMetadata();
 
 		expect(await saveTags('/a.jpg', ['playa'])).toBeUndefined();
+	});
+});
+
+describe('normalizeDescription', () => {
+	test('recorta los extremos', () => {
+		expect(normalizeDescription('  hola  ')).toBe('hola');
+	});
+
+	test('una nota vacía, en blanco o ausente se vuelve null', () => {
+		expect(normalizeDescription('')).toBeNull();
+		expect(normalizeDescription('  \n\t ')).toBeNull();
+		expect(normalizeDescription(null)).toBeNull();
+		expect(normalizeDescription(undefined)).toBeNull();
+	});
+
+	test('conserva el contenido interior: saltos de línea, acentos y emojis', () => {
+		expect(normalizeDescription('\nlínea 1\n\nlínea 2 🎂\n')).toBe('línea 1\n\nlínea 2 🎂');
+	});
+});
+
+describe('saveDescription', () => {
+	test('manda al backend la nota normalizada y la devuelve', async () => {
+		responderInvoke('set_description', undefined);
+		const { saveDescription } = useMediaMetadata();
+
+		expect(await saveDescription('/a.jpg', '  Cumpleaños  ')).toBe('Cumpleaños');
+		expect(argumentosDe('set_description')).toEqual([
+			{ path: '/a.jpg', description: 'Cumpleaños' },
+		]);
+	});
+
+	test('una nota en blanco se manda como null y limpia el campo', async () => {
+		responderInvoke('set_description', undefined);
+		const { saveDescription } = useMediaMetadata();
+
+		expect(await saveDescription('/a.jpg', '   ')).toBeNull();
+		expect(await saveDescription('/a.jpg', null)).toBeNull();
+		expect(argumentosDe('set_description')).toEqual([
+			{ path: '/a.jpg', description: null },
+			{ path: '/a.jpg', description: null },
+		]);
+	});
+
+	test('si el backend falla devuelve undefined y avisa con una notificación de error', async () => {
+		ponerTraduccion('notifications.descriptionError', 'No se pudo guardar la descripción: {0}');
+		responderInvoke('set_description', new Error('disco lleno'));
+		const { saveDescription } = useMediaMetadata();
+
+		expect(await saveDescription('/a.jpg', 'nota')).toBeUndefined();
+
+		const { notifications } = useNotification();
+		expect(notifications.value).toHaveLength(1);
+		expect(notifications.value[0]?.tone).toBe('error');
+		expect(notifications.value[0]?.message).toContain('No se pudo guardar la descripción');
+		expect(notifications.value[0]?.message).toContain('disco lleno');
 	});
 });
