@@ -121,7 +121,10 @@ fn basename(path: &str) -> &str {
 /// Unicode (`to_lowercase`, la misma regla que `ulower` da en SQL), y toma
 /// `%`/`_` como caracteres normales, no como comodines.
 fn media_matches_text(item: &MediaItem, needle: &str) -> bool {
-    if basename(&item.original_path).to_lowercase().contains(needle) {
+    if basename(&item.original_path)
+        .to_lowercase()
+        .contains(needle)
+    {
         return true;
     }
     if item
