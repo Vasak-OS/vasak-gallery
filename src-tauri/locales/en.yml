@@ -16,7 +16,7 @@ views:
     scan: Scan
     import: Import
     importDone: 'Imported {0} photos; {1} were already in the library.'
-    importDoneErrors: 'Imported {0} photos; {1} were already there; {2} could not be copied.'
+    importDoneErrors: 'Imported {0} photos; {1} were already there; {2} could not be imported.'
     importError: 'Could not import: {0}'
     filterAll: All
     filterImages: Images

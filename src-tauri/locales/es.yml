@@ -16,7 +16,7 @@ views:
     scan: Escanear
     import: Importar
     importDone: 'Se importaron {0} fotos; {1} ya estaban en la biblioteca.'
-    importDoneErrors: 'Se importaron {0} fotos; {1} ya estaban; {2} no se pudieron copiar.'
+    importDoneErrors: 'Se importaron {0} fotos; {1} ya estaban; {2} no se pudieron importar.'
     importError: 'No se pudo importar: {0}'
     filterAll: Todo
     filterImages: Imágenes

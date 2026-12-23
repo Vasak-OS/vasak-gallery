@@ -413,7 +413,8 @@ function onImportCompleted(summary: { copied: number; skipped: number; errors: n
 			t('views.gallery.importDoneErrors')
 				.replace('{0}', String(summary.copied))
 				.replace('{1}', String(summary.skipped))
-				.replace('{2}', String(summary.errors))
+				.replace('{2}', String(summary.errors)),
+			'error'
 		);
 		return;
 	}
@@ -425,7 +426,7 @@ function onImportCompleted(summary: { copied: number; skipped: number; errors: n
 }
 
 function onImportFailed(message: string) {
-	notify(t('views.gallery.importError').replace('{0}', message));
+	notify(t('views.gallery.importError').replace('{0}', message), 'error');
 }
 
 onMounted(() => {

@@ -459,9 +459,22 @@ pub async fn scan_directories(
     // La carpeta de miniaturas se resuelve una vez: la usan la invalidación por
     // firma (dentro del núcleo) y el relleno de hashes (al final).
     let thumbnails_dir = crate::indexer::thumbnail::get_thumbnails_dir().ok();
-    scan_paths(db, media_dirs, thumbnails_dir.as_deref(), |progress| {
+    let progress = scan_paths(db, media_dirs, thumbnails_dir.as_deref(), |progress| {
         let _ = window.emit("scan_progress", progress.clone());
-    })
+    })?;
+
+    // Los rellenos recorren la biblioteca ENTERA (sus consultas no filtran por
+    // ruta), así que van sólo en el escaneo de la biblioteca completa, no en el
+    // núcleo `scan_paths`: una importación reindexa sólo su carpeta y no debe
+    // re-decodificar ni releer el EXIF de toda la biblioteca en cada import. Las
+    // rutas nuevas ya salen con hash y GPS de `process_candidate`; el relleno es
+    // sólo para las filas viejas anteriores a esas columnas.
+    if let Some(dir) = thumbnails_dir.as_deref() {
+        backfill_missing_phash(db, dir);
+    }
+    backfill_missing_gps(db);
+
+    Ok(progress)
 }
 
 /// El núcleo del escaneo, sin dependencia de Tauri: recibe la carpeta de
@@ -528,18 +541,11 @@ pub fn scan_paths(
         }
     });
 
-    // Las imágenes que ya estaban en el índice se saltearon arriba (el
-    // `continue`), así que las anteriores a esta versión no pasaron por el
-    // cálculo del hash. Se les completa ahora, una vez, para que la detección de
-    // duplicados valga también sobre una biblioteca ya armada.
-    if let Some(dir) = thumbnails_dir {
-        backfill_missing_phash(db, dir);
-    }
-
-    // Lo mismo con la ubicación GPS: las imágenes que ya estaban en el índice no
-    // pasaron por la lectura del EXIF, así que se les lee ahora, una vez, para
-    // que el mapa valga también sobre una biblioteca ya armada.
-    backfill_missing_gps(db);
+    // Los rellenos de hash y GPS recorren la biblioteca ENTERA y NO van acá: los
+    // corre `scan_directories` (el escaneo de la biblioteca completa) después de
+    // este núcleo. Una importación llama a `scan_paths` sólo sobre su carpeta
+    // nueva y no tiene por qué re-decodificar ni releer el EXIF de toda la
+    // biblioteca; las rutas nuevas ya salen con hash y GPS de `process_candidate`.
 
     Ok(ScanProgress {
         total_found: total,

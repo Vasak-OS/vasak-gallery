@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::Hasher;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Cuántos tamaños se consultan por lote contra el índice. SQLite limita las
@@ -92,13 +92,18 @@ pub fn import_and_reindex(
     thumbnails_dir: Option<&Path>,
     on_progress: impl Fn(&crate::indexer::scanner::ScanProgress) + Sync,
 ) -> Result<ImportOutcome, String> {
-    let outcome = import_media(db, source, library_root)?;
-    crate::indexer::scanner::scan_paths(
+    let mut outcome = import_media(db, source, library_root)?;
+    let reindex = crate::indexer::scanner::scan_paths(
         db,
         std::slice::from_ref(&outcome.destination),
         thumbnails_dir,
         on_progress,
     )?;
+    // Un archivo que se copió bien pero que el reindexado no pudo indexar (por
+    // ejemplo si la carpeta de miniaturas no se puede escribir) cuenta como error
+    // de la importación: si no, se avisaría «todo salió bien» mientras esa foto no
+    // quedó en la galería.
+    outcome.errors += reindex.errors;
     Ok(outcome)
 }
 
@@ -121,8 +126,9 @@ pub fn import_into(
 
     // Instantánea de los candidatos ANTES de copiar nada: así, aunque el destino
     // caiga dentro de la biblioteca, el recorrido nunca ve los archivos que esta
-    // misma importación va creando.
-    let candidates = collect_candidates(source);
+    // misma importación va creando. `discovery_errors` cuenta lo que no se pudo ni
+    // descubrir (una subcarpeta ilegible, un archivo de media sin metadatos).
+    let (candidates, discovery_errors) = collect_candidates(source);
 
     // Conjunto de deduplicación: (tamaño, hash de contenido) de los archivos del
     // índice que miden lo mismo que algún candidato. Se le suman los hashes de lo
@@ -133,7 +139,7 @@ pub fn import_into(
         destination: destination.to_path_buf(),
         copied: 0,
         skipped: 0,
-        errors: 0,
+        errors: discovery_errors,
     };
 
     for (path, media_type, size) in &candidates {
@@ -154,10 +160,14 @@ pub fn import_into(
         }
         let file_name = path.file_name().unwrap_or_else(|| OsStr::new("archivo"));
         match copy_no_overwrite(path, &dir, file_name) {
-            Ok(_) => {
-                // Sólo se marca como visto lo que efectivamente se copió, para que
-                // un fallo de copia no haga saltear un candidato idéntico posterior.
-                seen.insert((*size, hash));
+            Ok((_, copied_size, copied_hash)) => {
+                // Se marca como visto la firma de los bytes REALMENTE copiados —no
+                // la del original leído arriba—, por si el origen cambió entre que
+                // se hasheó y que se copió: así un origen idéntico posterior se
+                // saltea sólo si en la biblioteca quedó de verdad una copia igual.
+                // Sólo se marca lo copiado, para que un fallo de copia no haga
+                // saltear un candidato idéntico posterior.
+                seen.insert((copied_size, copied_hash));
                 outcome.copied += 1;
             }
             Err(_) => outcome.errors += 1,
@@ -168,16 +178,27 @@ pub fn import_into(
 }
 
 /// Los archivos de media bajo `source` (imágenes y videos), con su tipo y su
-/// tamaño. Un archivo sin metadatos legibles se saltea en silencio: se reintenta
-/// en una importación futura, no cuenta como error de ésta.
-fn collect_candidates(source: &Path) -> Vec<(PathBuf, &'static str, i64)> {
+/// tamaño, y cuántos NO se pudieron descubrir: una subcarpeta ilegible (un error
+/// del recorrido) o un archivo de media cuyos metadatos no se leen. Esos se
+/// cuentan para que un import incompleto no reporte cero errores, en vez de
+/// omitirse en silencio. Un archivo que no es media no es un error: simplemente
+/// no se importa. No sigue enlaces simbólicos (evita bucles y dobles conteos).
+fn collect_candidates(source: &Path) -> (Vec<(PathBuf, &'static str, i64)>, usize) {
     let mut candidates = Vec::new();
-    for entry in walkdir::WalkDir::new(source)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
+    let mut errors = 0usize;
+    for entry in walkdir::WalkDir::new(source).follow_links(false) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // El recorrido no pudo entrar a algo (una subcarpeta sin permiso): se
+            // cuenta como error, no se descarta callado.
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
         let path = entry.path();
         let media_type = if is_image(path) {
             "image"
@@ -186,12 +207,18 @@ fn collect_candidates(source: &Path) -> Vec<(PathBuf, &'static str, i64)> {
         } else {
             continue;
         };
-        let Ok(meta) = path.metadata() else {
-            continue;
+        let meta = match path.metadata() {
+            Ok(meta) => meta,
+            // Un archivo de media que sí se descubrió pero cuyos metadatos no se
+            // leen cuenta como error (no se sabe su tamaño ni se puede deduplicar).
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
         };
         candidates.push((path.to_path_buf(), media_type, meta.len() as i64));
     }
-    candidates
+    (candidates, errors)
 }
 
 /// Arma el conjunto `(tamaño, hash)` de los archivos del índice que podrían ser
@@ -257,7 +284,18 @@ fn hour_bucket(capture_datetime: &str) -> String {
 /// `fs::copy` (que pisaría): si el nombre está tomado, prueba `nombre (1).ext`,
 /// `nombre (2).ext`, … hasta encontrar uno libre. Conserva la fecha de
 /// modificación del original, de la que el escaneo deriva la fecha de un video.
-fn copy_no_overwrite(src: &Path, dir: &Path, file_name: &OsStr) -> std::io::Result<PathBuf> {
+///
+/// Devuelve la ruta escrita y la firma `(tamaño, hash)` de los bytes **realmente
+/// copiados** —calculada en la misma pasada que la copia—, para que quien llama
+/// registre en la deduplicación lo que quedó en disco y no lo que leyó antes del
+/// original (que pudo cambiar entre medio). Si la copia se corta a mitad, borra
+/// el archivo parcial que `create_new` dejó: así el reindexado no recibe un medio
+/// truncado.
+fn copy_no_overwrite(
+    src: &Path,
+    dir: &Path,
+    file_name: &OsStr,
+) -> std::io::Result<(PathBuf, i64, u64)> {
     let stem = Path::new(file_name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -279,18 +317,46 @@ fn copy_no_overwrite(src: &Path, dir: &Path, file_name: &OsStr) -> std::io::Resu
             .create_new(true)
             .open(&candidate)
         {
-            Ok(mut out) => {
-                let mut input = fs::File::open(src)?;
-                std::io::copy(&mut input, &mut out)?;
-                if let Ok(modified) = src.metadata().and_then(|m| m.modified()) {
-                    let _ = out.set_modified(modified);
+            Ok(mut out) => match write_and_hash(src, &mut out) {
+                Ok((size, hash)) => {
+                    if let Ok(modified) = src.metadata().and_then(|m| m.modified()) {
+                        let _ = out.set_modified(modified);
+                    }
+                    return Ok((candidate, size, hash));
                 }
-                return Ok(candidate);
-            }
+                Err(e) => {
+                    // La copia quedó a medias: se borra el archivo parcial que
+                    // `create_new` ya creó (mejor esfuerzo), para no dejar un medio
+                    // truncado que el reindexado tomaría por bueno.
+                    drop(out);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(e);
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Copia el contenido de `src` a `out` en bloques y, en la misma pasada, lo
+/// hashea y cuenta los bytes. Devuelve `(tamaño, hash)` de lo escrito, para que
+/// la firma de deduplicación corresponda a los bytes que quedaron en el destino.
+fn write_and_hash(src: &Path, out: &mut fs::File) -> std::io::Result<(i64, u64)> {
+    let mut input = fs::File::open(src)?;
+    let mut hasher = DefaultHasher::new();
+    let mut buf = [0u8; 65536];
+    let mut total: i64 = 0;
+    loop {
+        let read = input.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        out.write_all(&buf[..read])?;
+        hasher.write(&buf[..read]);
+        total += read as i64;
+    }
+    Ok((total, hasher.finish()))
 }
 
 /// Un nombre de carpeta libre dentro de `library_root`, sellado con la fecha de

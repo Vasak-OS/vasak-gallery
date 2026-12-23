@@ -8,6 +8,7 @@ import {
 	AlertMessage,
 	EmptyState,
 	LoadingState,
+	ProgressBar,
 	SectionHeading,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
@@ -409,7 +410,9 @@ async function importMedia() {
 		});
 		source = typeof picked === 'string' ? picked : null;
 	} catch (err) {
+		// Si el selector de carpeta falla, avisar en vez de quedarse en silencio.
 		console.error('Import dialog error:', err);
+		emit('import-failed', err instanceof Error ? err.message : String(err));
 		return;
 	}
 	// Se canceló el diálogo: no se importa nada y no se toca el estado.
@@ -462,9 +465,15 @@ async function importMedia() {
 		);
 		await invoke('import_media', { source });
 	} catch (err) {
+		// El comando rechazó antes de arrancar (p. ej. no se pudo resolver la
+		// carpeta de la biblioteca): avisar, soltar los listeners que se hubieran
+		// registrado y limpiar el estado.
 		console.error('Import error:', err);
+		emit('import-failed', err instanceof Error ? err.message : String(err));
 		isScanning.value = false;
 		isImporting.value = false;
+		scanProgress.value = null;
+		clearScanListeners();
 	}
 }
 
@@ -488,6 +497,15 @@ const scanningMessage = computed(() => {
 const itemCountLabel = computed(() =>
 	t('components.imageGrid.itemCount').replace('{0}', String(images.value.length))
 );
+
+// El porcentaje para la banda de avance cuando ya hay fotos a la vista. `null`
+// —indeterminado— mientras no llegó el primer `scan_progress` (el back avisa
+// cada 10 archivos): la barra se muestra en movimiento sin un número falso.
+const scanPercent = computed(() => {
+	const progress = scanProgress.value;
+	if (!progress || progress.total === 0) return null;
+	return Math.round((progress.processed / progress.total) * 100);
+});
 
 // ─── Actions ──────────────────────────────────────────────────────────────────
 
@@ -645,6 +663,19 @@ defineExpose({
     </EmptyState>
 
     <template v-else>
+      <!-- Avance no bloqueante: el estado de carga a pantalla completa es sólo
+           para la galería vacía; con fotos a la vista, el escaneo y la
+           importación muestran su progreso en una banda pegada arriba sin tapar
+           la grilla (si no, una importación sobre una biblioteca ya poblada no
+           daría ninguna señal). -->
+      <div
+        v-if="isScanning"
+        class="sticky top-0 z-10 p-2 @min-[40rem]:p-3"
+        data-scan-progress
+      >
+        <ProgressBar :value="scanPercent" :label="scanningMessage" show-value />
+      </div>
+
       <section
         v-for="group in groupedByMonth"
         :key="group.key"
