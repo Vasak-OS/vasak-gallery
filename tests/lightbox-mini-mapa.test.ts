@@ -131,4 +131,29 @@ describe('el mini-mapa del visor', () => {
 		expect(llamadas.mapasCreados).toBe(0);
 		expect(llamadas.teselas).toHaveLength(0);
 	});
+
+	test('al cerrar y reabrir el visor el panel vuelve cerrado y no se piden teselas solo', async () => {
+		ponerLaConfiguracion({ gallery: { embed_map: true } });
+		responderInvoke('photo_metadata', metadata);
+		const wrapper = await openViewer();
+		await openInfo(wrapper);
+		expect(llamadas.mapasCreados).toBe(1);
+		expect(llamadas.teselas).toHaveLength(1);
+
+		// El visor queda montado entre aperturas: la galería sólo cambia `isOpen`.
+		await wrapper.setProps({ isOpen: false });
+		await flushPromises();
+		reiniciarLeaflet();
+		await wrapper.setProps({ isOpen: true });
+		await flushPromises();
+
+		expect(miniMap()).toBeNull();
+		expect(llamadas.mapasCreados).toBe(0);
+		expect(llamadas.teselas).toHaveLength(0);
+
+		// Y reabrir el panel a propósito sí lo muestra.
+		await openInfo(wrapper);
+		expect(miniMap()).not.toBeNull();
+		expect(llamadas.mapasCreados).toBe(1);
+	});
 });
