@@ -166,6 +166,10 @@ function typeLabels() {
 }
 
 async function fetchSuggestions(text: string) {
+	// El token se toma al entrar, antes del corte por prefijo vacío: así toda
+	// carga nueva —y todo cierre, que también lo sube— invalida a una anterior
+	// que siga en vuelo, y una respuesta tardía no reabre la lista ya cerrada.
+	const token = ++suggestToken;
 	const prefix = text.trim();
 	if (!prefix) {
 		suggestions.value = [];
@@ -173,7 +177,6 @@ async function fetchSuggestions(text: string) {
 		activeIndex.value = -1;
 		return;
 	}
-	const token = ++suggestToken;
 	const types = typeSuggestions(prefix, typeLabels(), t('views.gallery.suggestTypeCaption'));
 	let tags: SearchSuggestion[] = [];
 	try {
@@ -195,6 +198,8 @@ async function fetchSuggestions(text: string) {
 }
 
 function closeSuggestions() {
+	// Sube el token para que una carga en vuelo no reabra la lista al resolver.
+	suggestToken++;
 	suggestOpen.value = false;
 	activeIndex.value = -1;
 }
