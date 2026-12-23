@@ -155,3 +155,64 @@ describe('MediaCard en modo selección', () => {
 	});
 });
 
+
+describe('MediaCard en el culling por teclado', () => {
+	const marks = (w: VueWrapper) => w.findAllComponents(Badge).filter((b) => b.props('variant') === 'solid');
+
+	test('sin marca no dibuja la insignia de culling', () => {
+		wrapper = mountCard();
+
+		expect(marks(wrapper)).toHaveLength(0);
+	});
+
+	test('elegida muestra la insignia de éxito con el tilde', () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, mark: 'pick' } });
+
+		const [badge] = marks(wrapper);
+		expect(marks(wrapper)).toHaveLength(1);
+		expect(badge?.props('tone')).toBe('success');
+		const icon = badge?.findComponent(ThemeIcon);
+		expect(icon?.props('name')).toBe('object-select');
+		expect(icon?.props('alt')).toBe('components.mediaCard.picked');
+	});
+
+	test('rechazada muestra la insignia de error con la cruz', () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, mark: 'reject' } });
+
+		const [badge] = marks(wrapper);
+		expect(marks(wrapper)).toHaveLength(1);
+		expect(badge?.props('tone')).toBe('error');
+		const icon = badge?.findComponent(ThemeIcon);
+		expect(icon?.props('name')).toBe('edit-delete');
+		expect(icon?.props('alt')).toBe('components.mediaCard.rejected');
+	});
+
+	test('con el foco del teclado lleva el anillo del esquema', () => {
+		wrapper = mount(MediaCard, { props: { item: anItem, focused: true } });
+
+		expect(wrapper.find('button').classes()).toContain('ring-ui-focus');
+	});
+
+	test('sin el foco no lleva anillo', () => {
+		wrapper = mountCard();
+
+		expect(wrapper.find('button').classes()).not.toContain('ring-ui-focus');
+	});
+
+	test('con puntaje muestra la estrella y el número', () => {
+		wrapper = mount(MediaCard, { props: { item: { ...anItem, rating: 4 } } });
+
+		const badge = wrapper.findAllComponents(Badge).find((b) => b.text().includes('4'));
+		expect(badge).toBeDefined();
+		expect(badge?.findComponent(ThemeIcon).props('name')).toBe('starred');
+	});
+
+	test('sin puntaje, o con puntaje 0, no muestra la estrella', () => {
+		wrapper = mountCard();
+		expect(wrapper.findAllComponents(ThemeIcon).some((i) => i.props('name') === 'starred')).toBe(false);
+		wrapper.unmount();
+
+		wrapper = mountCard({ rating: 0 });
+		expect(wrapper.findAllComponents(ThemeIcon).some((i) => i.props('name') === 'starred')).toBe(false);
+	});
+});

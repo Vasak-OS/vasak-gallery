@@ -942,6 +942,100 @@ mod tests {
     }
 
     #[test]
+    fn el_lote_manda_todas_a_la_papelera_y_las_saca_del_indice() {
+        let base: PathBuf =
+            std::env::temp_dir().join(format!("vasak-gallery-lote-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        let db = Database::in_memory().unwrap();
+        let mut rutas = Vec::new();
+        for nombre in ["a.jpg", "b.jpg"] {
+            let archivo = base.join(nombre);
+            std::fs::write(&archivo, b"x").unwrap();
+            let ruta = archivo.to_string_lossy().to_string();
+            sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
+            rutas.push(ruta);
+        }
+        sembrar(&db, "/queda.jpg", "2024-01-02 10:00:00", 0);
+
+        let reporte = delete_many_to_trash_impl(&db, &rutas);
+
+        let archivos_siguen = rutas.iter().any(|r| Path::new(r).exists());
+        let filas_siguen = rutas.iter().any(|r| db.get_by_path(r).unwrap().is_some());
+        let otra_sigue = db.get_by_path("/queda.jpg").unwrap().is_some();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(reporte.trashed, 2);
+        assert!(reporte.failed.is_empty());
+        assert!(!archivos_siguen, "algún archivo sigue en su ruta");
+        assert!(!filas_siguen, "alguna fila sigue en el índice");
+        assert!(otra_sigue, "se llevó una foto que no estaba en el lote");
+    }
+
+    #[test]
+    fn en_el_lote_una_ruta_no_indexada_va_a_los_fallos_y_no_se_toca() {
+        let base =
+            std::env::temp_dir().join(format!("vasak-gallery-lote-no-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ajeno = base.join("ajeno.txt");
+        std::fs::write(&ajeno, b"no es de la galeria").unwrap();
+        let ruta = ajeno.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+
+        let reporte = delete_many_to_trash_impl(&db, std::slice::from_ref(&ruta));
+
+        let sigue = ajeno.exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(reporte.trashed, 0);
+        assert_eq!(reporte.failed.len(), 1);
+        assert_eq!(reporte.failed[0].path, ruta);
+        assert!(!reporte.failed[0].error.is_empty());
+        assert!(sigue, "borró un archivo que no está en el índice");
+    }
+
+    #[test]
+    fn el_lote_parcial_no_corta_en_el_primer_fallo() {
+        let db = Database::in_memory().unwrap();
+        // Dos fantasmas indexados (se limpian del índice) con una ruta no indexada
+        // en el medio: si el lote cortara en el fallo, la tercera quedaría.
+        let (a, b) = ("/no/existe/lote-a.jpg", "/no/existe/lote-b.jpg");
+        sembrar(&db, a, "2024-01-01 10:00:00", 0);
+        sembrar(&db, b, "2024-01-02 10:00:00", 0);
+        let rutas = vec![a.to_string(), "/no/indexada.jpg".to_string(), b.to_string()];
+
+        let reporte = delete_many_to_trash_impl(&db, &rutas);
+
+        assert_eq!(reporte.trashed, 2);
+        assert_eq!(
+            reporte
+                .failed
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/no/indexada.jpg"]
+        );
+        assert!(db.get_by_path(a).unwrap().is_none());
+        assert!(
+            db.get_by_path(b).unwrap().is_none(),
+            "no siguió tras el fallo"
+        );
+    }
+
+    #[test]
+    fn el_lote_vacio_devuelve_el_reporte_en_cero() {
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+
+        let reporte = delete_many_to_trash_impl(&db, &[]);
+
+        assert_eq!(reporte, TrashReport::default());
+        assert_eq!(reporte.trashed, 0);
+        assert!(reporte.failed.is_empty());
+        assert_eq!(db.count().unwrap(), 1);
+    }
+
+    #[test]
     fn el_comando_del_mapa_devuelve_las_fotos_con_ubicacion_y_deja_afuera_las_otras() {
         let db = Database::in_memory().unwrap();
         db.insert_or_update_media(&item("/con.jpg", "2024-01-01 10:00:00"))
