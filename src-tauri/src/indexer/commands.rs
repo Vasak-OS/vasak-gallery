@@ -5,7 +5,7 @@ use crate::indexer::import;
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::photo_info::{read_photo_metadata, PhotoMetadata};
-use crate::indexer::scanner::{scan_directories, scan_media_directories, ScanProgress};
+use crate::indexer::scanner::{scan_media_directories, ScanProgress};
 use crate::indexer::tag_tree::{self, TagNode};
 use crate::indexer::xmp::{self, SidecarEdit};
 use once_cell::sync::Lazy;
@@ -77,12 +77,21 @@ pub fn import_media(window: tauri::Window, source: String) -> Result<(), String>
     let library_root = import::default_library_root()?;
     tauri::async_runtime::spawn(async move {
         let db = get_db();
-        match import::import_media(db, Path::new(&source), &library_root) {
+        // La carpeta de miniaturas y la emisión del avance se resuelven acá y se
+        // le pasan al núcleo testeable `import_and_reindex`, que copia y reindexa
+        // sólo lo copiado reusando el escaneo (saltea por firma lo ya indexado).
+        let thumbnails_dir = crate::indexer::thumbnail::get_thumbnails_dir().ok();
+        let result = import::import_and_reindex(
+            db,
+            Path::new(&source),
+            &library_root,
+            thumbnails_dir.as_deref(),
+            |progress| {
+                let _ = window.emit("scan_progress", progress.clone());
+            },
+        );
+        match result {
             Ok(outcome) => {
-                // Reindexa SÓLO la carpeta recién copiada, reusando el escaneo
-                // existente (que saltea por firma lo que ya estaba indexado).
-                let _ =
-                    scan_directories(db, &window, std::slice::from_ref(&outcome.destination)).await;
                 let _ = window.emit(
                     "import_completed",
                     ImportResponse {

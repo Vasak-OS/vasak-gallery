@@ -456,11 +456,29 @@ pub async fn scan_directories(
     window: &Window,
     media_dirs: &[PathBuf],
 ) -> Result<ScanProgress, String> {
-    info!("Scanning media directories: {:?}", media_dirs);
-
     // La carpeta de miniaturas se resuelve una vez: la usan la invalidación por
-    // firma (abajo) y el relleno de hashes (al final).
+    // firma (dentro del núcleo) y el relleno de hashes (al final).
     let thumbnails_dir = crate::indexer::thumbnail::get_thumbnails_dir().ok();
+    scan_paths(db, media_dirs, thumbnails_dir.as_deref(), |progress| {
+        let _ = window.emit("scan_progress", progress.clone());
+    })
+}
+
+/// El núcleo del escaneo, sin dependencia de Tauri: recibe la carpeta de
+/// miniaturas y un sumidero de progreso en vez de una `Window` —igual que
+/// `process_candidate` recibe `thumbnails_dir` para poder probarse sobre una
+/// carpeta temporal—, así todo el recorrido (reconciliación por firma,
+/// procesamiento en paralelo, relleno de hash y GPS) se prueba sin una ventana
+/// real. `on_progress` se llama con el avance cada 10 archivos y al terminar:
+/// `scan_directories` le pasa un cierre que lo emite a la interfaz, y la
+/// importación, uno que lo reenvía como su propio avance.
+pub fn scan_paths(
+    db: &Database,
+    media_dirs: &[PathBuf],
+    thumbnails_dir: Option<&Path>,
+    on_progress: impl Fn(&ScanProgress) + Sync,
+) -> Result<ScanProgress, String> {
+    info!("Scanning media directories: {:?}", media_dirs);
 
     // Collect the media files that need (re)processing first (sequential, cheap).
     // Una ruta ya vista no se saltea sin más: se compara su firma (mtime+size)
@@ -496,20 +514,17 @@ pub async fn scan_directories(
     // Generate thumbnails in parallel (CPU/IO bound). DB writes serialise on the
     // connection mutex; progress is emitted throttled to the UI.
     candidates.par_iter().for_each(|(path, media_type)| {
-        if !process_candidate(db, path, media_type, thumbnails_dir.as_deref()) {
+        if !process_candidate(db, path, media_type, thumbnails_dir) {
             errors.fetch_add(1, Ordering::Relaxed);
         }
 
         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
         if done.is_multiple_of(10) || done == total {
-            let _ = window.emit(
-                "scan_progress",
-                ScanProgress {
-                    total_found: total,
-                    processed: done,
-                    errors: errors.load(Ordering::Relaxed),
-                },
-            );
+            on_progress(&ScanProgress {
+                total_found: total,
+                processed: done,
+                errors: errors.load(Ordering::Relaxed),
+            });
         }
     });
 
@@ -517,7 +532,7 @@ pub async fn scan_directories(
     // `continue`), así que las anteriores a esta versión no pasaron por el
     // cálculo del hash. Se les completa ahora, una vez, para que la detección de
     // duplicados valga también sobre una biblioteca ya armada.
-    if let Some(dir) = &thumbnails_dir {
+    if let Some(dir) = thumbnails_dir {
         backfill_missing_phash(db, dir);
     }
 

@@ -77,6 +77,31 @@ pub fn import_media(
     import_into(db, source, &destination)
 }
 
+/// Importa y, acto seguido, reindexa SÓLO la carpeta recién copiada reusando el
+/// núcleo del escaneo (`scanner::scan_paths`), que saltea por firma lo que ya
+/// estaba indexado. Es lo que corre el comando: se parametriza `thumbnails_dir`
+/// y el sumidero de progreso —en vez de resolver la cache y emitir a una
+/// `Window` acá adentro— para poder probar la importación entera (copia +
+/// reindexado) sobre carpetas temporales, sin una ventana real. Devuelve el
+/// recuento de la copia; el reindexado sólo actualiza el índice. Un fallo del
+/// reindexado no revierte lo ya copiado: se propaga para avisarlo.
+pub fn import_and_reindex(
+    db: &Database,
+    source: &Path,
+    library_root: &Path,
+    thumbnails_dir: Option<&Path>,
+    on_progress: impl Fn(&crate::indexer::scanner::ScanProgress) + Sync,
+) -> Result<ImportOutcome, String> {
+    let outcome = import_media(db, source, library_root)?;
+    crate::indexer::scanner::scan_paths(
+        db,
+        std::slice::from_ref(&outcome.destination),
+        thumbnails_dir,
+        on_progress,
+    )?;
+    Ok(outcome)
+}
+
 /// El núcleo de la importación, con el destino ya decidido (para poder probarlo
 /// sobre carpetas temporales deterministas). Recorre `source`, saltea lo ya
 /// indexado por contenido, agrupa por hora de captura y copia a `destination`
