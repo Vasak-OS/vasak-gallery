@@ -293,13 +293,16 @@ const description = ref('');
  */
 let descriptionQueue: Promise<unknown> = Promise.resolve();
 /**
- * El último valor de descripción **pedido a guardar** para la foto actual, ya
- * normalizado. Se compara contra él —no contra el prop, que llega atrasado— para
- * no re-guardar lo mismo y para que una restauración al valor viejo, hecha antes
- * de que vuelva un guardado anterior, igual se guarde. Al cambiar de foto se
- * resincroniza en `syncMetadata`.
+ * El último valor de descripción **pedido a guardar**, ya normalizado, **por
+ * foto** (clave `photoKey`). Se compara contra él —no contra el prop, que llega
+ * atrasado— para no re-guardar lo mismo y para que una restauración al valor
+ * viejo, hecha antes de que vuelva un guardado anterior, igual se guarde. Es por
+ * foto y no un único valor: si no, navegar a otra foto y volver con un guardado
+ * de la primera todavía en vuelo reseteaba la comparación desde el prop atrasado,
+ * y ese guardado pendiente podía pisar una restauración posterior. Sin entrada
+ * para una foto, lo confirmado es el prop ([`confirmedDescription`]).
  */
-let lastRequestedDescription: string | null = null;
+const requestedDescriptions = new Map<string, string | null>();
 
 /**
  * Sincroniza el estado local con `currentItem`. Con la misma foto y guardados
@@ -312,11 +315,17 @@ function syncMetadata(keepPendingTags = false) {
 	rating.value = props.currentItem?.rating ?? null;
 	// El borrador de la descripción se descarta sólo al cambiar de foto (cuando
 	// `keepPendingTags` es `false`): con la misma foto, lo que llega es el eco de
-	// un guardado y pisarlo borraría lo que se está escribiendo. El «último pedido»
-	// se resincroniza con la nota de la foto nueva.
+	// un guardado y pisarlo borraría lo que se está escribiendo.
 	if (!keepPendingTags) {
-		description.value = props.currentItem?.description ?? '';
-		lastRequestedDescription = normalizeDescription(props.currentItem?.description ?? null);
+		// Al cambiar de foto el borrador muestra el último valor pedido para ESA
+		// foto si hay uno en vuelo (volver a ella no lo pierde), y si no, su nota
+		// confirmada. No se resetea nada global: la comparación es por foto.
+		const item = props.currentItem;
+		const key = item ? photoKey(item) : null;
+		description.value =
+			key && requestedDescriptions.has(key)
+				? (requestedDescriptions.get(key) ?? '')
+				: (item?.description ?? '');
 	}
 	if (keepPendingTags && pendingFor(props.currentItem) > 0) return;
 	tags.value = [...(props.currentItem?.tags ?? [])];
@@ -421,43 +430,59 @@ async function submitTag() {
 	if (next.length !== tags.value.length) await updateTags(next);
 }
 
+/** La nota confirmada de una foto (la del padre si está, si no la del ítem), normalizada. */
+function confirmedDescription(item: MediaItem) {
+	return normalizeDescription(
+		props.items.find((i) => i.id === item.id)?.description ?? item.description ?? null
+	);
+}
+
+/** El último valor pedido para una foto si hay uno en vuelo; si no, su nota confirmada. */
+function requestedDescriptionFor(item: MediaItem) {
+	const key = photoKey(item);
+	return requestedDescriptions.has(key)
+		? (requestedDescriptions.get(key) ?? null)
+		: confirmedDescription(item);
+}
+
 /**
  * Guarda la descripción al salir del campo. Normaliza antes de comparar, así un
  * blur sin cambios reales —o que sólo agregó o sacó espacios— no escribe el
- * sidecar de nuevo. La comparación es contra el **último valor pedido** (no contra
- * el prop, que llega atrasado): si se escribe «nueva», sale el guardado, y antes de
- * que vuelva se restaura «vieja» y se vuelve a salir, ese segundo blur igual guarda
- * «vieja» en vez de saltearlo. Los guardados se encadenan para que lleguen en orden.
+ * sidecar de nuevo. La comparación es contra el **último valor pedido de esa foto**
+ * (no contra el prop, que llega atrasado): si se escribe «nueva», sale el guardado,
+ * y antes de que vuelva —incluso tras navegar a otra foto y volver— se restaura
+ * «vieja» y se vuelve a salir, ese segundo blur igual guarda «vieja» en vez de
+ * saltearlo. Los guardados se encadenan para que lleguen en orden.
  *
- * El eco de un guardado sólo se pinta si no lo superó una edición más nueva, y sólo
- * si se sigue en la misma foto; si no, el estado local no se toca (la grilla igual
- * se actualiza por id). Una nota vacía limpia el campo (`null`).
+ * El eco de un guardado sólo se pinta si no lo superó una edición más nueva de esa
+ * foto, y en el campo sólo si se sigue en ella; si no, el estado local no se toca
+ * (la grilla igual se actualiza por id). Una nota vacía limpia el campo (`null`).
  */
 async function commitDescription() {
 	const target = props.currentItem;
 	if (!target) return;
+	const key = photoKey(target);
 	const next = normalizeDescription(description.value);
-	if (next === lastRequestedDescription) return;
-	lastRequestedDescription = next;
+	if (next === requestedDescriptionFor(target)) return;
+	requestedDescriptions.set(key, next);
 	const request = descriptionQueue.then(() => saveDescription(target.original_path, next));
 	descriptionQueue = request.catch(() => undefined);
 	const saved = await request;
-	// ¿Otra edición más nueva reemplazó a ésta mientras se guardaba?
-	const superseded = lastRequestedDescription !== next;
+	// ¿Otra edición más nueva de ESTA foto reemplazó a la que se estaba guardando?
+	const superseded = requestedDescriptions.get(key) !== next;
 	if (saved === undefined) {
-		// Falló y nada más nuevo lo reemplazó: se vuelve a la nota confirmada.
-		if (isSamePhoto(props.currentItem, target) && !superseded) {
-			const confirmed = normalizeDescription(
-				props.items.find((i) => i.id === target.id)?.description ?? target.description ?? null
-			);
-			lastRequestedDescription = confirmed;
-			description.value = confirmed ?? '';
+		// Falló y nada más nuevo lo reemplazó: se vuelve a la nota confirmada (en la
+		// comparación siempre, y en el campo sólo si se sigue en esa foto).
+		if (!superseded) {
+			const confirmed = confirmedDescription(target);
+			requestedDescriptions.set(key, confirmed);
+			if (isSamePhoto(props.currentItem, target)) description.value = confirmed ?? '';
 		}
 		return;
 	}
-	if (isSamePhoto(props.currentItem, target) && !superseded) {
-		lastRequestedDescription = saved;
-		description.value = saved ?? '';
+	if (!superseded) {
+		requestedDescriptions.set(key, saved);
+		if (isSamePhoto(props.currentItem, target)) description.value = saved ?? '';
 	}
 	emitUpdated(target, { description: saved });
 }
