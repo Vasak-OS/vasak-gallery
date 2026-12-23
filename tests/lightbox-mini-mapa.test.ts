@@ -4,45 +4,13 @@
  * foto no sale a la red—; el enlace «ver en el mapa» de #86 sigue siempre.
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { ActionButton } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { nextTick } from 'vue';
 import type { MediaItem } from '@/types/gallery';
 import { olvidarTodo, ponerLaConfiguracion, responderInvoke } from './dobles';
-
-const llamadas = {
-	mapasCreados: 0,
-	mapasQuitados: 0,
-	pines: [] as [number, number][],
-	teselas: 0,
-};
-
-const fakeMap = {
-	setView() {
-		return this;
-	},
-	remove() {
-		llamadas.mapasQuitados++;
-	},
-};
-
-mock.module('leaflet', () => ({
-	default: {
-		map: () => {
-			llamadas.mapasCreados++;
-			return fakeMap;
-		},
-		tileLayer: () => {
-			llamadas.teselas++;
-			return { addTo: () => ({}) };
-		},
-		circleMarker: (latlng: [number, number]) => {
-			llamadas.pines.push(latlng);
-			return { addTo: () => ({}) };
-		},
-	},
-}));
+import { llamadas, reiniciarLeaflet } from './leaflet-doble';
 
 const { default: Lightbox } = await import('@/components/Lightbox.vue');
 
@@ -72,12 +40,7 @@ const metadata = {
 
 const mounted = new Set<VueWrapper>();
 
-beforeEach(() => {
-	llamadas.mapasCreados = 0;
-	llamadas.mapasQuitados = 0;
-	llamadas.pines.length = 0;
-	llamadas.teselas = 0;
-});
+beforeEach(reiniciarLeaflet);
 
 afterEach(() => {
 	for (const wrapper of mounted) wrapper.unmount();
@@ -120,7 +83,7 @@ describe('el mini-mapa del visor', () => {
 		expect(document.body.textContent).toContain('34.6037°');
 		expect(miniMap()).toBeNull();
 		expect(llamadas.mapasCreados).toBe(0);
-		expect(llamadas.teselas).toBe(0);
+		expect(llamadas.teselas).toHaveLength(0);
 		expect(hasExternalLink(wrapper)).toBe(true);
 	});
 
@@ -143,7 +106,7 @@ describe('el mini-mapa del visor', () => {
 
 		expect(miniMap()).not.toBeNull();
 		expect(llamadas.mapasCreados).toBe(1);
-		expect(llamadas.pines).toEqual([[-34.6037, -58.3816]]);
+		expect(llamadas.pines.map((p) => p.latlng)).toEqual([[-34.6037, -58.3816]]);
 		// El enlace externo de #86 convive con el mapa.
 		expect(hasExternalLink(wrapper)).toBe(true);
 	});
@@ -166,6 +129,6 @@ describe('el mini-mapa del visor', () => {
 
 		expect(miniMap()).toBeNull();
 		expect(llamadas.mapasCreados).toBe(0);
-		expect(llamadas.teselas).toBe(0);
+		expect(llamadas.teselas).toHaveLength(0);
 	});
 });
