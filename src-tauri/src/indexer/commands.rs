@@ -65,6 +65,29 @@ pub fn list_folders() -> Result<Vec<String>, String> {
         .map_err(|e| format!("Database error: {}", e))
 }
 
+/// Las sugerencias de etiquetas para el autocompletado del campo de búsqueda:
+/// las etiquetas del índice que mejor coinciden con `prefix`, a lo sumo `limit`
+/// (8 si no se pide). Es sólo lectura del índice: no toca el disco ni los
+/// sidecars.
+///
+/// Corre en un hilo aparte: se pide en cada tecla y `tag_counts` recorre el JSON
+/// de todas las filas con etiquetas con el mutex de la conexión tomado, así que
+/// en el hilo principal clavaría la interfaz al escribir (como los otros
+/// recorridos pesados de este archivo).
+#[tauri::command]
+pub async fn search_suggestions(
+    prefix: String,
+    limit: Option<usize>,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_db()
+            .tag_suggestions(&prefix, limit.unwrap_or(8))
+            .map_err(|e| format!("Database error: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Error en la búsqueda de sugerencias: {e}"))?
+}
+
 /// Escribe el sidecar y actualiza la cache como una unidad, para que nunca
 /// queden desincronizados. El orden es: el sidecar (la fuente de verdad, que
 /// viaja con la foto) primero y la cache después. Si falla el sidecar, la cache

@@ -59,13 +59,12 @@ pub struct MediaFilter {
     pub tags: Option<String>,
 }
 
-/// El nombre del archivo y la carpeta salen del `original_path` en SQL, sin
-/// tocar el esquema. `rtrim(p, replace(p, '/', ''))` recorta del final todo lo
-/// que no es una barra: lo que queda es el directorio con su barra final (la
-/// carpeta), y lo que se sacó es el nombre del archivo.
+/// La carpeta de origen sale del `original_path` en SQL, sin tocar el esquema.
+/// `rtrim(p, replace(p, '/', ''))` recorta del final todo lo que no es una
+/// barra: lo que queda es el directorio con su barra final (la carpeta). El
+/// nombre del archivo, en cambio, lo mira la búsqueda unificada en Rust
+/// ([`basename`]), junto con la descripción y las etiquetas.
 const SQL_DIR: &str = "rtrim(original_path, replace(original_path, '/', ''))";
-const SQL_BASENAME: &str =
-    "replace(original_path, rtrim(original_path, replace(original_path, '/', '')), '')";
 
 /// Serializa los tags a JSON para guardarlos en la columna `tags`. Una lista
 /// vacía se guarda como `NULL` (no como `[]`): así, en el `COALESCE` del upsert,
@@ -105,6 +104,100 @@ fn escape_like(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+/// El nombre del archivo: el último tramo de la ruta, lo que va tras la última
+/// barra. `"/fotos/viaje/a.jpg"` → `"a.jpg"`; una ruta sin barra es su propio
+/// nombre. Equivale al viejo `SQL_BASENAME`, ahora en Rust para que la búsqueda
+/// unificada compare el nombre con las mismas reglas que la descripción y las
+/// etiquetas.
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// La búsqueda unificada de texto: el ítem entra si la aguja —ya en minúsculas—
+/// aparece en el nombre del archivo, en la descripción o en alguna de sus
+/// etiquetas. La comparación es por subcadena sobre el texto en minúsculas
+/// Unicode (`to_lowercase`, la misma regla que `ulower` da en SQL), y toma
+/// `%`/`_` como caracteres normales, no como comodines.
+///
+/// Cada etiqueta se compara tal cual **y** en su forma canónica
+/// ([`normalize_tag_path`]): el autocompletado ofrece la grafía canónica
+/// (`"viaje|japón"`) que da [`Database::tag_counts`], y una foto con la grafía
+/// vieja que el escaneo importa (`"viaje | japón"`, con espacios) sólo coincide
+/// con esa aguja al normalizarla. La comparación cruda se conserva para que el
+/// texto libre siga encontrando («japón» sigue cayendo dentro de `"viaje | japón"`).
+fn media_matches_text(item: &MediaItem, needle: &str) -> bool {
+    if basename(&item.original_path)
+        .to_lowercase()
+        .contains(needle)
+    {
+        return true;
+    }
+    if item
+        .description
+        .as_deref()
+        .is_some_and(|desc| desc.to_lowercase().contains(needle))
+    {
+        return true;
+    }
+    item.tags.iter().any(|tag| {
+        tag.to_lowercase().contains(needle)
+            || crate::indexer::tag_tree::normalize_tag_path(tag)
+                .is_some_and(|canonical| canonical.to_lowercase().contains(needle))
+    })
+}
+
+/// Ordena y recorta las etiquetas candidatas para el autocompletado del campo de
+/// búsqueda. Recibe los conteos (etiqueta canónica → en cuántas imágenes
+/// aparece, tal como los da [`Database::tag_counts`]), el prefijo escrito y el
+/// tope de resultados; devuelve las etiquetas que coinciden, de la más relevante
+/// a la menos.
+///
+/// El prefijo se compara en minúsculas Unicode (`to_lowercase`). En blanco
+/// ofrece las más usadas, sin filtrar. El orden combina qué tan bien coincide
+/// con qué tan usada está:
+///
+/// 1. La **hoja** empieza con el prefijo (`tok` → `…|tokio`): es lo que la gente
+///    nombra, así que va primero.
+/// 2. Algún **tramo** empieza con el prefijo (`jap` → `viaje|japón|…`).
+/// 3. El prefijo aparece en cualquier lugar de la ruta.
+///
+/// Dentro de cada nivel, primero la más usada; a igualdad, alfabético, para que
+/// el resultado sea estable entre llamadas.
+fn rank_tag_suggestions(counts: &[(String, usize)], prefix: &str, limit: usize) -> Vec<String> {
+    use crate::indexer::tag_tree::{tag_leaf, tag_segments};
+    let needle = prefix.trim().to_lowercase();
+
+    let rank_of = |path: &str| -> Option<u8> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        let lower = path.to_lowercase();
+        if tag_leaf(&lower).starts_with(&needle) {
+            Some(0)
+        } else if tag_segments(&lower).iter().any(|s| s.starts_with(&needle)) {
+            Some(1)
+        } else if lower.contains(&needle) {
+            Some(2)
+        } else {
+            None
+        }
+    };
+
+    let mut scored: Vec<(u8, usize, &str)> = counts
+        .iter()
+        .filter_map(|(path, count)| rank_of(path).map(|rank| (rank, *count, path.as_str())))
+        .collect();
+
+    // Rango asc, luego conteo desc, luego alfabético asc.
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, path)| path.to_string())
+        .collect()
 }
 
 /// Las columnas, en el orden que esperan `row_to_item` y todas las consultas.
@@ -860,18 +953,11 @@ impl Database {
         // Todos los parámetros son texto; se ligan en orden a los `?` anónimos.
         let mut args: Vec<String> = Vec::new();
 
-        if let Some(name) = non_empty(&filter.query) {
-            // La búsqueda unificada mira el nombre del archivo **y** la
-            // descripción: una foto entra si el texto aparece en cualquiera de los
-            // dos. `description` puede ser `NULL`; `COALESCE` la trata como vacía.
-            sql.push_str(&format!(
-                " AND (ulower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'\
-                 OR ulower(COALESCE(description, '')) LIKE '%' || ? || '%' ESCAPE '\\')"
-            ));
-            let needle = escape_like(&name.to_lowercase());
-            args.push(needle.clone());
-            args.push(needle);
-        }
+        // Los filtros estructurados —carpeta, tipo, rango de fechas— viven en SQL
+        // porque son columnas que la consulta puede comparar directo. El texto
+        // libre y la etiqueta se resuelven en Rust, más abajo: la búsqueda
+        // unificada mira también las etiquetas, que viven como JSON en la columna
+        // `tags` y no entran en el `WHERE`.
         if let Some(folder) = non_empty(&filter.folder) {
             sql.push_str(&format!(
                 " AND ulower({SQL_DIR}) LIKE '%' || ? || '%' ESCAPE '\\'"
@@ -899,6 +985,16 @@ impl Database {
         let mut items = stmt
             .query_map(params_from_iter(args.iter()), row_to_item)?
             .collect::<Result<Vec<_>, _>>()?;
+
+        // Búsqueda unificada de texto: el ítem entra si la aguja aparece en el
+        // nombre del archivo, en la descripción o en alguna de sus etiquetas. Se
+        // resuelve en Rust —y no en SQL— para mirar los tres orígenes con la misma
+        // regla, incluidas las etiquetas, que son JSON en la columna `tags`. Una
+        // aguja en blanco no filtra, igual que los demás campos.
+        if let Some(needle) = non_empty(&filter.query) {
+            let needle = needle.to_lowercase();
+            items.retain(|item| media_matches_text(item, &needle));
+        }
 
         // El filtro por etiqueta es inclusivo de descendientes y se resuelve
         // acá: las etiquetas son JSON en la columna `tags`, así que no entran en
@@ -946,6 +1042,16 @@ impl Database {
             }
         }
         Ok(counts.into_iter().collect())
+    }
+
+    /// Las etiquetas que el autocompletado del campo de búsqueda ofrece para un
+    /// prefijo, de la más relevante a la menos y a lo sumo `limit`. Se arma sobre
+    /// [`Self::tag_counts`] —así una etiqueta más usada pesa más— y el orden lo
+    /// decide [`rank_tag_suggestions`]. Con el prefijo en blanco devuelve las más
+    /// usadas.
+    pub fn tag_suggestions(&self, prefix: &str, limit: usize) -> SqliteResult<Vec<String>> {
+        let counts = self.tag_counts()?;
+        Ok(rank_tag_suggestions(&counts, prefix, limit))
     }
 
     /// Las carpetas de origen distintas del índice (el directorio de cada
@@ -3583,5 +3689,231 @@ mod tests {
             .unwrap();
         let json = serde_json::to_value(db.get_by_path("/a.jpg").unwrap().unwrap()).unwrap();
         assert_eq!(json["description"], "json");
+    }
+
+    // --- Búsqueda unificada con autocompletado (#85) --------------------------
+
+    fn con_tags(path: &str, nota: Option<&str>, tags: &[&str]) -> MediaItem {
+        let mut it = con_nota(path, nota);
+        it.tags = tags.iter().map(|t| t.to_string()).collect();
+        it
+    }
+
+    fn base_unificada() -> Database {
+        let db = Database::in_memory().unwrap();
+        for it in [
+            con_tags("/f/IMG_001.jpg", None, &["viaje|japón|tokio"]),
+            con_tags("/f/IMG_002.jpg", Some("atardecer en el mar"), &[]),
+            con_tags("/f/IMG_003.jpg", None, &["familia"]),
+            con_tags("/f/descuento_50%.jpg", None, &[]),
+            con_tags("/f/oferta.jpg", None, &[]),
+            con_tags("/f/foto_a.jpg", None, &[]),
+            con_tags("/f/fotoXa.jpg", None, &[]),
+        ] {
+            db.insert_or_update_media(&it).unwrap();
+        }
+        db
+    }
+
+    fn buscar_orden(db: &Database, texto: &str) -> Vec<String> {
+        let mut r = buscar(db, texto);
+        r.sort();
+        r
+    }
+
+    #[test]
+    fn una_foto_entra_en_la_busqueda_solo_por_su_etiqueta() {
+        let r = buscar(&base_unificada(), "tokio");
+        assert_eq!(r, ["IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_encuentra_un_tramo_intermedio_de_la_etiqueta_jerarquica() {
+        let r = buscar(&base_unificada(), "japón");
+        assert_eq!(r, ["IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn la_etiqueta_no_distingue_mayusculas() {
+        let r = buscar(&base_unificada(), "FAMILIA");
+        assert_eq!(r, ["IMG_003.jpg"]);
+    }
+
+    #[test]
+    fn el_nombre_del_archivo_sigue_encontrando() {
+        let r = buscar(&base_unificada(), "oferta");
+        assert_eq!(r, ["oferta.jpg"]);
+    }
+
+    #[test]
+    fn la_descripcion_sigue_encontrando() {
+        let r = buscar(&base_unificada(), "atardecer");
+        assert_eq!(r, ["IMG_002.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_une_nombre_descripcion_y_etiqueta_en_un_solo_texto() {
+        // "img_00" está en tres nombres; "mar" sólo en una nota; "tokio" sólo en una etiqueta.
+        let db = base_unificada();
+        assert_eq!(
+            buscar_orden(&db, "img_00"),
+            ["IMG_001.jpg", "IMG_002.jpg", "IMG_003.jpg"]
+        );
+        assert_eq!(buscar(&db, "mar"), ["IMG_002.jpg"]);
+        assert_eq!(buscar(&db, "tokio"), ["IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn el_porcentaje_se_busca_como_caracter_literal_y_no_como_comodin() {
+        let r = buscar(&base_unificada(), "%");
+        assert_eq!(r, ["descuento_50%.jpg"]);
+    }
+
+    #[test]
+    fn el_guion_bajo_se_busca_como_caracter_literal_y_no_como_comodin() {
+        // `_` como comodín de SQL traería también `fotoXa.jpg`.
+        let r = buscar(&base_unificada(), "foto_a");
+        assert_eq!(r, ["foto_a.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_no_mira_la_carpeta_aunque_la_etiqueta_si() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/playa/a.jpg", None, &[]))
+            .unwrap();
+        db.insert_or_update_media(&con_tags("/otra/b.jpg", None, &["playa"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "playa"), ["b.jpg"]);
+    }
+
+    #[test]
+    fn el_texto_se_combina_con_los_filtros_estructurados() {
+        let db = Database::in_memory().unwrap();
+        let mut foto = con_tags("/f/a.jpg", None, &["mar"]);
+        foto.media_type = "image".into();
+        let mut video = con_tags("/f/b.mp4", None, &["mar"]);
+        video.media_type = "video".into();
+        db.insert_or_update_media(&foto).unwrap();
+        db.insert_or_update_media(&video).unwrap();
+
+        let r = nombres(
+            &db,
+            MediaFilter {
+                query: s("mar"),
+                media_type: s("video"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r, ["b.mp4"]);
+    }
+
+    #[test]
+    fn el_texto_se_combina_con_el_filtro_jerarquico_de_etiqueta() {
+        let db = base_unificada();
+        let r = nombres(
+            &db,
+            MediaFilter {
+                query: s("img"),
+                tags: s("viaje"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r, ["IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn la_etiqueta_de_grafia_vieja_se_encuentra_con_la_grafia_canonica() {
+        // El escaneo importa `"viaje | japón"` tal cual; el autocompletado ofrece
+        // `"viaje|japón"`, y elegirla tiene que traer la foto.
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/f/a.jpg", None, &["viaje | japón"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "viaje|japón"), ["a.jpg"]);
+    }
+
+    #[test]
+    fn la_etiqueta_de_grafia_vieja_sigue_encontrandose_con_texto_libre() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/f/a.jpg", None, &["viaje | japón"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "japón"), ["a.jpg"]);
+        assert_eq!(buscar(&db, "viaje | japón"), ["a.jpg"]);
+    }
+
+    #[test]
+    fn la_grafia_canonica_no_trae_fotos_de_otra_etiqueta() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/f/a.jpg", None, &["viaje | japón"]))
+            .unwrap();
+        db.insert_or_update_media(&con_tags("/f/b.jpg", None, &["viaje|china"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "viaje|japón"), ["a.jpg"]);
+    }
+
+    fn conteos(pares: &[(&str, usize)]) -> Vec<(String, usize)> {
+        pares.iter().map(|(t, n)| (t.to_string(), *n)).collect()
+    }
+
+    #[test]
+    fn las_sugerencias_ponen_la_hoja_antes_que_el_tramo_y_el_tramo_antes_que_el_resto() {
+        // Prefijo "jap": hoja "japonesa" (0), tramo "japón" (1), sólo contenido "anajap" (2).
+        // El conteo va al revés a propósito: el rango pesa más que el uso.
+        let c = conteos(&[
+            ("zz|anajap", 90),
+            ("viaje|japón|tokio", 50),
+            ("comida|japonesa", 1),
+        ]);
+        assert_eq!(
+            rank_tag_suggestions(&c, "jap", 10),
+            ["comida|japonesa", "viaje|japón|tokio", "zz|anajap"]
+        );
+    }
+
+    #[test]
+    fn las_sugerencias_del_mismo_rango_van_por_uso_y_luego_alfabeticas() {
+        let c = conteos(&[("beta", 2), ("axiom", 2), ("alfa", 2), ("azul", 9)]);
+        // "beta" sólo contiene la «a» (rango 2): va último pese a empatar en uso.
+        assert_eq!(
+            rank_tag_suggestions(&c, "a", 10),
+            ["azul", "alfa", "axiom", "beta"]
+        );
+    }
+
+    #[test]
+    fn las_sugerencias_con_prefijo_en_blanco_son_las_mas_usadas() {
+        let c = conteos(&[("rara", 1), ("comun", 30), ("media", 5)]);
+        assert_eq!(
+            rank_tag_suggestions(&c, "   ", 10),
+            ["comun", "media", "rara"]
+        );
+    }
+
+    #[test]
+    fn las_sugerencias_respetan_el_limite() {
+        let c = conteos(&[("a1", 4), ("a2", 3), ("a3", 2), ("a4", 1)]);
+        assert_eq!(rank_tag_suggestions(&c, "a", 2), ["a1", "a2"]);
+        assert!(rank_tag_suggestions(&c, "a", 0).is_empty());
+    }
+
+    #[test]
+    fn las_sugerencias_no_distinguen_mayusculas_y_descartan_lo_que_no_coincide() {
+        let c = conteos(&[("Familia", 3), ("viaje", 9)]);
+        assert_eq!(rank_tag_suggestions(&c, "FAM", 10), ["Familia"]);
+        assert!(rank_tag_suggestions(&c, "zzz", 10).is_empty());
+    }
+
+    #[test]
+    fn las_sugerencias_de_la_base_pesan_por_cantidad_de_fotos() {
+        let db = Database::in_memory().unwrap();
+        for (path, tags) in [
+            ("/a.jpg", &["tren"][..]),
+            ("/b.jpg", &["trabajo"][..]),
+            ("/c.jpg", &["trabajo"][..]),
+        ] {
+            db.insert_or_update_media(&con_tags(path, None, tags))
+                .unwrap();
+        }
+        assert_eq!(db.tag_suggestions("tr", 10).unwrap(), ["trabajo", "tren"]);
+        assert_eq!(db.tag_suggestions("", 1).unwrap(), ["trabajo"]);
     }
 }
