@@ -202,6 +202,33 @@ describe('la grilla con teclado: estrellas', () => {
 		]);
 	});
 
+	test('puntuar avisa al padre con la foto y el puntaje nuevo (metadata-updated)', async () => {
+		const wrapper = await mountGrid();
+
+		await press(2, '4');
+
+		const eventos = wrapper.emitted('metadata-updated') ?? [];
+		expect(eventos).toHaveLength(1);
+		expect(eventos[0]?.[0]).toMatchObject({ id: 2, rating: 4 });
+	});
+
+	test('quitar el puntaje con 0 también avisa, con rating null', async () => {
+		const wrapper = await mountGrid([photo(1, { rating: 4 })]);
+
+		await press(1, '0');
+
+		expect(wrapper.emitted('metadata-updated')?.[0]?.[0]).toMatchObject({ id: 1, rating: null });
+	});
+
+	test('si el guardado falla no avisa al padre', async () => {
+		const wrapper = await mountGrid();
+		responderInvoke('set_rating', new Error('sin permiso'));
+
+		await press(1, '4');
+
+		expect(wrapper.emitted('metadata-updated')).toBeUndefined();
+	});
+
 	test('el 0 quita el puntaje (rating null)', async () => {
 		const wrapper = await mountGrid([photo(1, { rating: 4 })]);
 

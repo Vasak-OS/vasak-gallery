@@ -7,6 +7,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { ActionButton, PageHeader } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import ImageGrid from '@/components/ImageGrid.vue';
+import Lightbox from '@/components/Lightbox.vue';
 import { useCulling } from '@/composables/useCulling';
 import { useNotification } from '@/composables/useNotification';
 import type { MediaItem } from '@/types/gallery';
@@ -214,5 +216,23 @@ describe('vaciar las rechazadas', () => {
 		expect(argumentosDe('search_media').length).toBe(antes);
 		expect(useCulling().markOf(1)).toBe('reject');
 		expect(dialog()).toBeNull();
+	});
+});
+
+describe('puntuar desde la grilla con el visor abierto', () => {
+	test('el visor se entera: su foto actual toma el puntaje nuevo', async () => {
+		const { view } = await mountView([photo(1), photo(2)]);
+		wrapper = view;
+		view.findComponent(ImageGrid).vm.$emit('image-clicked', { item: photo(2), items: [photo(1), photo(2)] });
+		await flushPromises();
+		expect(view.findComponent(Lightbox).props('currentItem')).toMatchObject({ id: 2 });
+
+		// La grilla avisa que puntuó la foto 2 (lo que emite al apretar un dígito).
+		view.findComponent(ImageGrid).vm.$emit('metadata-updated', { ...photo(2), rating: 4 });
+		await flushPromises();
+
+		expect(view.findComponent(Lightbox).props('currentItem')).toMatchObject({ id: 2, rating: 4 });
+		const items = view.findComponent(Lightbox).props('items') as MediaItem[];
+		expect(items.find((i) => i.id === 2)?.rating).toBe(4);
 	});
 });

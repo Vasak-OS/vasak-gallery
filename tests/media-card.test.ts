@@ -44,6 +44,17 @@ describe('MediaCard', () => {
 		expect(wrapper.find('button').attributes('data-media-id')).toBe('7');
 	});
 
+	test('sin la prop focused conserva el anillo de foco nativo del teclado', () => {
+		// La tarjeta es un <button>: al llegar con Tab debe verse el foco aunque la
+		// grilla no le haya pasado `focused`.
+		wrapper = mountCard();
+
+		const classes = wrapper.find('button').classes();
+		expect(classes).toContain('focus-visible:ring-2');
+		expect(classes).toContain('focus-visible:ring-ui-focus');
+		expect(classes).not.toContain('ring-ui-focus');
+	});
+
 	test('y el clic llega con el elemento', async () => {
 		wrapper = mountCard();
 

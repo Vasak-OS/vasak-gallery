@@ -132,6 +132,43 @@ describe('las marcas en el visor', () => {
 	});
 });
 
+describe('el visor ignora las teclas de culling con modificador', () => {
+	async function pressWith(key: string, init: KeyboardEventInit) {
+		const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+		document.body.dispatchEvent(event);
+		await flushPromises();
+		return event;
+	}
+
+	test('Ctrl+X no rechaza la foto (es un atajo del sistema)', async () => {
+		await openViewer(makeItem(1));
+
+		const event = await pressWith('x', { ctrlKey: true });
+
+		expect(useCulling().markOf(1)).toBeUndefined();
+		expect(event.defaultPrevented).toBe(false);
+	});
+
+	test('Ctrl+3 no puntúa', async () => {
+		await openViewer(makeItem(1));
+
+		await pressWith('3', { ctrlKey: true });
+
+		expect(argumentosDe('set_rating')).toHaveLength(0);
+	});
+
+	test('Meta y Alt tampoco marcan ni puntúan', async () => {
+		await openViewer(makeItem(1));
+
+		await pressWith('p', { metaKey: true });
+		await pressWith('x', { altKey: true });
+		await pressWith('5', { metaKey: true });
+
+		expect(useCulling().markOf(1)).toBeUndefined();
+		expect(argumentosDe('set_rating')).toHaveLength(0);
+	});
+});
+
 describe('las estrellas con teclado en el visor', () => {
 	test('un dígito guarda ese puntaje por set_rating', async () => {
 		const wrapper = await openViewer(makeItem(1));

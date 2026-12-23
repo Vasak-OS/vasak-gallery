@@ -804,7 +804,47 @@ pub fn clear_cache() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// `XDG_DATA_HOME` es una variable global del proceso y los tests corren en
+    /// paralelo: dos que la apunten a carpetas distintas se pisarían la papelera.
+    /// Quien la toca toma este cerrojo (vía [`EntornoDePapelera`]) hasta terminar.
+    static CERROJO_ENTORNO_PAPELERA: Mutex<()> = Mutex::new(());
+
+    /// Apunta la papelera freedesktop a `carpeta` mientras viva y, al soltarse
+    /// —también si el test entra en pánico—, restaura el valor previo y suelta el
+    /// cerrojo.
+    struct EntornoDePapelera {
+        previo: Option<OsString>,
+        _cerrojo: MutexGuard<'static, ()>,
+    }
+
+    impl EntornoDePapelera {
+        fn fijar(carpeta: PathBuf) -> Self {
+            // Un test que entró en pánico envenena el cerrojo; el siguiente igual
+            // tiene que poder correr.
+            let cerrojo = CERROJO_ENTORNO_PAPELERA
+                .lock()
+                .unwrap_or_else(|envenenado| envenenado.into_inner());
+            let previo = std::env::var_os("XDG_DATA_HOME");
+            std::env::set_var("XDG_DATA_HOME", carpeta);
+            Self {
+                previo,
+                _cerrojo: cerrojo,
+            }
+        }
+    }
+
+    impl Drop for EntornoDePapelera {
+        fn drop(&mut self) {
+            match self.previo.take() {
+                Some(valor) => std::env::set_var("XDG_DATA_HOME", valor),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+    }
 
     fn item(path: &str, created_at: &str) -> MediaItem {
         MediaItem {
@@ -859,7 +899,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         // La papelera freedesktop respeta XDG_DATA_HOME: se la manda a la
         // carpeta temporal y no a la del usuario.
-        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        let _entorno = EntornoDePapelera::fijar(base.join("data"));
 
         let borrar = base.join("borrar.jpg");
         let quedar = base.join("quedar.jpg");
@@ -947,7 +987,7 @@ mod tests {
             std::env::temp_dir().join(format!("vasak-gallery-lote-ok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        let _entorno = EntornoDePapelera::fijar(base.join("data"));
         let db = Database::in_memory().unwrap();
         let mut rutas = Vec::new();
         for nombre in ["a.jpg", "b.jpg"] {
