@@ -46,8 +46,16 @@ export async function readConfig() {
 	return configuracion;
 }
 
+/** Cuántas veces se pidió recargar la configuración al almacén. */
+export const cargasDeConfiguracion = { cuenta: 0 };
+
 export function useConfigStore() {
-	return { config: configuracion, loadConfig: async () => {} };
+	return {
+		config: configuracion,
+		loadConfig: async () => {
+			cargasDeConfiguracion.cuenta++;
+		},
+	};
 }
 
 /**
@@ -207,6 +215,7 @@ export function olvidarTodo() {
 	invocaciones.length = 0;
 	traducciones.clear();
 	listeners.clear();
+	cargasDeConfiguracion.cuenta = 0;
 	themeIcons.clear();
 	menusMostrados.length = 0;
 	entradaElegida = null;

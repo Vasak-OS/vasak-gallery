@@ -23,6 +23,7 @@ import {
 	useI18n,
 	writeConfig,
 } from './dobles';
+import { fabricaLeaflet } from './leaflet-doble';
 
 GlobalRegistrator.register();
 
@@ -49,3 +50,4 @@ mock.module('@vasakgroup/plugin-config-manager', () => ({
 }));
 mock.module('@tauri-apps/plugin-shell', () => ({ ...consola, open }));
 mock.module('@vasakgroup/plugin-vsk-contextual-menu', () => ({ ...menu, useContextMenu }));
+mock.module('leaflet', fabricaLeaflet);

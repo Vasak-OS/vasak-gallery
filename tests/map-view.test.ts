@@ -8,76 +8,20 @@
  * pide. Lo que se comprueba es lo que la vista decide, no lo que Leaflet dibuja.
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { AlertMessage, EmptyState } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import Lightbox from '@/components/Lightbox.vue';
 import type { MediaItem } from '@/types/gallery';
 import { olvidarTodo, ponerTraduccion, responderInvoke } from './dobles';
-
-/** Lo que la vista le hizo al doble de Leaflet, para que las pruebas lo miren. */
-const llamadas = {
-	mapasCreados: 0,
-	mapasQuitados: 0,
-	pines: [] as { latlng: [number, number] }[],
-	/** Lo que la vista enganchó al click de cada pin, en el orden en que se dibujaron. */
-	clicks: [] as (() => void)[],
-	encuadres: 0,
-	tooltips: [] as unknown[],
-};
-
-const fakeMap = {
-	setView() {
-		return this;
-	},
-	fitBounds() {
-		llamadas.encuadres++;
-		return this;
-	},
-	remove() {
-		llamadas.mapasQuitados++;
-	},
-};
-
-mock.module('leaflet', () => ({
-	default: {
-		map: () => {
-			llamadas.mapasCreados++;
-			return fakeMap;
-		},
-		tileLayer: () => ({ addTo: () => ({}) }),
-		circleMarker: (latlng: [number, number]) => {
-			llamadas.pines.push({ latlng });
-			const marker = {
-				on: (evento: string, manejador: () => void) => {
-					if (evento === 'click') llamadas.clicks.push(manejador);
-					return marker;
-				},
-				bindTooltip: (contenido: unknown) => {
-					llamadas.tooltips.push(contenido);
-					return marker;
-				},
-				addTo: () => marker,
-			};
-			return marker;
-		},
-		latLngBounds: () => ({}),
-	},
-}));
+import { llamadas, reiniciarLeaflet } from './leaflet-doble';
 
 const { default: MapView } = await import('@/views/MapView.vue');
 
 let wrapper: VueWrapper | null = null;
 
-beforeEach(() => {
-	llamadas.mapasCreados = 0;
-	llamadas.mapasQuitados = 0;
-	llamadas.pines.length = 0;
-	llamadas.clicks.length = 0;
-	llamadas.encuadres = 0;
-	llamadas.tooltips.length = 0;
-});
+beforeEach(reiniciarLeaflet);
 
 afterEach(() => {
 	wrapper?.unmount();

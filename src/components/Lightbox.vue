@@ -38,6 +38,7 @@ import {
 	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import LocationMiniMap from '@/components/LocationMiniMap.vue';
 import {
 	type CaptureDateFields,
 	effectiveCreatedAt,
@@ -46,6 +47,7 @@ import {
 	parseCreatedAt,
 	useCaptureDate,
 } from '@/composables/useCaptureDate';
+import { useEmbeddedMap } from '@/composables/useEmbeddedMap';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
 import {
 	addTag,
@@ -597,6 +599,11 @@ async function submitCaptureDate() {
 
 const { loadMetadata } = usePhotoMetadata();
 
+// Si el mini-mapa embebido de la ubicación está permitido (preferencia del
+// sistema `gallery.embed_map`, apagada por omisión). Reactiva: si se apaga en
+// «Configuración», el mapa desaparece sin reabrir el visor.
+const { embedMap } = useEmbeddedMap();
+
 const showInfo = ref(false);
 const photoMeta = ref<PhotoMetadata | null>(null);
 const loadingInfo = ref(false);
@@ -785,6 +792,11 @@ watch(
 		document.body.style.overflow = open ? 'hidden' : '';
 		if (!open) {
 			resetZoom();
+			// El panel de info se cierra al cerrar el visor: así reabrir una foto
+			// nunca muestra el mini-mapa ni pide teselas sin que la persona vuelva a
+			// abrir el panel. El visor queda montado entre aperturas —lo reusa la
+			// galería—, por eso hay que reponerlo a mano.
+			showInfo.value = false;
 			if (videoRef.value) videoRef.value.pause();
 		}
 	}
@@ -1170,10 +1182,22 @@ const mediaSrc = computed(() =>
 
               <!-- ── Ubicación GPS ──
                    Las coordenadas se muestran siempre que las haya; abrir el
-                   mapa es una acción explícita de la persona. -->
+                   mapa es una acción explícita de la persona. El mini-mapa
+                   embebido sólo aparece si la preferencia del sistema está
+                   encendida (`embedMap`): recién ahí se piden teselas a la red
+                   (vasak-gallery#98, follow-up de #86). -->
               <div v-if="photoMeta?.coordinates" class="flex min-w-0 flex-col gap-1">
                 <dt class="text-tx-muted">{{ t('components.lightbox.info.location') }}</dt>
                 <dd class="m-0 flex min-w-0 flex-col gap-1">
+                  <!-- `key` por coordenada: si se cambia de foto sin desmontar el
+                       panel, el mini-mapa se rehace centrado en la foto nueva en
+                       vez de quedarse con la anterior. -->
+                  <LocationMiniMap
+                    v-if="embedMap"
+                    :key="`${photoMeta.coordinates.lat},${photoMeta.coordinates.lon}`"
+                    :lat="photoMeta.coordinates.lat"
+                    :lon="photoMeta.coordinates.lon"
+                  />
                   <span class="font-mono text-tx-main">{{ latitudeText }}</span>
                   <span class="font-mono text-tx-main">{{ longitudeText }}</span>
                   <ActionButton
