@@ -26,6 +26,7 @@ import Lightbox from '@/components/Lightbox.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import { normalizeAlbumName, useAlbums } from '@/composables/useAlbums';
 import { offsetToSeconds, useCaptureDate } from '@/composables/useCaptureDate';
+import { useCulling } from '@/composables/useCulling';
 import { useNotification } from '@/composables/useNotification';
 import type { Album, LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 
@@ -269,6 +270,43 @@ function toggleSelecting() {
 	else gridRef.value?.enterSelection();
 }
 
+// ─── Culling: vaciar las rechazadas a la papelera ────────────────────────────
+// Las marcas pick/reject las ponen la grilla y el visor por el store compartido;
+// acá sólo se ofrece la acción en lote cuando hay rechazadas y se confirma antes
+// de borrar. Van a la papelera del sistema, así que se puede deshacer desde ahí.
+const { rejectCount, trashRejected } = useCulling();
+const trashOpen = ref(false);
+const trashing = ref(false);
+
+function openTrashRejected() {
+	if (rejectCount.value > 0) trashOpen.value = true;
+}
+
+async function confirmTrashRejected() {
+	if (trashing.value) return;
+	trashing.value = true;
+	try {
+		const report = await trashRejected();
+		trashOpen.value = false;
+		// `undefined` = no había ninguna o falló entero (ya se avisó).
+		if (!report) return;
+		// Varias fotos salen del índice: recargar es más simple y correcto que
+		// sacarlas a mano de la grilla.
+		await gridRef.value?.loadImages();
+		if (report.trashed > 0) {
+			notify(t('views.gallery.cull.done').replace('{0}', String(report.trashed)));
+		}
+		if (report.failed.length > 0) {
+			notify(
+				t('views.gallery.cull.someFailed').replace('{0}', String(report.failed.length)),
+				'error'
+			);
+		}
+	} finally {
+		trashing.value = false;
+	}
+}
+
 const addOpen = ref(false);
 const albumsForAdd = ref<Album[]>([]);
 const albumsLoadError = ref('');
@@ -389,6 +427,15 @@ async function createAlbumAndAdd() {
         <ActionButton variant="secondary" icon="tag" :label="t('views.gallery.tags')" @click="router.push({ name: 'tags' })" />
         <ActionButton variant="secondary" icon="folder" :label="t('views.gallery.albums')" @click="router.push({ name: 'albums' })" />
         <ActionButton variant="secondary" icon="object-select" :label="t('views.gallery.select')" :pressed="selecting" @click="toggleSelecting" />
+        <!-- Vaciar las rechazadas del culling a la papelera. Sólo aparece cuando
+             hay alguna marcada; el conteo va en la etiqueta. -->
+        <ActionButton
+          v-if="rejectCount > 0"
+          variant="secondary"
+          icon="user-trash"
+          :label="t('views.gallery.cull.trashRejected').replace('{0}', String(rejectCount))"
+          @click="openTrashRejected"
+        />
         <ActionButton
           class="@min-[30rem]/window:hidden"
           variant="secondary"
@@ -566,6 +613,31 @@ async function createAlbumAndAdd() {
             :label="t('views.gallery.shift.apply')"
             :disabled="!canApplyShift || shifting"
             @click="applyShift"
+          />
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <!-- Vaciar las rechazadas a la papelera: confirma con el conteo antes de
+         borrar. Van a la papelera del sistema, así que se puede deshacer. -->
+    <Dialog :open="trashOpen" @update:open="trashOpen = $event">
+      <DialogContent size="sm" :aria-label="t('views.gallery.cull.confirmTitle')">
+        <DialogHeader>
+          <DialogTitle>{{ t('views.gallery.cull.confirmTitle') }}</DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <p class="text-body-m text-tx-muted">
+            {{ t('views.gallery.cull.confirmBody').replace('{0}', String(rejectCount)) }}
+          </p>
+        </DialogBody>
+        <DialogFooter>
+          <ActionButton variant="ghost" :label="t('views.gallery.cull.cancel')" @click="trashOpen = false" />
+          <ActionButton
+            variant="primary"
+            icon="user-trash"
+            :label="t('views.gallery.cull.confirm')"
+            :disabled="trashing"
+            @click="confirmTrashRejected"
           />
         </DialogFooter>
       </DialogContent>

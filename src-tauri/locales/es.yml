@@ -60,6 +60,14 @@ views:
       cancel: Cancelar
       done: Se desplazaron {0} fechas
       xmpErrors: 'No se pudo escribir el XMP de {0} fotos'
+    cull:
+      trashRejected: 'Rechazadas ({0})'
+      confirmTitle: Enviar las rechazadas a la papelera
+      confirmBody: 'Se envían {0} fotos a la papelera del sistema. Podés recuperarlas desde ahí.'
+      confirm: Enviar a la papelera
+      cancel: Cancelar
+      done: Se enviaron {0} a la papelera
+      someFailed: 'No se pudieron enviar {0} a la papelera'
   duplicates:
     section: Vasak Gallery
     title: Duplicados
@@ -178,6 +186,9 @@ components:
     loadError: Error al cargar
     video: Video
     selected: Seleccionada
+    picked: Elegida
+    rejected: Rechazada
+    rating: Puntaje
   lightbox:
     label: Viendo {0}
     close: Cerrar
@@ -194,6 +205,10 @@ components:
     stars: '{0} estrellas'
     star: 1 estrella
     clearRating: Quitar puntaje
+    cull:
+      label: Marca de selección
+      pick: Elegida
+      reject: Rechazada
     tagPlaceholder: Agregar etiqueta
     tagLabel: Etiquetas
     removeTag: 'Quitar la etiqueta {0}'
@@ -274,6 +289,7 @@ notifications:
   wallpaperError: 'No se pudo cambiar el fondo de escritorio: {0}'
   openError: 'No se pudo abrir: {0}'
   ratingError: 'No se pudo guardar el puntaje: {0}'
+  trashError: 'No se pudo enviar a la papelera: {0}'
   tagsError: 'No se pudieron guardar las etiquetas: {0}'
   descriptionError: 'No se pudo guardar la descripción: {0}'
   captureDateError: 'No se pudo guardar la fecha: {0}'

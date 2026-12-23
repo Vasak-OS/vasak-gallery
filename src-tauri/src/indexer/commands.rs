@@ -686,6 +686,49 @@ pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Una ruta que no se pudo mandar a la papelera, con el motivo, para informar
+/// el lote sin cortar en el primer fallo.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct TrashFailure {
+    pub path: String,
+    pub error: String,
+}
+
+/// El resultado de mandar varias fotos a la papelera de una vez: cuántas
+/// entraron y cuáles fallaron (con su motivo).
+#[derive(Debug, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct TrashReport {
+    pub trashed: usize,
+    pub failed: Vec<TrashFailure>,
+}
+
+/// Manda varias fotos a la papelera de una sola acción —lo que usa el culling
+/// para vaciar todas las rechazadas—. Es best-effort: ante un fallo en una ruta
+/// no corta, sigue con las demás y lo acumula en `failed`, para que una foto que
+/// ya no está o que perdió el permiso no deje al resto sin borrar. Cada ruta
+/// pasa por el mismo `delete_to_trash_impl` que el borrado de a una (sólo rutas
+/// indexadas, distingue «ya no está» de «no se pudo averiguar»).
+#[tauri::command]
+pub fn delete_many_to_trash(paths: Vec<String>) -> Result<TrashReport, String> {
+    Ok(delete_many_to_trash_impl(get_db(), &paths))
+}
+
+/// La lógica de [`delete_many_to_trash`], con la base como parámetro, para
+/// probarla sobre una base en memoria y archivos temporales.
+pub fn delete_many_to_trash_impl(db: &Database, paths: &[String]) -> TrashReport {
+    let mut report = TrashReport::default();
+    for path in paths {
+        match delete_to_trash_impl(db, path) {
+            Ok(()) => report.trashed += 1,
+            Err(error) => report.failed.push(TrashFailure {
+                path: path.clone(),
+                error,
+            }),
+        }
+    }
+    report
+}
+
 /// Las fotos geolocalizadas del índice, para el mapa: cada una con sus
 /// coordenadas en grados decimales. Las fotos sin GPS y los videos no entran.
 #[tauri::command]
