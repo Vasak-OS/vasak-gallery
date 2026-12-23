@@ -375,4 +375,38 @@ describe('ediciones seguidas de la descripción', () => {
 		expect(shown(wrapper)).toBe('ab');
 		expect(updates(wrapper)[0]?.description).toBe('ab');
 	});
+
+	test('navegar A, B y de vuelta a A con un guardado de A en vuelo: restaurar la nota confirmada igual se guarda', async () => {
+		const a = makeItem(1, { description: 'old' });
+		const b = makeItem(2, { description: 'de B' });
+		const set = diferirInvoke('set_description');
+		const wrapper = await openViewer(a, [a, b]);
+
+		// Se edita A y sale el guardado, que queda en vuelo.
+		await leaveWith(wrapper, 'new');
+		expect(set.llamadas).toBe(1);
+
+		// Se va a B y se vuelve a A: el prop de A sigue diciendo «old», pero lo
+		// último pedido para A fue «new» y el borrador lo conserva.
+		await wrapper.setProps({ currentItem: b });
+		expect(shown(wrapper)).toBe('de B');
+		await wrapper.setProps({ currentItem: a });
+		expect(shown(wrapper)).toBe('new');
+
+		// Se restaura la nota confirmada: no es «sin cambios», porque «new» está pedido.
+		await leaveWith(wrapper, 'old ');
+
+		set.resolver(0, 'new');
+		await flushPromises();
+		expect(set.llamadas).toBe(2);
+		set.resolver(1, 'old');
+		await flushPromises();
+
+		expect(argumentosDe('set_description')).toEqual([
+			{ path: a.original_path, description: 'new' },
+			{ path: a.original_path, description: 'old' },
+		]);
+		expect(shown(wrapper)).toBe('old');
+		expect(updates(wrapper).at(-1)?.description).toBe('old');
+	});
 });
