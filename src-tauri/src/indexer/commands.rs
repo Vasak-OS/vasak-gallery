@@ -65,6 +65,17 @@ pub fn list_folders() -> Result<Vec<String>, String> {
         .map_err(|e| format!("Database error: {}", e))
 }
 
+/// Las sugerencias de etiquetas para el autocompletado del campo de búsqueda:
+/// las etiquetas del índice que mejor coinciden con `prefix`, a lo sumo `limit`
+/// (8 si no se pide). Es sólo lectura del índice: no toca el disco ni los
+/// sidecars.
+#[tauri::command]
+pub fn search_suggestions(prefix: String, limit: Option<usize>) -> Result<Vec<String>, String> {
+    let db = get_db();
+    db.tag_suggestions(&prefix, limit.unwrap_or(8))
+        .map_err(|e| format!("Database error: {}", e))
+}
+
 /// Escribe el sidecar y actualiza la cache como una unidad, para que nunca
 /// queden desincronizados. El orden es: el sidecar (la fuente de verdad, que
 /// viaja con la foto) primero y la cache después. Si falla el sidecar, la cache

@@ -59,13 +59,12 @@ pub struct MediaFilter {
     pub tags: Option<String>,
 }
 
-/// El nombre del archivo y la carpeta salen del `original_path` en SQL, sin
-/// tocar el esquema. `rtrim(p, replace(p, '/', ''))` recorta del final todo lo
-/// que no es una barra: lo que queda es el directorio con su barra final (la
-/// carpeta), y lo que se sacó es el nombre del archivo.
+/// La carpeta de origen sale del `original_path` en SQL, sin tocar el esquema.
+/// `rtrim(p, replace(p, '/', ''))` recorta del final todo lo que no es una
+/// barra: lo que queda es el directorio con su barra final (la carpeta). El
+/// nombre del archivo, en cambio, lo mira la búsqueda unificada en Rust
+/// ([`basename`]), junto con la descripción y las etiquetas.
 const SQL_DIR: &str = "rtrim(original_path, replace(original_path, '/', ''))";
-const SQL_BASENAME: &str =
-    "replace(original_path, rtrim(original_path, replace(original_path, '/', '')), '')";
 
 /// Serializa los tags a JSON para guardarlos en la columna `tags`. Una lista
 /// vacía se guarda como `NULL` (no como `[]`): así, en el `COALESCE` del upsert,
@@ -105,6 +104,88 @@ fn escape_like(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+/// El nombre del archivo: el último tramo de la ruta, lo que va tras la última
+/// barra. `"/fotos/viaje/a.jpg"` → `"a.jpg"`; una ruta sin barra es su propio
+/// nombre. Equivale al viejo `SQL_BASENAME`, ahora en Rust para que la búsqueda
+/// unificada compare el nombre con las mismas reglas que la descripción y las
+/// etiquetas.
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// La búsqueda unificada de texto: el ítem entra si la aguja —ya en minúsculas—
+/// aparece en el nombre del archivo, en la descripción o en alguna de sus
+/// etiquetas. La comparación es por subcadena sobre el texto en minúsculas
+/// Unicode (`to_lowercase`, la misma regla que `ulower` da en SQL), y toma
+/// `%`/`_` como caracteres normales, no como comodines.
+fn media_matches_text(item: &MediaItem, needle: &str) -> bool {
+    if basename(&item.original_path).to_lowercase().contains(needle) {
+        return true;
+    }
+    if item
+        .description
+        .as_deref()
+        .is_some_and(|desc| desc.to_lowercase().contains(needle))
+    {
+        return true;
+    }
+    item.tags
+        .iter()
+        .any(|tag| tag.to_lowercase().contains(needle))
+}
+
+/// Ordena y recorta las etiquetas candidatas para el autocompletado del campo de
+/// búsqueda. Recibe los conteos (etiqueta canónica → en cuántas imágenes
+/// aparece, tal como los da [`Database::tag_counts`]), el prefijo escrito y el
+/// tope de resultados; devuelve las etiquetas que coinciden, de la más relevante
+/// a la menos.
+///
+/// El prefijo se compara en minúsculas Unicode (`to_lowercase`). En blanco
+/// ofrece las más usadas, sin filtrar. El orden combina qué tan bien coincide
+/// con qué tan usada está:
+///
+/// 1. La **hoja** empieza con el prefijo (`tok` → `…|tokio`): es lo que la gente
+///    nombra, así que va primero.
+/// 2. Algún **tramo** empieza con el prefijo (`jap` → `viaje|japón|…`).
+/// 3. El prefijo aparece en cualquier lugar de la ruta.
+///
+/// Dentro de cada nivel, primero la más usada; a igualdad, alfabético, para que
+/// el resultado sea estable entre llamadas.
+fn rank_tag_suggestions(counts: &[(String, usize)], prefix: &str, limit: usize) -> Vec<String> {
+    use crate::indexer::tag_tree::{tag_leaf, tag_segments};
+    let needle = prefix.trim().to_lowercase();
+
+    let rank_of = |path: &str| -> Option<u8> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        let lower = path.to_lowercase();
+        if tag_leaf(&lower).starts_with(&needle) {
+            Some(0)
+        } else if tag_segments(&lower).iter().any(|s| s.starts_with(&needle)) {
+            Some(1)
+        } else if lower.contains(&needle) {
+            Some(2)
+        } else {
+            None
+        }
+    };
+
+    let mut scored: Vec<(u8, usize, &str)> = counts
+        .iter()
+        .filter_map(|(path, count)| rank_of(path).map(|rank| (rank, *count, path.as_str())))
+        .collect();
+
+    // Rango asc, luego conteo desc, luego alfabético asc.
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, path)| path.to_string())
+        .collect()
 }
 
 /// Las columnas, en el orden que esperan `row_to_item` y todas las consultas.
@@ -860,18 +941,11 @@ impl Database {
         // Todos los parámetros son texto; se ligan en orden a los `?` anónimos.
         let mut args: Vec<String> = Vec::new();
 
-        if let Some(name) = non_empty(&filter.query) {
-            // La búsqueda unificada mira el nombre del archivo **y** la
-            // descripción: una foto entra si el texto aparece en cualquiera de los
-            // dos. `description` puede ser `NULL`; `COALESCE` la trata como vacía.
-            sql.push_str(&format!(
-                " AND (ulower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'\
-                 OR ulower(COALESCE(description, '')) LIKE '%' || ? || '%' ESCAPE '\\')"
-            ));
-            let needle = escape_like(&name.to_lowercase());
-            args.push(needle.clone());
-            args.push(needle);
-        }
+        // Los filtros estructurados —carpeta, tipo, rango de fechas— viven en SQL
+        // porque son columnas que la consulta puede comparar directo. El texto
+        // libre y la etiqueta se resuelven en Rust, más abajo: la búsqueda
+        // unificada mira también las etiquetas, que viven como JSON en la columna
+        // `tags` y no entran en el `WHERE`.
         if let Some(folder) = non_empty(&filter.folder) {
             sql.push_str(&format!(
                 " AND ulower({SQL_DIR}) LIKE '%' || ? || '%' ESCAPE '\\'"
@@ -899,6 +973,16 @@ impl Database {
         let mut items = stmt
             .query_map(params_from_iter(args.iter()), row_to_item)?
             .collect::<Result<Vec<_>, _>>()?;
+
+        // Búsqueda unificada de texto: el ítem entra si la aguja aparece en el
+        // nombre del archivo, en la descripción o en alguna de sus etiquetas. Se
+        // resuelve en Rust —y no en SQL— para mirar los tres orígenes con la misma
+        // regla, incluidas las etiquetas, que son JSON en la columna `tags`. Una
+        // aguja en blanco no filtra, igual que los demás campos.
+        if let Some(needle) = non_empty(&filter.query) {
+            let needle = needle.to_lowercase();
+            items.retain(|item| media_matches_text(item, &needle));
+        }
 
         // El filtro por etiqueta es inclusivo de descendientes y se resuelve
         // acá: las etiquetas son JSON en la columna `tags`, así que no entran en
@@ -946,6 +1030,16 @@ impl Database {
             }
         }
         Ok(counts.into_iter().collect())
+    }
+
+    /// Las etiquetas que el autocompletado del campo de búsqueda ofrece para un
+    /// prefijo, de la más relevante a la menos y a lo sumo `limit`. Se arma sobre
+    /// [`Self::tag_counts`] —así una etiqueta más usada pesa más— y el orden lo
+    /// decide [`rank_tag_suggestions`]. Con el prefijo en blanco devuelve las más
+    /// usadas.
+    pub fn tag_suggestions(&self, prefix: &str, limit: usize) -> SqliteResult<Vec<String>> {
+        let counts = self.tag_counts()?;
+        Ok(rank_tag_suggestions(&counts, prefix, limit))
     }
 
     /// Las carpetas de origen distintas del índice (el directorio de cada

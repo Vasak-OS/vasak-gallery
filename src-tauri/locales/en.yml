@@ -19,7 +19,8 @@ views:
     filterVideos: Videos
     timeline: Timeline
     searchLabel: Search
-    searchPlaceholder: Search by name…
+    searchPlaceholder: Search by name, tag or type…
+    suggestTypeCaption: Type
     folderLabel: Folder
     allFolders: All folders
     dateFrom: From

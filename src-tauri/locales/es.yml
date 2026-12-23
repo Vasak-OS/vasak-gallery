@@ -19,7 +19,8 @@ views:
     filterVideos: Videos
     timeline: Línea de tiempo
     searchLabel: Buscar
-    searchPlaceholder: Buscar por nombre…
+    searchPlaceholder: Buscar por nombre, etiqueta o tipo…
+    suggestTypeCaption: Tipo
     folderLabel: Carpeta
     allFolders: Todas las carpetas
     dateFrom: Desde

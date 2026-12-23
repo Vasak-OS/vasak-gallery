@@ -18,8 +18,9 @@ import {
 	SearchField,
 	SelectField,
 	TextInput,
+	ThemeIcon,
 } from '@vasakgroup/vue-libvasak';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
@@ -28,6 +29,12 @@ import { normalizeAlbumName, useAlbums } from '@/composables/useAlbums';
 import { offsetToSeconds, useCaptureDate } from '@/composables/useCaptureDate';
 import { useCulling } from '@/composables/useCulling';
 import { useNotification } from '@/composables/useNotification';
+import {
+	mergeSuggestions,
+	type SearchSuggestion,
+	tagSuggestions,
+	typeSuggestions,
+} from '@/tools/search-suggestions';
 import type { Album, LightboxState, MediaItem, TimelineEntry } from '@/types/gallery';
 
 const { t } = useI18n();
@@ -119,13 +126,151 @@ const timelineOpen = ref(false);
 const activeTimelineKey = ref<string | null>(null);
 const gridRef = ref();
 
-// ─── Búsqueda ──────────────────────────────────────────────────────────────
+// ─── Búsqueda unificada con autocompletado ───────────────────────────────────
 // El texto y el rango de fechas los dibuja esta vista; la grilla los resuelve
-// contra el índice (`ImageGrid.setSearch` / `setDateRange`). El campo rebota
-// las teclas, así que `search` llega ya espaciado.
+// contra el índice (`ImageGrid.setSearch` / `setDateRange`). La búsqueda unificada
+// mira el nombre del archivo, la nota y las etiquetas.
+//
+// El rebote y las sugerencias los maneja esta vista, no el `SearchField`
+// (`:debounce="0"`): así un solo temporizador dispara a la vez la consulta de la
+// grilla y la de sugerencias, y elegir una sugerencia puede cancelarlo sin que
+// un rebote viejo pise después el texto con lo que había antes.
 const searchText = ref('');
 const dateFrom = ref('');
 const dateTo = ref('');
+
+const SEARCH_DEBOUNCE = 200;
+const SUGGEST_LIMIT = 8;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+// El cableado de combobox del `SearchField`: el id de la lista, cuál opción se
+// recorre y si está desplegada. El id es único en el documento (`useId`), que es
+// lo que hace que `aria-activedescendant` apunte a la lista correcta.
+const listboxId = useId();
+const suggestions = ref<SearchSuggestion[]>([]);
+const suggestOpen = ref(false);
+/** La opción recorrida con el teclado; -1 es «ninguna». */
+const activeIndex = ref(-1);
+// Token de la carga de sugerencias: una respuesta que llega tarde no pisa a una
+// más nueva (el campo rebota y se escribe rápido).
+let suggestToken = 0;
+const searchRoot = ref<HTMLElement | null>(null);
+
+const activeOptionId = computed(() =>
+	activeIndex.value >= 0 ? `${listboxId}-opt-${activeIndex.value}` : ''
+);
+
+/** La leyenda del tipo y los nombres localizados, para las sugerencias de tipo. */
+function typeLabels() {
+	return { image: t('views.gallery.filterImages'), video: t('views.gallery.filterVideos') };
+}
+
+async function fetchSuggestions(text: string) {
+	const prefix = text.trim();
+	if (!prefix) {
+		suggestions.value = [];
+		suggestOpen.value = false;
+		activeIndex.value = -1;
+		return;
+	}
+	const token = ++suggestToken;
+	const types = typeSuggestions(prefix, typeLabels(), t('views.gallery.suggestTypeCaption'));
+	let tags: SearchSuggestion[] = [];
+	try {
+		const paths = await invoke<string[]>('search_suggestions', {
+			prefix,
+			limit: SUGGEST_LIMIT,
+		});
+		tags = tagSuggestions(paths);
+	} catch {
+		// Sin sugerencias de etiquetas se sigue con las de tipo: el autocompletado
+		// es una ayuda, no una condición para buscar.
+		tags = [];
+	}
+	// Una respuesta vieja no reabre una lista que ya se cerró o cambió.
+	if (token !== suggestToken) return;
+	suggestions.value = mergeSuggestions(types, tags, SUGGEST_LIMIT);
+	suggestOpen.value = suggestions.value.length > 0;
+	activeIndex.value = -1;
+}
+
+function closeSuggestions() {
+	suggestOpen.value = false;
+	activeIndex.value = -1;
+}
+
+/** Cada tecla: refleja el texto y rebota la consulta de la grilla y las sugerencias. */
+function onSearchInput(value: string) {
+	searchText.value = value;
+	clearTimeout(searchTimer);
+	searchTimer = setTimeout(() => {
+		gridRef.value?.setSearch(value);
+		void fetchSuggestions(value);
+	}, SEARCH_DEBOUNCE);
+}
+
+/** Enter o la cruz del campo: busca ya, sin esperar el rebote, y cierra la lista. */
+function onSearchNow(value: string) {
+	clearTimeout(searchTimer);
+	searchText.value = value;
+	gridRef.value?.setSearch(value);
+	closeSuggestions();
+}
+
+/** Aplica una sugerencia: la etiqueta va como texto; el tipo, al filtro combinable. */
+function pickSuggestion(suggestion: SearchSuggestion) {
+	clearTimeout(searchTimer);
+	closeSuggestions();
+	if (suggestion.kind === 'type') {
+		// El tipo es un filtro, no texto: se limpia lo escrito —que sólo servía para
+		// llegar a la sugerencia— y se aplica el filtro de tipo.
+		searchText.value = '';
+		gridRef.value?.setSearch('');
+		gridRef.value?.filterByType(suggestion.value);
+	} else {
+		searchText.value = suggestion.value;
+		gridRef.value?.setSearch(suggestion.value);
+	}
+}
+
+// Las teclas del `SearchField`: recorrer la lista, elegir y cerrar. Enter con una
+// opción recorrida corta el `search` del campo (`stopPropagation`) para que no
+// busque el texto tal cual encima de la elección; sin opción, lo deja buscar.
+function onSearchKeydown(event: KeyboardEvent) {
+	if (!suggestOpen.value || suggestions.value.length === 0) return;
+	if (event.key === 'ArrowDown') {
+		event.preventDefault();
+		activeIndex.value = (activeIndex.value + 1) % suggestions.value.length;
+	} else if (event.key === 'ArrowUp') {
+		event.preventDefault();
+		activeIndex.value =
+			activeIndex.value <= 0 ? suggestions.value.length - 1 : activeIndex.value - 1;
+	} else if (event.key === 'Enter') {
+		if (activeIndex.value >= 0) {
+			event.preventDefault();
+			event.stopPropagation();
+			pickSuggestion(suggestions.value[activeIndex.value]);
+		}
+	} else if (event.key === 'Escape') {
+		event.preventDefault();
+		event.stopPropagation();
+		closeSuggestions();
+	}
+}
+
+// Un clic fuera del campo y su lista cierra las sugerencias, como cualquier
+// desplegable. El listener sólo vive mientras la lista está abierta.
+function onDocPointer(event: PointerEvent) {
+	if (searchRoot.value && !searchRoot.value.contains(event.target as Node)) closeSuggestions();
+}
+watch(suggestOpen, (open) => {
+	if (open) document.addEventListener('pointerdown', onDocPointer);
+	else document.removeEventListener('pointerdown', onDocPointer);
+});
+onUnmounted(() => {
+	clearTimeout(searchTimer);
+	document.removeEventListener('pointerdown', onDocPointer);
+});
 
 function applyDates() {
 	gridRef.value?.setDateRange(dateFrom.value, dateTo.value);
@@ -451,16 +596,72 @@ async function createAlbumAndAdd() {
          la grilla. El tipo sigue en las acciones de la cabecera y se combina
          con esto. Va fija bajo la cabecera, así no se la lleva el scroll. -->
     <div class="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3">
-      <SearchField
-        class="min-w-0 flex-1 basis-48"
-        :model-value="searchText"
-        :placeholder="t('views.gallery.searchPlaceholder')"
-        :label="t('views.gallery.searchLabel')"
-        :debounce="250"
-        :busy="Boolean(gridRef?.isLoading)"
-        @update:model-value="searchText = $event"
-        @search="gridRef?.setSearch($event)"
-      />
+      <!-- Campo de búsqueda unificado con autocompletado. El rebote y la lista
+           los maneja la vista (`:debounce="0"`); el campo aporta el cableado de
+           combobox (`listbox-id` / `active-option-id` / `expanded`) y reenvía las
+           teclas para recorrer y elegir. -->
+      <div ref="searchRoot" class="relative min-w-0 flex-1 basis-48">
+        <SearchField
+          :model-value="searchText"
+          :placeholder="t('views.gallery.searchPlaceholder')"
+          :label="t('views.gallery.searchLabel')"
+          :debounce="0"
+          :busy="Boolean(gridRef?.isLoading)"
+          :listbox-id="listboxId"
+          :expanded="suggestOpen"
+          :active-option-id="activeOptionId"
+          autocomplete="off"
+          @update:model-value="onSearchInput"
+          @search="onSearchNow"
+          @keydown="onSearchKeydown"
+        />
+        <!-- La lista de sugerencias, dibujada por la página (no por el sistema)
+             con la forma del desplegable del sistema (decisión 8): panel
+             `ui-float`, opciones `rounded-corner-m`, la recorrida con el velo
+             `ui-hover` y el anillo de foco. -->
+        <ul
+          v-if="suggestOpen"
+          :id="listboxId"
+          role="listbox"
+          :aria-label="t('views.gallery.searchLabel')"
+          class="absolute left-0 z-30 mt-1 max-h-72 w-full min-w-[min(18rem,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-y-auto rounded-corner-l border border-ui-line bg-ui-float p-1 text-tx-main shadow-surface-m"
+        >
+          <li
+            v-for="(suggestion, index) in suggestions"
+            :id="`${listboxId}-opt-${index}`"
+            :key="`${suggestion.kind}:${suggestion.value}`"
+            role="option"
+            :aria-selected="index === activeIndex"
+            class="flex min-h-8 cursor-pointer items-center gap-2 rounded-corner-m px-3 py-1 text-label-m text-tx-main transition-colors duration-200 ease-ui"
+            :class="
+              index === activeIndex
+                ? 'bg-ui-hover outline-2 -outline-offset-2 outline-ui-focus'
+                : 'hover:bg-ui-hover'
+            "
+            @mousedown.prevent
+            @click="pickSuggestion(suggestion)"
+            @mousemove="activeIndex = index"
+          >
+            <ThemeIcon
+              :name="
+                suggestion.kind === 'tag'
+                  ? 'tag'
+                  : suggestion.value === 'image'
+                    ? 'image-x-generic'
+                    : 'video-x-generic'
+              "
+              type="symbol"
+              :size="16"
+              class="shrink-0 opacity-60"
+              alt=""
+            />
+            <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
+            <span v-if="suggestion.detail" class="shrink-0 truncate text-body-xs text-tx-muted">
+              {{ suggestion.detail }}
+            </span>
+          </li>
+        </ul>
+      </div>
       <SelectField
         class="min-w-0 basis-44 text-label-m"
         :model-value="selectedFolder"

@@ -80,6 +80,7 @@ pub fn run() {
             crate::indexer::commands::scan_media,
             crate::indexer::commands::search_media,
             crate::indexer::commands::list_folders,
+            crate::indexer::commands::search_suggestions,
             crate::indexer::commands::set_rating,
             crate::indexer::commands::set_tags,
             crate::indexer::commands::set_description,
