@@ -47,6 +47,7 @@ import {
 	parseCreatedAt,
 	useCaptureDate,
 } from '@/composables/useCaptureDate';
+import { type CullMark, cullingActionForKey, useCulling } from '@/composables/useCulling';
 import { useEmbeddedMap } from '@/composables/useEmbeddedMap';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
 import {
@@ -359,6 +360,30 @@ async function rate(star: number) {
 	// Si ya se cambió de foto, el estado local es de otra: no se toca.
 	if (isSamePhoto(props.currentItem, target)) rating.value = saved;
 	emitUpdated(target, { rating: saved });
+}
+
+/**
+ * Fija el puntaje a un valor exacto (0 lo quita), para las teclas `0`–`5`: a
+ * diferencia del clic en una estrella, que alterna, apretar un número pone ese
+ * puntaje directo. Reusa el mismo `saveRating`.
+ */
+async function setRatingTo(value: number) {
+	const target = props.currentItem;
+	if (!target) return;
+	const saved = await saveRating(target.original_path, value === 0 ? null : value);
+	if (saved === undefined) return;
+	if (isSamePhoto(props.currentItem, target)) rating.value = saved;
+	emitUpdated(target, { rating: saved });
+}
+
+// ─── Marca de culling (elegida/rechazada) ───────────────────────────────────────
+// Las marcas son de la sesión y se comparten con la grilla por el mismo store.
+const { markOf, applyMark, unflag } = useCulling();
+const currentMark = computed(() => (props.currentItem ? markOf(props.currentItem.id) : undefined));
+
+/** Marca la foto abierta (con el interruptor de la marca: apretar la misma la quita). */
+function mark(value: CullMark) {
+	if (props.currentItem) applyMark(props.currentItem, value);
 }
 
 /**
@@ -750,8 +775,31 @@ function handleKeydown(e: KeyboardEvent) {
 				if (scale.value <= 1) resetZoom();
 			}
 			break;
-		case '0':
-			resetZoom();
+	}
+
+	// Teclas de culling: `P`/`X`/`U` marcan y `0`–`5` puntúan la foto abierta. Van
+	// después del zoom y la navegación —que no son teclas de culling— y sólo si
+	// hay foto. (El `0` ya no resetea el zoom; eso sigue en el doble clic y en `-`.)
+	// Con un modificador puesto es un atajo del sistema (Ctrl+X, etc.), no culling:
+	// se ignora, igual que en la grilla.
+	if (e.ctrlKey || e.metaKey || e.altKey) return;
+	const action = cullingActionForKey(e.key);
+	if (!action) return;
+	const item = props.currentItem;
+	if (!item) return;
+	e.preventDefault();
+	switch (action.kind) {
+		case 'pick':
+			mark('pick');
+			break;
+		case 'reject':
+			mark('reject');
+			break;
+		case 'unflag':
+			unflag(item.id);
+			break;
+		case 'rate':
+			void setRatingTo(action.value);
 			break;
 	}
 }
@@ -988,6 +1036,34 @@ const mediaSrc = computed(() =>
               :title="star === rating ? t('components.lightbox.clearRating') : starLabel(star)"
               :pressed="star <= (rating ?? 0)"
               @click="rate(star)"
+            />
+          </div>
+          <!-- Marca de culling: elegida (P) / rechazada (X). Apretar la que ya
+               está la quita (como la tecla). El color sale del esquema. -->
+          <div class="flex items-center gap-1" role="group" :aria-label="t('components.lightbox.cull.label')">
+            <ActionButton
+              variant="ghost"
+              size="sm"
+              icon-type="symbol"
+              icon="object-select"
+              :custom-class="currentMark === 'pick' ? 'text-status-success' : 'text-tx-muted'"
+              label=""
+              :icon-alt="t('components.lightbox.cull.pick')"
+              :title="t('components.lightbox.cull.pick')"
+              :pressed="currentMark === 'pick'"
+              @click="mark('pick')"
+            />
+            <ActionButton
+              variant="ghost"
+              size="sm"
+              icon-type="symbol"
+              icon="edit-delete"
+              :custom-class="currentMark === 'reject' ? 'text-status-error' : 'text-tx-muted'"
+              label=""
+              :icon-alt="t('components.lightbox.cull.reject')"
+              :title="t('components.lightbox.cull.reject')"
+              :pressed="currentMark === 'reject'"
+              @click="mark('reject')"
             />
           </div>
           <div class="flex min-w-0 flex-wrap items-center gap-1" :aria-label="t('components.lightbox.tagLabel')">

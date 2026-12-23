@@ -3,6 +3,7 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { Badge, Skeleton, ThemeIcon } from '@vasakgroup/vue-libvasak';
 import { computed, ref } from 'vue';
+import type { CullMark } from '@/composables/useCulling';
 import type { MediaItem } from '@/types/gallery';
 
 const props = withDefaults(
@@ -12,8 +13,12 @@ const props = withDefaults(
 		selectable?: boolean;
 		/** Si está marcada. Sólo importa con `selectable`. */
 		selected?: boolean;
+		/** Si tiene el foco del teclado en la grilla: la tarjeta muestra el anillo. */
+		focused?: boolean;
+		/** La marca de culling de la sesión (elegida/rechazada), si tiene. */
+		mark?: CullMark;
 	}>(),
-	{ selectable: false, selected: false }
+	{ selectable: false, selected: false, focused: false }
 );
 const emit = defineEmits<{ click: [item: MediaItem] }>();
 
@@ -55,6 +60,27 @@ const typeBadge = computed<{ icon: string } | { text: string } | null>(() => {
 	if (ext.value === 'webp') return { text: 'WebP' };
 	return null;
 });
+
+/**
+ * La insignia de la marca de culling: elegida (verde, un tilde) o rechazada
+ * (rojo, una cruz). El tono sale del esquema del sistema (`success`/`error` de
+ * la librería), no de un color literal. Sin marca no se dibuja nada.
+ */
+const markBadge = computed<{ tone: 'success' | 'error'; icon: string; alt: string } | null>(() => {
+	if (props.mark === 'pick') {
+		return { tone: 'success', icon: 'object-select', alt: t('components.mediaCard.picked') };
+	}
+	if (props.mark === 'reject') {
+		return { tone: 'error', icon: 'edit-delete', alt: t('components.mediaCard.rejected') };
+	}
+	return null;
+});
+
+/** El puntaje visible en la tarjeta, 1–5; `0`/ausente no muestra nada. */
+const rating = computed(() => {
+	const value = props.item.rating ?? 0;
+	return value > 0 ? value : null;
+});
 </script>
 
 <template>
@@ -62,7 +88,8 @@ const typeBadge = computed<{ icon: string } | { text: string } | null>(() => {
     type="button"
     :data-media-id="item.id"
     :aria-pressed="selectable ? selected : undefined"
-    class="group cursor-pointer rounded-corner-m p-2 text-left"
+    class="group cursor-pointer rounded-corner-m p-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus focus-visible:ring-inset"
+    :class="focused ? 'ring-2 ring-ui-focus ring-inset' : ''"
     @click="emit('click', item)"
     @mouseenter="isHovered = true"
     @mouseleave="isHovered = false"
@@ -132,6 +159,23 @@ const typeBadge = computed<{ icon: string } | { text: string } | null>(() => {
           :alt="t('components.mediaCard.selected')"
         />
       </div>
+
+      <!-- Marca de culling (elegida/rechazada), arriba a la derecha. El tono y
+           el icono dicen cuál es; el `alt` lo nombra para quien no ve el color. -->
+      <Badge
+        v-if="markBadge"
+        :tone="markBadge.tone"
+        variant="solid"
+        class="absolute right-2 top-2"
+      >
+        <ThemeIcon :name="markBadge.icon" type="symbol" :size="14" :alt="markBadge.alt" />
+      </Badge>
+
+      <!-- Puntaje, abajo a la izquierda: una estrella y el número. Sólo si tiene. -->
+      <Badge v-if="rating" variant="overlay" class="absolute bottom-2 left-2">
+        <ThemeIcon name="starred" type="symbol" :size="14" :alt="t('components.mediaCard.rating')" />
+        {{ rating }}
+      </Badge>
     </div>
 
     <!-- Metadata -->

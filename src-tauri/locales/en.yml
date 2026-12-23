@@ -60,6 +60,14 @@ views:
       cancel: Cancel
       done: Shifted {0} dates
       xmpErrors: 'Could not write the XMP of {0} photos'
+    cull:
+      trashRejected: 'Rejected ({0})'
+      confirmTitle: Send rejected photos to the trash
+      confirmBody: '{0} photos go to the system trash. You can recover them from there.'
+      confirm: Send to trash
+      cancel: Cancel
+      done: Sent {0} to the trash
+      someFailed: 'Could not send {0} to the trash'
   duplicates:
     section: Vasak Gallery
     title: Duplicates
@@ -178,6 +186,9 @@ components:
     loadError: Failed to load
     video: Video
     selected: Selected
+    picked: Picked
+    rejected: Rejected
+    rating: Rating
   lightbox:
     label: Viewing {0}
     close: Close
@@ -194,6 +205,10 @@ components:
     stars: '{0} stars'
     star: 1 star
     clearRating: Clear rating
+    cull:
+      label: Culling mark
+      pick: Picked
+      reject: Rejected
     tagPlaceholder: Add tag
     tagLabel: Tags
     removeTag: 'Remove tag {0}'
@@ -274,6 +289,7 @@ notifications:
   wallpaperError: 'Could not change the desktop background: {0}'
   openError: 'Could not open: {0}'
   ratingError: 'Could not save the rating: {0}'
+  trashError: 'Could not send to the trash: {0}'
   tagsError: 'Could not save the tags: {0}'
   descriptionError: 'Could not save the description: {0}'
   captureDateError: 'Could not save the date: {0}'

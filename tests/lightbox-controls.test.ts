@@ -81,7 +81,12 @@ describe('los botones del visor', () => {
 		// El toggle del panel de información también vive en el panel, no sobre la
 		// imagen: es un botón `ghost`, no de superposición.
 		const isInfoToggle = (icon: string) => icon === 'dialog-information';
-		const overlay = navigation.filter((b) => !isEditDate(b.props('icon')) && !isInfoToggle(b.props('icon')));
+		// Los dos botones de culling (elegir y rechazar) también viven en el panel,
+		// como `ghost`: se afirman aparte y no entran en el grupo de superposición.
+		const isCull = (icon: string) => icon === 'object-select' || icon === 'edit-delete';
+		const overlay = navigation.filter(
+			(b) => !isEditDate(b.props('icon')) && !isInfoToggle(b.props('icon')) && !isCull(b.props('icon'))
+		);
 		expect(overlay.map((b) => b.props('icon'))).toEqual(['window-close', 'go-previous', 'go-next']);
 		expect(overlay.every((b) => b.props('variant') === 'overlay')).toBe(true);
 		expect(navigation.filter((b) => isEditDate(b.props('icon')))).toHaveLength(1);
@@ -89,6 +94,9 @@ describe('los botones del visor', () => {
 		expect(infoToggle).toHaveLength(1);
 		expect(infoToggle[0]?.props('variant')).toBe('ghost');
 		expect(icons.filter(isStar)).toHaveLength(5);
+		const cull = navigation.filter((b) => isCull(b.props('icon')));
+		expect(cull.map((b) => b.props('icon'))).toEqual(['object-select', 'edit-delete']);
+		expect(cull.every((b) => b.props('variant') === 'ghost')).toBe(true);
 	});
 
 	test('cada uno tiene nombre, aunque sólo muestre el icono', async () => {

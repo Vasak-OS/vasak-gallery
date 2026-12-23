@@ -11,7 +11,9 @@ import {
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import MediaCard from '@/components/ui/MediaCard.vue';
+import { cullingActionForKey, nextGridIndex, useCulling } from '@/composables/useCulling';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
+import { useMediaMetadata } from '@/composables/useMediaMetadata';
 import { useMonthLabels } from '@/composables/useMonthLabels';
 import type {
 	FilterType,
@@ -28,6 +30,8 @@ const emit = defineEmits<{
 	'scan-started': [];
 	'scan-completed': [{ total: number; errors: number }];
 	'timeline-updated': [entries: TimelineEntry[]];
+	/** Se puntuó una foto desde la grilla con el teclado y ya está guardada. */
+	'metadata-updated': [item: MediaItem];
 }>();
 
 const props = withDefaults(
@@ -41,6 +45,8 @@ const props = withDefaults(
 
 const { t } = useI18n();
 const { monthLong } = useMonthLabels();
+const { markOf, applyMark, unflag } = useCulling();
+const { saveRating } = useMediaMetadata();
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
@@ -104,6 +110,9 @@ function selectedItems(): MediaItem[] {
 
 /** Un clic en una tarjeta: en modo selección marca; si no, abre el visor. */
 function onCardActivate(item: MediaItem) {
+	// La tarjeta activada pasa a ser la enfocada, así el teclado sigue desde ella
+	// (al cerrar el visor el foco vuelve a esta tarjeta).
+	focusedId.value = item.id;
 	if (selectionMode.value) toggleSelection(item.id);
 	else emit('image-clicked', { item, items: images.value });
 }
@@ -157,6 +166,135 @@ function emitTimeline() {
 	);
 }
 
+// ─── Navegación con teclado y culling ──────────────────────────────────────────
+// La grilla se recorre con las flechas y se puntúa/marca sin tocar el ratón.
+// El foco es real (sobre el `<button>` de la tarjeta): las teclas llegan acá por
+// burbujeo desde la tarjeta enfocada, así que no hace falta un `tabindex` en la
+// raíz ni un foco virtual aparte. `focusedId` sólo refleja cuál está enfocada,
+// para dibujarle el anillo y saber sobre cuál actúa una tecla de culling.
+const gridRoot = ref<HTMLElement | null>(null);
+const focusedId = ref<number | null>(null);
+
+/** El orden visual aplanado (meses en orden, fotos dentro de cada mes): sobre él navega el foco. */
+const flatItems = computed(() => groupedByMonth.value.flatMap((group) => group.items));
+
+function focusIndexOf(id: number | null): number {
+	return id === null ? -1 : flatItems.value.findIndex((item) => item.id === id);
+}
+
+/**
+ * Cuántas columnas tiene la grilla ahora. Se lee del `grid-template-columns`
+ * resuelto —`auto-fill` lo deja en una lista de anchos, uno por columna—, que es
+ * O(1) y exacto, en vez de medir cada tarjeta. Todas las secciones de mes
+ * comparten ancho, así que alcanza con la primera. Sin grilla (vacía) es 1.
+ */
+function measureColumns(): number {
+	const el = gridRoot.value?.querySelector<HTMLElement>('[data-media-grid]');
+	if (!el) return 1;
+	const template = getComputedStyle(el).gridTemplateColumns;
+	const count = template.split(' ').filter((track) => track.trim() !== '').length;
+	return Math.max(1, count);
+}
+
+/** Lleva el foco (real) a la tarjeta de `id` y la recuerda. */
+function focusCard(id: number) {
+	focusedId.value = id;
+	gridRoot.value?.querySelector<HTMLElement>(`[data-media-id="${id}"]`)?.focus();
+}
+
+/**
+ * Mueve el foco con una flecha. Le pasa a `nextGridIndex` el tamaño de cada mes
+ * (en orden visual), no sólo el total: cada mes es su propia rejilla, y así
+ * arriba/abajo respetan la columna al cruzar el borde entre dos meses.
+ */
+function moveFocus(key: string) {
+	const items = flatItems.value;
+	if (items.length === 0) return;
+	const current = Math.max(0, focusIndexOf(focusedId.value));
+	const monthCounts = groupedByMonth.value.map((group) => group.items.length);
+	const next = nextGridIndex(current, key, measureColumns(), monthCounts);
+	const target = items[next];
+	if (target) focusCard(target.id);
+}
+
+/**
+ * Fija el puntaje de la foto enfocada (0 lo quita) reusando el `set_rating` de
+ * siempre. Además de reflejarlo en la grilla, avisa al padre (`metadata-updated`):
+ * si el visor ya está abierto sobre esa foto, se mantiene al día por el mismo
+ * camino que usa el puntaje del visor.
+ */
+async function rateItem(id: number, value: number) {
+	const item = flatItems.value.find((entry) => entry.id === id);
+	if (!item) return;
+	const saved = await saveRating(item.original_path, value === 0 ? null : value);
+	if (saved === undefined) return;
+	const updated = { ...item, rating: saved };
+	updateItem(updated);
+	emit('metadata-updated', updated);
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+	if (!(target instanceof HTMLElement)) return false;
+	return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+}
+
+/**
+ * El teclado de la grilla: flechas y `Home`/`End` mueven el foco; `P`/`X`/`U`
+ * marcan la foto enfocada y `0`–`5` la puntúan. `Enter`/`Espacio` los atiende el
+ * `<button>` de la tarjeta de forma nativa (abre el visor o marca en modo
+ * selección), así que no se tocan acá: hacerlo abriría dos veces. Con un
+ * modificador puesto (atajos del sistema) o escribiendo en un campo, no se hace
+ * nada.
+ */
+function onGridKeydown(e: KeyboardEvent) {
+	if (e.ctrlKey || e.metaKey || e.altKey) return;
+	if (isEditableTarget(e.target)) return;
+	const items = flatItems.value;
+	if (items.length === 0) return;
+	// Un primer uso del teclado sin nada enfocado parte de la primera foto.
+	if (focusIndexOf(focusedId.value) === -1) focusedId.value = items[0].id;
+
+	switch (e.key) {
+		case 'ArrowRight':
+		case 'ArrowLeft':
+		case 'ArrowUp':
+		case 'ArrowDown':
+		case 'Home':
+		case 'End':
+			e.preventDefault();
+			moveFocus(e.key);
+			return;
+	}
+
+	const action = cullingActionForKey(e.key);
+	if (!action) return;
+	const id = focusedId.value;
+	const item = id === null ? undefined : items.find((entry) => entry.id === id);
+	if (!item) return;
+	e.preventDefault();
+	switch (action.kind) {
+		case 'pick':
+			applyMark(item, 'pick');
+			break;
+		case 'reject':
+			applyMark(item, 'reject');
+			break;
+		case 'unflag':
+			unflag(item.id);
+			break;
+		case 'rate':
+			void rateItem(item.id, action.value);
+			break;
+	}
+}
+
+/** El foco de una tarjeta se recuerda, para el anillo y para las teclas de culling. */
+function onGridFocusin(e: FocusEvent) {
+	const el = (e.target as HTMLElement | null)?.closest('[data-media-id]');
+	const id = el?.getAttribute('data-media-id');
+	if (id) focusedId.value = Number(id);
+}
+
 // ─── Data ─────────────────────────────────────────────────────────────────────
 
 // Las búsquedas ahora se pisan (el campo rebota, las fechas cambian): si la
@@ -185,6 +323,9 @@ async function loadImages() {
 		// nuevo deja afuera no sigue marcada en un lote que ya no la muestra.
 		const present = new Set(result.map((i) => i.id));
 		for (const id of [...selectedIds]) if (!present.has(id)) selectedIds.delete(id);
+		// El foco se suelta si la foto enfocada ya no está a la vista: el anillo no
+		// debe quedar apuntando a una foto que el filtro nuevo dejó afuera.
+		if (focusedId.value !== null && !present.has(focusedId.value)) focusedId.value = null;
 		emitTimeline();
 	} catch (err) {
 		if (loadId !== latestLoadId) return;
@@ -372,7 +513,13 @@ defineExpose({
 </script>
 
 <template>
-  <div class="@container block min-h-full" @contextmenu="handleContextMenu">
+  <div
+    ref="gridRoot"
+    class="@container block min-h-full"
+    @contextmenu="handleContextMenu"
+    @keydown="onGridKeydown"
+    @focusin="onGridFocusin"
+  >
     <!-- `@container`: el relleno de la grilla depende del ancho que le den a
          la galería, no del de la pantalla (en WebKitGTK `matchMedia` no
          avisa). El comentario va adentro: arriba de la raíz la volvería un
@@ -422,13 +569,15 @@ defineExpose({
         />
 
         <!-- Grid -->
-        <div class="grid gap-2 p-2 @min-[40rem]:p-3" style="grid-template-columns: repeat(auto-fill, minmax(180px, 1fr))">
+        <div data-media-grid class="grid gap-2 p-2 @min-[40rem]:p-3" style="grid-template-columns: repeat(auto-fill, minmax(180px, 1fr))">
           <MediaCard
             v-for="item in group.items"
             :key="item.id"
             :item="item"
             :selectable="selectionMode"
             :selected="selectedIds.has(item.id)"
+            :focused="item.id === focusedId"
+            :mark="markOf(item.id)"
             @click="onCardActivate"
           />
         </div>

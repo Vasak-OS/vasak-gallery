@@ -686,6 +686,49 @@ pub fn delete_to_trash_impl(db: &Database, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Una ruta que no se pudo mandar a la papelera, con el motivo, para informar
+/// el lote sin cortar en el primer fallo.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct TrashFailure {
+    pub path: String,
+    pub error: String,
+}
+
+/// El resultado de mandar varias fotos a la papelera de una vez: cuántas
+/// entraron y cuáles fallaron (con su motivo).
+#[derive(Debug, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct TrashReport {
+    pub trashed: usize,
+    pub failed: Vec<TrashFailure>,
+}
+
+/// Manda varias fotos a la papelera de una sola acción —lo que usa el culling
+/// para vaciar todas las rechazadas—. Es best-effort: ante un fallo en una ruta
+/// no corta, sigue con las demás y lo acumula en `failed`, para que una foto que
+/// ya no está o que perdió el permiso no deje al resto sin borrar. Cada ruta
+/// pasa por el mismo `delete_to_trash_impl` que el borrado de a una (sólo rutas
+/// indexadas, distingue «ya no está» de «no se pudo averiguar»).
+#[tauri::command]
+pub fn delete_many_to_trash(paths: Vec<String>) -> Result<TrashReport, String> {
+    Ok(delete_many_to_trash_impl(get_db(), &paths))
+}
+
+/// La lógica de [`delete_many_to_trash`], con la base como parámetro, para
+/// probarla sobre una base en memoria y archivos temporales.
+pub fn delete_many_to_trash_impl(db: &Database, paths: &[String]) -> TrashReport {
+    let mut report = TrashReport::default();
+    for path in paths {
+        match delete_to_trash_impl(db, path) {
+            Ok(()) => report.trashed += 1,
+            Err(error) => report.failed.push(TrashFailure {
+                path: path.clone(),
+                error,
+            }),
+        }
+    }
+    report
+}
+
 /// Las fotos geolocalizadas del índice, para el mapa: cada una con sus
 /// coordenadas en grados decimales. Las fotos sin GPS y los videos no entran.
 #[tauri::command]
@@ -761,7 +804,47 @@ pub fn clear_cache() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// `XDG_DATA_HOME` es una variable global del proceso y los tests corren en
+    /// paralelo: dos que la apunten a carpetas distintas se pisarían la papelera.
+    /// Quien la toca toma este cerrojo (vía [`EntornoDePapelera`]) hasta terminar.
+    static CERROJO_ENTORNO_PAPELERA: Mutex<()> = Mutex::new(());
+
+    /// Apunta la papelera freedesktop a `carpeta` mientras viva y, al soltarse
+    /// —también si el test entra en pánico—, restaura el valor previo y suelta el
+    /// cerrojo.
+    struct EntornoDePapelera {
+        previo: Option<OsString>,
+        _cerrojo: MutexGuard<'static, ()>,
+    }
+
+    impl EntornoDePapelera {
+        fn fijar(carpeta: PathBuf) -> Self {
+            // Un test que entró en pánico envenena el cerrojo; el siguiente igual
+            // tiene que poder correr.
+            let cerrojo = CERROJO_ENTORNO_PAPELERA
+                .lock()
+                .unwrap_or_else(|envenenado| envenenado.into_inner());
+            let previo = std::env::var_os("XDG_DATA_HOME");
+            std::env::set_var("XDG_DATA_HOME", carpeta);
+            Self {
+                previo,
+                _cerrojo: cerrojo,
+            }
+        }
+    }
+
+    impl Drop for EntornoDePapelera {
+        fn drop(&mut self) {
+            match self.previo.take() {
+                Some(valor) => std::env::set_var("XDG_DATA_HOME", valor),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+    }
 
     fn item(path: &str, created_at: &str) -> MediaItem {
         MediaItem {
@@ -816,7 +899,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         // La papelera freedesktop respeta XDG_DATA_HOME: se la manda a la
         // carpeta temporal y no a la del usuario.
-        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        let _entorno = EntornoDePapelera::fijar(base.join("data"));
 
         let borrar = base.join("borrar.jpg");
         let quedar = base.join("quedar.jpg");
@@ -895,6 +978,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(res.is_err());
         assert!(sigue, "borró un archivo que no está en el índice");
+        assert_eq!(db.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn el_lote_manda_todas_a_la_papelera_y_las_saca_del_indice() {
+        let base: PathBuf =
+            std::env::temp_dir().join(format!("vasak-gallery-lote-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let _entorno = EntornoDePapelera::fijar(base.join("data"));
+        let db = Database::in_memory().unwrap();
+        let mut rutas = Vec::new();
+        for nombre in ["a.jpg", "b.jpg"] {
+            let archivo = base.join(nombre);
+            std::fs::write(&archivo, b"x").unwrap();
+            let ruta = archivo.to_string_lossy().to_string();
+            sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
+            rutas.push(ruta);
+        }
+        sembrar(&db, "/queda.jpg", "2024-01-02 10:00:00", 0);
+
+        let reporte = delete_many_to_trash_impl(&db, &rutas);
+
+        let archivos_siguen = rutas.iter().any(|r| Path::new(r).exists());
+        let filas_siguen = rutas.iter().any(|r| db.get_by_path(r).unwrap().is_some());
+        let otra_sigue = db.get_by_path("/queda.jpg").unwrap().is_some();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(reporte.trashed, 2);
+        assert!(reporte.failed.is_empty());
+        assert!(!archivos_siguen, "algún archivo sigue en su ruta");
+        assert!(!filas_siguen, "alguna fila sigue en el índice");
+        assert!(otra_sigue, "se llevó una foto que no estaba en el lote");
+    }
+
+    #[test]
+    fn en_el_lote_una_ruta_no_indexada_va_a_los_fallos_y_no_se_toca() {
+        let base =
+            std::env::temp_dir().join(format!("vasak-gallery-lote-no-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ajeno = base.join("ajeno.txt");
+        std::fs::write(&ajeno, b"no es de la galeria").unwrap();
+        let ruta = ajeno.to_string_lossy().to_string();
+        let db = Database::in_memory().unwrap();
+
+        let reporte = delete_many_to_trash_impl(&db, std::slice::from_ref(&ruta));
+
+        let sigue = ajeno.exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(reporte.trashed, 0);
+        assert_eq!(reporte.failed.len(), 1);
+        assert_eq!(reporte.failed[0].path, ruta);
+        assert!(!reporte.failed[0].error.is_empty());
+        assert!(sigue, "borró un archivo que no está en el índice");
+    }
+
+    #[test]
+    fn el_lote_parcial_no_corta_en_el_primer_fallo() {
+        let db = Database::in_memory().unwrap();
+        // Dos fantasmas indexados (se limpian del índice) con una ruta no indexada
+        // en el medio: si el lote cortara en el fallo, la tercera quedaría.
+        let (a, b) = ("/no/existe/lote-a.jpg", "/no/existe/lote-b.jpg");
+        sembrar(&db, a, "2024-01-01 10:00:00", 0);
+        sembrar(&db, b, "2024-01-02 10:00:00", 0);
+        let rutas = vec![a.to_string(), "/no/indexada.jpg".to_string(), b.to_string()];
+
+        let reporte = delete_many_to_trash_impl(&db, &rutas);
+
+        assert_eq!(reporte.trashed, 2);
+        assert_eq!(
+            reporte
+                .failed
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/no/indexada.jpg"]
+        );
+        assert!(db.get_by_path(a).unwrap().is_none());
+        assert!(
+            db.get_by_path(b).unwrap().is_none(),
+            "no siguió tras el fallo"
+        );
+    }
+
+    #[test]
+    fn el_lote_vacio_devuelve_el_reporte_en_cero() {
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, "/a.jpg", "2024-01-01 10:00:00", 0);
+
+        let reporte = delete_many_to_trash_impl(&db, &[]);
+
+        assert_eq!(reporte, TrashReport::default());
+        assert_eq!(reporte.trashed, 0);
+        assert!(reporte.failed.is_empty());
         assert_eq!(db.count().unwrap(), 1);
     }
 
