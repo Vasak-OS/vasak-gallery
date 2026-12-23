@@ -32,11 +32,15 @@ const map = shallowRef<L.Map | null>(null);
 onMounted(() => {
 	if (!mapEl.value) return;
 	const instance = L.map(mapEl.value, {
-		// Un mapa de un solo punto: no hace falta recorrerlo ni que la rueda del
-		// ratón lo acerque. El enlace «ver en el mapa» abre OSM entero aparte.
+		// Un mapa de un solo punto: estático a propósito. No se recorre ni se
+		// acerca —ni con la rueda, ni arrastrando, ni con doble clic, el pellizco
+		// o la caja de zoom—; el enlace «ver en el mapa» abre OSM entero aparte.
 		scrollWheelZoom: false,
 		dragging: false,
 		zoomControl: false,
+		doubleClickZoom: false,
+		touchZoom: false,
+		boxZoom: false,
 		keyboard: false,
 	}).setView([props.lat, props.lon], 14);
 	L.tileLayer(OSM_TILE_URL, { attribution: OSM_ATTRIBUTION, maxZoom: 19 }).addTo(instance);
@@ -58,7 +62,7 @@ onBeforeUnmount(() => {
 	<div
 		ref="mapEl"
 		class="relative isolate h-40 w-full overflow-hidden rounded-corner-m border border-ui-line"
-		role="img"
+		role="group"
 		:aria-label="t('components.lightbox.info.mapLabel')"
 		data-location-mini-map
 	></div>

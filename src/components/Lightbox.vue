@@ -1184,8 +1184,12 @@ const mediaSrc = computed(() =>
               <div v-if="photoMeta?.coordinates" class="flex min-w-0 flex-col gap-1">
                 <dt class="text-tx-muted">{{ t('components.lightbox.info.location') }}</dt>
                 <dd class="m-0 flex min-w-0 flex-col gap-1">
+                  <!-- `key` por coordenada: si se cambia de foto sin desmontar el
+                       panel, el mini-mapa se rehace centrado en la foto nueva en
+                       vez de quedarse con la anterior. -->
                   <LocationMiniMap
                     v-if="embedMap"
+                    :key="`${photoMeta.coordinates.lat},${photoMeta.coordinates.lon}`"
                     :lat="photoMeta.coordinates.lat"
                     :lon="photoMeta.coordinates.lon"
                   />
