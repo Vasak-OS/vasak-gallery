@@ -23,6 +23,11 @@ pub struct MediaItem {
     /// Etiquetas planas del sidecar XMP.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// La descripción o nota libre del sidecar XMP (`dc:description`); `None` si
+    /// la imagen no tiene nota. Se cachea en el índice para mostrarla sin abrir
+    /// el archivo y para que la búsqueda unificada la mire.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Precisión de la fecha de captura cuando se corrigió a mano: `"full"`,
     /// `"month"` o `"year"`. `None` cuando la fecha la derivó el escaneo del EXIF
     /// o del mtime (sin corregir). Un valor presente también marca la fecha como
@@ -73,6 +78,18 @@ fn tags_to_json(tags: &[String]) -> Option<String> {
     }
 }
 
+/// Normaliza una descripción para la columna `description`: una nota vacía o en
+/// blanco se guarda como `NULL`, no como cadena vacía. Así, en el `COALESCE` del
+/// upsert, un reindexado sin nota conserva la que ya estaba en vez de borrarla
+/// (el borrado autoritativo pasa por `set_description`, igual que con los tags).
+fn description_to_db(description: &Option<String>) -> Option<String> {
+    description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Un campo del filtro, ya recortado y sólo si trae algo: un espacio en blanco
 /// no es un filtro.
 fn non_empty(value: &Option<String>) -> Option<&str> {
@@ -93,13 +110,13 @@ fn escape_like(value: &str) -> String {
 /// Las columnas, en el orden que esperan `row_to_item` y todas las consultas.
 /// Centralizarlo evita que un `SELECT` quede desalineado con el mapeo de filas.
 const MEDIA_COLUMNS: &str =
-    "id, original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision";
+    "id, original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision, description";
 
 /// Las mismas columnas que `MEDIA_COLUMNS`, en el mismo orden, pero calificadas
 /// con el alias `m` de `media_items`: las usa el `JOIN` que trae los ítems de un
 /// álbum, donde un `id` suelto sería ambiguo con `album_items`.
 const MEDIA_COLUMNS_M: &str =
-    "m.id, m.original_path, m.thumbnail_path, m.media_type, m.created_at, m.file_size, m.rating, m.tags, m.date_precision";
+    "m.id, m.original_path, m.thumbnail_path, m.media_type, m.created_at, m.file_size, m.rating, m.tags, m.date_precision, m.description";
 
 fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
     // `rating` se guarda como INTEGER: se lee tolerante y sólo se acepta 0–5.
@@ -122,6 +139,8 @@ fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
         tags,
         // `date_precision` es texto; `NULL` significa fecha derivada del escaneo.
         date_precision: row.get(8)?,
+        // `description` es texto; `NULL` o vacío significa «sin nota».
+        description: row.get(9)?,
     })
 }
 
@@ -340,6 +359,13 @@ impl Database {
         if !existing.contains("date_precision") {
             conn.execute("ALTER TABLE media_items ADD COLUMN date_precision TEXT", [])?;
         }
+        // Descripción o nota libre del sidecar XMP (`dc:description`), cacheada
+        // para mostrarla y para la búsqueda unificada. `NULL` en los videos, en
+        // las fotos sin nota y en las filas anteriores a esta columna, hasta que
+        // el próximo escaneo la copie del sidecar.
+        if !existing.contains("description") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN description TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -368,8 +394,8 @@ impl Database {
     /// sentencia ni su semántica de `COALESCE`.
     fn insert_or_update_media_conn(conn: &Connection, item: &MediaItem) -> SqliteResult<()> {
         conn.execute(
-            "INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision, description)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(original_path) DO UPDATE SET
                 thumbnail_path = excluded.thumbnail_path,
                 media_type = excluded.media_type,
@@ -379,7 +405,8 @@ impl Database {
                 END,
                 rating = COALESCE(excluded.rating, media_items.rating),
                 tags = COALESCE(excluded.tags, media_items.tags),
-                date_precision = COALESCE(excluded.date_precision, media_items.date_precision)",
+                date_precision = COALESCE(excluded.date_precision, media_items.date_precision),
+                description = COALESCE(excluded.description, media_items.description)",
             params![
                 &item.original_path,
                 &item.thumbnail_path,
@@ -389,6 +416,7 @@ impl Database {
                 item.rating,
                 tags_to_json(&item.tags),
                 &item.date_precision,
+                description_to_db(&item.description),
             ],
         )?;
         Ok(())
@@ -424,7 +452,7 @@ impl Database {
         conn.query_row(
             &format!("SELECT {MEDIA_COLUMNS}, mtime FROM media_items WHERE original_path = ?1"),
             params![path],
-            |row| Ok((row_to_item(row)?, row.get::<_, Option<i64>>(9)?)),
+            |row| Ok((row_to_item(row)?, row.get::<_, Option<i64>>(10)?)),
         )
         .optional()
     }
@@ -455,6 +483,26 @@ impl Database {
         conn.execute(
             "UPDATE media_items SET tags = ?1 WHERE original_path = ?2",
             params![tags_to_json(tags), path],
+        )?;
+        Ok(())
+    }
+
+    /// Fija la descripción de una imagen ya indexada, sin tocar sus otros campos.
+    /// Una nota vacía o en blanco deja la columna en `NULL` (sin descripción). No
+    /// hace nada si la ruta no está en el índice.
+    pub fn set_description(&self, path: &str, description: Option<&str>) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        Self::set_description_conn(&conn, path, description)
+    }
+
+    fn set_description_conn(
+        conn: &Connection,
+        path: &str,
+        description: Option<&str>,
+    ) -> SqliteResult<()> {
+        conn.execute(
+            "UPDATE media_items SET description = ?1 WHERE original_path = ?2",
+            params![description_to_db(&description.map(str::to_string)), path],
         )?;
         Ok(())
     }
@@ -648,11 +696,13 @@ impl Database {
 
         Self::insert_or_update_media_conn(&tx, entry.item)?;
 
-        // Puntaje y tags autoritativos sólo si hubo sidecar legible (incluso
-        // vaciándolos): el alta los dejó con el `COALESCE` que preserva lo viejo.
+        // Puntaje, tags y descripción autoritativos sólo si hubo sidecar legible
+        // (incluso vaciándolos): el alta los dejó con el `COALESCE` que preserva
+        // lo viejo.
         if entry.apply_metadata {
             Self::set_rating_conn(&tx, path, entry.item.rating)?;
             Self::set_tags_conn(&tx, path, &entry.item.tags)?;
+            Self::set_description_conn(&tx, path, entry.item.description.as_deref())?;
         }
 
         // Ubicación: toda imagen leída se marca comprobada (con GPS o sin él); un
@@ -743,11 +793,11 @@ impl Database {
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEDIA_COLUMNS}, phash FROM media_items WHERE phash IS NOT NULL"
         ))?;
-        // `row_to_item` lee las columnas 0..=8; el `phash` es la 9.
+        // `row_to_item` lee las columnas 0..=9; el `phash` es la 10.
         let rows: Vec<(MediaItem, u64)> = stmt
             .query_map([], |row| {
                 let item = row_to_item(row)?;
-                let stored: i64 = row.get(9)?;
+                let stored: i64 = row.get(10)?;
                 Ok((item, stored as u64))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -787,13 +837,13 @@ impl Database {
              WHERE lat IS NOT NULL AND lon IS NOT NULL \
              ORDER BY created_at DESC"
         ))?;
-        // `row_to_item` lee las columnas 0..=8; la latitud es la 9 y la
-        // longitud la 10.
+        // `row_to_item` lee las columnas 0..=9; la latitud es la 10 y la
+        // longitud la 11.
         let items = stmt
             .query_map([], |row| {
                 let item = row_to_item(row)?;
-                let lat: f64 = row.get(9)?;
-                let lon: f64 = row.get(10)?;
+                let lat: f64 = row.get(10)?;
+                let lon: f64 = row.get(11)?;
                 Ok(GeolocatedItem { item, lat, lon })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -811,10 +861,16 @@ impl Database {
         let mut args: Vec<String> = Vec::new();
 
         if let Some(name) = non_empty(&filter.query) {
+            // La búsqueda unificada mira el nombre del archivo **y** la
+            // descripción: una foto entra si el texto aparece en cualquiera de los
+            // dos. `description` puede ser `NULL`; `COALESCE` la trata como vacía.
             sql.push_str(&format!(
-                " AND ulower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'"
+                " AND (ulower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'\
+                 OR ulower(COALESCE(description, '')) LIKE '%' || ? || '%' ESCAPE '\\')"
             ));
-            args.push(escape_like(&name.to_lowercase()));
+            let needle = escape_like(&name.to_lowercase());
+            args.push(needle.clone());
+            args.push(needle);
         }
         if let Some(folder) = non_empty(&filter.folder) {
             sql.push_str(&format!(
@@ -1108,6 +1164,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         }
     }
 

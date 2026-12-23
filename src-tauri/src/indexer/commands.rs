@@ -186,6 +186,26 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
     })
 }
 
+/// Fija la descripción o nota libre de una imagen. La normaliza (saca caracteres
+/// que XML no admite y recorta los extremos); una nota en blanco se vuelve `None`
+/// y **limpia** el campo. Escribe `dc:description` en el sidecar XMP preservando
+/// el resto del documento —puntaje, tags, fecha y demás propiedades— y refleja la
+/// nota en la cache, de forma transaccional ([`commit_sidecar_edit`]).
+#[tauri::command]
+pub fn set_description(path: String, description: Option<String>) -> Result<(), String> {
+    let description = xmp::normalize_description(description.as_deref());
+
+    commit_sidecar_edit(
+        Path::new(&path),
+        SidecarEdit::Description(description.clone()),
+        || {
+            get_db()
+                .set_description(&path, description.as_deref())
+                .map_err(|e| format!("Database error: {e}"))
+        },
+    )
+}
+
 /// El árbol de etiquetas de toda la biblioteca, para el gestor. Cada nodo trae su
 /// ruta completa, su hoja y cuántas imágenes tienen esa etiqueta exacta; los
 /// nodos intermedios aparecen aunque nadie los tenga como etiqueta (`"viaje"`
@@ -735,6 +755,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         }
     }
 
@@ -1200,6 +1221,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         }
     }
 

@@ -186,10 +186,14 @@ fn apply_sidecar_to_cache(
         return Ok(());
     }
     if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
-        if meta.rating != existing.rating || meta.tags != existing.tags {
+        if meta.rating != existing.rating
+            || meta.tags != existing.tags
+            || meta.description != existing.description
+        {
             let key = path.to_str().unwrap_or("");
             db.set_rating(key, meta.rating)?;
             db.set_tags(key, &meta.tags)?;
+            db.set_description(key, meta.description.as_deref())?;
         }
     }
     Ok(())
@@ -365,18 +369,18 @@ fn process_candidate(
             }
         };
 
-        // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
-        // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
-        // autoritativo (puede limpiar); `None` —sin sidecar o ilegible— conserva lo
-        // que haya en la cache.
+        // El sidecar XMP es la fuente de verdad del puntaje, los tags y la
+        // descripción. `Some` —aunque venga vacío, con el puntaje, los tags o la
+        // nota borrados— se aplica autoritativo (puede limpiar); `None` —sin
+        // sidecar o ilegible— conserva lo que haya en la cache.
         let sidecar = if media_type == "image" {
             crate::indexer::xmp::read_sidecar(path)
         } else {
             None
         };
-        let (rating, tags) = match &sidecar {
-            Some(meta) => (meta.rating, meta.tags.clone()),
-            None => (None, Vec::new()),
+        let (rating, tags, description) = match &sidecar {
+            Some(meta) => (meta.rating, meta.tags.clone(), meta.description.clone()),
+            None => (None, Vec::new(), None),
         };
 
         let item = MediaItem {
@@ -391,6 +395,7 @@ fn process_candidate(
             // El escaneo deriva la fecha del EXIF/mtime: no la fija. Si la foto
             // ya tiene una fecha corregida, el upsert la conserva (no la pisa).
             date_precision: None,
+            description,
         };
 
         // El alta de la fila, sus datos derivados (puntaje/tags del sidecar,
@@ -617,6 +622,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         })
         .unwrap();
     }
@@ -824,6 +830,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         })
         .unwrap();
         db.set_signature(&ruta, mtime, size).unwrap();

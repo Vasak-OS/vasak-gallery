@@ -34,6 +34,7 @@ import {
 	SeekBar,
 	SegmentedControl,
 	Slider,
+	TextArea,
 	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
@@ -50,6 +51,7 @@ import {
 	addTag,
 	MAX_RATING,
 	nextRating,
+	normalizeDescription,
 	removeTag,
 	useMediaMetadata,
 } from '@/composables/useMediaMetadata';
@@ -277,11 +279,13 @@ function resetControlsTimer() {
 
 // ─── Puntaje y etiquetas (solo imágenes) ──────────────────────────────────────
 
-const { saveRating, saveTags } = useMediaMetadata();
+const { saveRating, saveTags, saveDescription } = useMediaMetadata();
 
 const rating = ref<number | null>(null);
 const tags = ref<string[]>([]);
 const newTag = ref('');
+/** El borrador de la descripción, que se guarda al salir del campo. */
+const description = ref('');
 
 /**
  * Sincroniza el estado local con `currentItem`. Con la misma foto y guardados
@@ -292,6 +296,10 @@ const newTag = ref('');
  */
 function syncMetadata(keepPendingTags = false) {
 	rating.value = props.currentItem?.rating ?? null;
+	// El borrador de la descripción se descarta sólo al cambiar de foto (cuando
+	// `keepPendingTags` es `false`): con la misma foto, lo que llega es el eco de
+	// un guardado y pisarlo borraría lo que se está escribiendo.
+	if (!keepPendingTags) description.value = props.currentItem?.description ?? '';
 	if (keepPendingTags && pendingFor(props.currentItem) > 0) return;
 	tags.value = [...(props.currentItem?.tags ?? [])];
 }
@@ -393,6 +401,31 @@ async function submitTag() {
 	const next = addTag(tags.value, newTag.value);
 	newTag.value = '';
 	if (next.length !== tags.value.length) await updateTags(next);
+}
+
+/**
+ * Guarda la descripción al salir del campo. Normaliza antes de comparar, así un
+ * blur sin cambios reales —o que sólo agregó o sacó espacios— no escribe el
+ * sidecar de nuevo. Una nota vacía limpia el campo (`null`). Si se cambió de foto
+ * mientras volvía la respuesta, el estado local no se toca; la grilla igual se
+ * actualiza por id.
+ */
+async function commitDescription() {
+	const target = props.currentItem;
+	if (!target) return;
+	const current = normalizeDescription(target.description ?? null);
+	const next = normalizeDescription(description.value);
+	if (next === current) return;
+	const saved = await saveDescription(target.original_path, next);
+	if (saved === undefined) return;
+	if (isSamePhoto(props.currentItem, target)) description.value = saved ?? '';
+	emitUpdated(target, { description: saved });
+}
+
+/** Al salir del campo de descripción (el `TextArea` es `lazy`): toma el valor y guarda. */
+function onDescriptionChange(value: string) {
+	description.value = value;
+	void commitDescription();
 }
 
 function starLabel(star: number) {
@@ -896,6 +929,22 @@ const mediaSrc = computed(() =>
               :aria-label="t('components.lightbox.tagLabel')"
               :placeholder="t('components.lightbox.tagPlaceholder')"
               @keydown.enter.prevent="submitTag"
+            />
+          </div>
+
+          <!-- ── Descripción / nota ──
+               Nota libre por foto, guardada en `dc:description` del sidecar XMP.
+               El `TextArea` es `lazy`: avisa al salir del campo, no en cada tecla,
+               así cada edición es un solo guardado. -->
+          <div class="flex flex-col gap-1 border-t border-ui-line pt-2" data-description>
+            <TextArea
+              :model-value="description"
+              :rows="2"
+              lazy
+              :maxlength="2000"
+              :aria-label="t('components.lightbox.descriptionLabel')"
+              :placeholder="t('components.lightbox.descriptionPlaceholder')"
+              @update:model-value="onDescriptionChange"
             />
           </div>
 

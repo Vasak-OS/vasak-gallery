@@ -38,6 +38,13 @@ pub struct XmpMetadata {
     /// La galería no la usa para su índice (la fecha efectiva vive en la base,
     /// corregible aparte): es un dato portable para otras aplicaciones.
     pub capture_date: Option<String>,
+    /// La descripción o nota libre de la imagen, tal como la escribe quien usa
+    /// la galería. Se guarda en `dc:description` como un *language alternative*
+    /// (`rdf:Alt` con un `rdf:li xml:lang="x-default"`): es la forma estándar que
+    /// leen y escriben Lightroom, digiKam y exiftool como «caption/description»,
+    /// así la nota viaja con la foto. `None` cuando no hay descripción; una nota
+    /// en blanco se normaliza a `None` (se limpia el campo, no se guarda vacío).
+    pub description: Option<String>,
 }
 
 /// Las propiedades XMP que el parser y el editor reconocen, identificadas por
@@ -52,6 +59,11 @@ enum Prop {
     Hierarchical,
     Li,
     Description,
+    /// `dc:description`: la descripción o nota libre de la imagen. Ojo que no es
+    /// `rdf:Description` (el contenedor RDF, arriba `Description`): se distinguen
+    /// por namespace (`dc` vs `rdf`) y por nombre local (`description` vs
+    /// `Description`).
+    DcDescription,
     /// `exif:DateTimeOriginal`: la fecha de captura preferida.
     ExifDate,
     /// `xmp:CreateDate`: la otra forma habitual de la fecha de captura.
@@ -89,6 +101,8 @@ fn classify_element(resolver: &NamespaceResolver, name: QName) -> Prop {
         Prop::Li
     } else if prop_matches(&res, local, NS_RDF, "Description") {
         Prop::Description
+    } else if prop_matches(&res, local, NS_DC, "description") {
+        Prop::DcDescription
     } else if prop_matches(&res, local, NS_EXIF, "DateTimeOriginal") {
         Prop::ExifDate
     } else if prop_matches(&res, local, NS_XMP, "CreateDate") {
@@ -168,6 +182,22 @@ pub fn normalize_tags(tags: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Deja una descripción en forma canónica para el sidecar: saca los caracteres
+/// que XML no admite, recorta los espacios de los extremos y, si no queda nada,
+/// devuelve `None`. Así una nota en blanco (o sólo espacios) **limpia** el campo
+/// en vez de guardar un `dc:description` vacío. Los saltos de línea del interior
+/// se conservan: una nota puede tener varias líneas.
+pub fn normalize_description(text: Option<&str>) -> Option<String> {
+    let text = text?;
+    let cleaned: String = text.chars().filter(|c| is_xml_char(*c)).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Un bloque `rdf:Bag` con un `rdf:li` por tag, usado tanto para `dc:subject`
 /// como para `lr:hierarchicalSubject`. El texto de cada tag se escapa.
 fn bag_block(element: &str, items: &[String]) -> String {
@@ -192,6 +222,24 @@ fn bag_block_ns(element: &str, ns_attrs: &str, items: &[String]) -> String {
     s
 }
 
+/// El bloque `dc:description` como *language alternative* (`rdf:Alt` con un
+/// `rdf:li xml:lang="x-default"`), que es la forma que leen Lightroom y digiKam.
+/// El texto se escapa. `ns_attrs` declara los namespaces en el elemento
+/// contenedor cuando la propiedad se inyecta suelta (el editor que preserva el
+/// árbol); en el documento regenerado los declara el `rdf:Description`, y va
+/// vacío.
+fn description_block(ns_attrs: &str, text: &str) -> String {
+    let open = if ns_attrs.is_empty() {
+        "   <dc:description>\n".to_string()
+    } else {
+        format!("   <dc:description {ns_attrs}>\n")
+    };
+    format!(
+        "{open}    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n    </rdf:Alt>\n   </dc:description>\n",
+        escape(text)
+    )
+}
+
 /// Arma el documento XMP que otras aplicaciones leen como sidecar. Escribe el
 /// puntaje sólo si hay uno, y los tags en `dc:subject` y `lr:hierarchicalSubject`
 /// (los mismos planos; las jerarquías con `|` se respetan tal cual vinieran).
@@ -213,6 +261,11 @@ pub fn build_xmp(meta: &XmpMetadata) -> String {
     if !meta.tags.is_empty() {
         body.push_str(&bag_block("dc:subject", &meta.tags));
         body.push_str(&bag_block("lr:hierarchicalSubject", &meta.tags));
+    }
+    // La descripción, sólo si quedó algo tras normalizarla: una nota en blanco
+    // no deja un `dc:description` vacío.
+    if let Some(text) = normalize_description(meta.description.as_deref()) {
+        body.push_str(&description_block("", &text));
     }
 
     format!(
@@ -283,12 +336,31 @@ fn read_date_attrs(
     }
 }
 
+/// ¿El `rdf:li` declara `xml:lang="x-default"`? Es la variante preferida de un
+/// *language alternative* (`dc:description`): la que una aplicación muestra por
+/// omisión. `xml:lang` es un atributo reservado de prefijo fijo, así que se
+/// compara la clave cruda sin resolver namespaces; el valor se compara sin
+/// distinguir mayúsculas.
+fn li_lang_is_default(start: &BytesStart) -> bool {
+    start.attributes().flatten().any(|attr| {
+        let key: &str = attr.key.as_ref();
+        key == "xml:lang"
+            && attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map(|v| v.trim().eq_ignore_ascii_case("x-default"))
+                .unwrap_or(false)
+    })
+}
+
 /// Lee puntaje y tags de un documento XMP. Es tolerante a propósito:
 ///
 /// - el puntaje se toma tanto si `xmp:Rating` viene como atributo de
 ///   `rdf:Description` como si viene como elemento hijo (las dos formas que usa
 ///   digiKam según la versión);
 /// - los tags salen de `dc:subject`, y si ahí no hay, de `lr:hierarchicalSubject`;
+/// - la descripción sale de `dc:description`, preferentemente de la variante
+///   `x-default` del `rdf:Alt`, y si el documento la trae como texto plano
+///   (sin `rdf:Alt`) también se toma;
 /// - lo que no se entiende se ignora en vez de romper.
 ///
 /// No se habilita la expansión de entidades del parser: quick-xml no la hace por
@@ -303,6 +375,10 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     // `exif:DateTimeOriginal` y, si no está, se cae a `xmp:CreateDate`.
     let mut exif_date: Option<String> = None;
     let mut create_date: Option<String> = None;
+    // La descripción libre, de `dc:description`. `desc_has_default` recuerda si
+    // ya se tomó la variante `x-default` (que gana sobre cualquier otra lengua).
+    let mut description: Option<String> = None;
+    let mut desc_has_default = false;
 
     // En qué contenedor de tags y en qué texto estamos parados.
     let mut in_subject = false;
@@ -311,6 +387,12 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     let mut in_rating_elem = false;
     let mut in_exif_date = false;
     let mut in_create_date = false;
+    let mut in_dc_description = false;
+    // ¿El `rdf:li` actual es el `x-default` de un `dc:description`?
+    let mut li_is_default = false;
+    // El texto directo de un `dc:description` sin `rdf:Alt` (la forma simple que
+    // usan algunas aplicaciones), armado por tramos como el de la fecha.
+    let mut desc_direct = String::new();
     // El texto de una fecha que viene como elemento hijo, armado por tramos igual
     // que el de un `rdf:li`.
     let mut date_text = String::new();
@@ -342,9 +424,14 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     in_create_date = true;
                     date_text.clear();
                 }
+                Prop::DcDescription => {
+                    in_dc_description = true;
+                    desc_direct.clear();
+                }
                 Prop::Li => {
                     in_li = true;
                     li_text.clear();
+                    li_is_default = in_dc_description && li_lang_is_default(&e);
                 }
                 Prop::Other => {}
             },
@@ -368,6 +455,8 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     date_text.push_str(&text);
                 } else if in_li {
                     li_text.push_str(&text);
+                } else if in_dc_description {
+                    desc_direct.push_str(&text);
                 }
             }
             // Una entidad dentro de un tag o de la fecha (`&amp;`, `&#233;`): se
@@ -379,6 +468,8 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                         date_text.push(ch);
                     } else if in_li {
                         li_text.push(ch);
+                    } else if in_dc_description {
+                        desc_direct.push(ch);
                     }
                 }
             }
@@ -390,6 +481,8 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     date_text.push_str(&e);
                 } else if in_li {
                     li_text.push_str(&e);
+                } else if in_dc_description {
+                    desc_direct.push_str(&e);
                 }
             }
             Ok(Event::End(e)) => match classify_element(reader.resolver(), e.name()) {
@@ -412,6 +505,19 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     }
                     date_text.clear();
                 }
+                Prop::DcDescription => {
+                    in_dc_description = false;
+                    // Forma simple (`<dc:description>texto</dc:description>` sin
+                    // `rdf:Alt`): si el `rdf:Alt` no dejó nada, se toma el texto
+                    // directo.
+                    if description.is_none() {
+                        let value = desc_direct.trim();
+                        if !value.is_empty() {
+                            description = Some(value.to_string());
+                        }
+                    }
+                    desc_direct.clear();
+                }
                 Prop::Li => {
                     in_li = false;
                     let value = li_text.trim();
@@ -420,9 +526,19 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                             tags.push(value.to_string());
                         } else if in_hierarchical {
                             hierarchical.push(value.to_string());
+                        } else if in_dc_description {
+                            // La variante `x-default` gana sobre cualquier otra;
+                            // si no hay `x-default`, se toma la primera no vacía.
+                            if li_is_default {
+                                description = Some(value.to_string());
+                                desc_has_default = true;
+                            } else if !desc_has_default && description.is_none() {
+                                description = Some(value.to_string());
+                            }
                         }
                     }
                     li_text.clear();
+                    li_is_default = false;
                 }
                 Prop::Description | Prop::Other => {}
             },
@@ -442,6 +558,7 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
         rating,
         tags,
         capture_date: exif_date.or(create_date),
+        description,
     }
 }
 
@@ -543,18 +660,20 @@ pub fn write_sidecar_atomic(image_path: &Path, xml: &str) -> io::Result<()> {
     }
 }
 
-/// La edición que se le pide al sidecar: fijar el puntaje, las etiquetas **o** la
-/// fecha de captura. Siempre una sola a la vez, porque los otros campos se
-/// conservan tal cual vengan en el documento, sin reinterpretarlos. `Rating(None)`
-/// quita el puntaje; `Tags` con una lista vacía quita las etiquetas;
-/// `CaptureDate(None)` quita la fecha. El valor de `CaptureDate` es la fecha ya
-/// formateada para XMP (ISO 8601, posiblemente truncada: `YYYY`, `YYYY-MM` o
-/// `YYYY-MM-DDTHH:MM:SS`).
+/// La edición que se le pide al sidecar: fijar el puntaje, las etiquetas, la
+/// fecha de captura **o** la descripción. Siempre una sola a la vez, porque los
+/// otros campos se conservan tal cual vengan en el documento, sin reinterpretarlos.
+/// `Rating(None)` quita el puntaje; `Tags` con una lista vacía quita las
+/// etiquetas; `CaptureDate(None)` quita la fecha; `Description(None)` —o una nota
+/// que se normaliza a vacío— quita la descripción. El valor de `CaptureDate` es la
+/// fecha ya formateada para XMP (ISO 8601, posiblemente truncada: `YYYY`,
+/// `YYYY-MM` o `YYYY-MM-DDTHH:MM:SS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarEdit {
     Rating(Option<u8>),
     Tags(Vec<String>),
     CaptureDate(Option<String>),
+    Description(Option<String>),
 }
 
 /// Aplica una edición al documento XMP **preservando el resto del árbol**: toca
@@ -579,6 +698,7 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
         SidecarEdit::Rating(rating) => meta.rating = *rating,
         SidecarEdit::Tags(tags) => meta.tags = tags.clone(),
         SidecarEdit::CaptureDate(date) => meta.capture_date = date.clone(),
+        SidecarEdit::Description(text) => meta.description = text.clone(),
     }
     build_xmp(&meta)
 }
@@ -588,10 +708,11 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
 /// nuevo dentro del primer `rdf:Description`. Devuelve `None` cuando no puede
 /// (XML mal formado o sin `rdf:Description`), para que [`update_xmp`] regenere.
 fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
-    let (replace_rating, replace_tags, replace_date) = match edit {
-        SidecarEdit::Rating(_) => (true, false, false),
-        SidecarEdit::Tags(_) => (false, true, false),
-        SidecarEdit::CaptureDate(_) => (false, false, true),
+    let (replace_rating, replace_tags, replace_date, replace_description) = match edit {
+        SidecarEdit::Rating(_) => (true, false, false, false),
+        SidecarEdit::Tags(_) => (false, true, false, false),
+        SidecarEdit::CaptureDate(_) => (false, false, true, false),
+        SidecarEdit::Description(_) => (false, false, false, true),
     };
 
     let mut reader = NsReader::from_str(existing);
@@ -618,7 +739,13 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     continue;
                 }
                 let kind = classify_element(reader.resolver(), e.name());
-                if is_replaced(kind, replace_rating, replace_tags, replace_date) {
+                if is_replaced(
+                    kind,
+                    replace_rating,
+                    replace_tags,
+                    replace_date,
+                    replace_description,
+                ) {
                     skip_depth = 1;
                     continue;
                 }
@@ -649,7 +776,13 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     continue;
                 }
                 let kind = classify_element(reader.resolver(), e.name());
-                if is_replaced(kind, replace_rating, replace_tags, replace_date) {
+                if is_replaced(
+                    kind,
+                    replace_rating,
+                    replace_tags,
+                    replace_date,
+                    replace_description,
+                ) {
                     continue;
                 }
                 if kind == Prop::Description {
@@ -699,10 +832,17 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
 
 /// ¿Este elemento es la propiedad vieja que la edición reemplaza (y por lo tanto
 /// se descarta)?
-fn is_replaced(kind: Prop, replace_rating: bool, replace_tags: bool, replace_date: bool) -> bool {
+fn is_replaced(
+    kind: Prop,
+    replace_rating: bool,
+    replace_tags: bool,
+    replace_date: bool,
+    replace_description: bool,
+) -> bool {
     (replace_rating && kind == Prop::Rating)
         || (replace_tags && matches!(kind, Prop::Subject | Prop::Hierarchical))
         || (replace_date && matches!(kind, Prop::ExifDate | Prop::CreateDate))
+        || (replace_description && kind == Prop::DcDescription)
 }
 
 /// Reescribe el `<rdf:Description ...>` de apertura: saca el atributo canónico de
@@ -792,6 +932,15 @@ fn write_injected(writer: &mut Writer<Vec<u8>>, edit: &SidecarEdit) {
         }
         // Quitar la fecha: no se inyecta nada (la vieja ya se descartó).
         SidecarEdit::CaptureDate(None) => {}
+        // La descripción, con sus namespaces canónicos. Se normaliza acá también,
+        // así una nota en blanco no inyecta un `dc:description` vacío (y `None`,
+        // que quita la descripción, no inyecta nada: la vieja ya se descartó).
+        SidecarEdit::Description(text) => {
+            if let Some(text) = normalize_description(text.as_deref()) {
+                let ns = format!("xmlns:dc=\"{NS_DC}\" xmlns:rdf=\"{NS_RDF}\"");
+                out.extend_from_slice(description_block(&ns, &text).as_bytes());
+            }
+        }
     }
 }
 
@@ -810,6 +959,7 @@ mod tests {
             rating,
             tags: tags(t),
             capture_date: None,
+            description: None,
         }
     }
 
@@ -1272,6 +1422,7 @@ mod tests {
             rating: None,
             tags: limpio,
             capture_date: None,
+            description: None,
         });
         assert_eq!(parse_xmp(&xml).tags, tags(&["ab"]));
     }
@@ -1780,6 +1931,7 @@ mod tests {
             rating,
             tags: tags(t),
             capture_date: Some(fecha.to_string()),
+            description: None,
         }
     }
 
