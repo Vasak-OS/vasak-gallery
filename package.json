@@ -1,7 +1,7 @@
 {
   "name": "vasak-gallery",
   "private": true,
-  "version": "0.19.0",
+  "version": "0.20.0",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -29,7 +29,7 @@
     "vue-router": "^4.6.5"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "@biomejs/biome": "^2.6.12",
     "@happy-dom/global-registrator": "^21.0.4",
     "@tailwindcss/postcss": "^4.3.5",
     "@tauri-apps/cli": "~2.12.6",

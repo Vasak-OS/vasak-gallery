@@ -186,6 +186,45 @@ pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
     })
 }
 
+/// Fija la descripción o nota libre de una imagen. La normaliza (saca caracteres
+/// que XML no admite y recorta los extremos); una nota en blanco se vuelve `None`
+/// y **limpia** el campo. Escribe `dc:description` en el sidecar XMP preservando
+/// el resto del documento —puntaje, tags, fecha y demás propiedades— y refleja la
+/// nota en la cache, de forma transaccional ([`commit_sidecar_edit`]).
+///
+/// Devuelve la nota **tal como quedó guardada** (ya normalizada), para que el
+/// front muestre y propague ese valor canónico y no el texto crudo que mandó: si
+/// no, un carácter que XML no admite (p. ej. un tabulador vertical) se vería en la
+/// galería aunque en el sidecar y la cache se haya guardado sin él.
+#[tauri::command]
+pub fn set_description(
+    path: String,
+    description: Option<String>,
+) -> Result<Option<String>, String> {
+    set_description_impl(get_db(), &path, description)
+}
+
+/// El cuerpo de [`set_description`] con la base recibida, para poder probarlo
+/// sin la base global (mismo patrón que `find_duplicate_groups_impl`).
+fn set_description_impl(
+    db: &Database,
+    path: &str,
+    description: Option<String>,
+) -> Result<Option<String>, String> {
+    let description = xmp::normalize_description(description.as_deref());
+
+    commit_sidecar_edit(
+        Path::new(path),
+        SidecarEdit::Description(description.clone()),
+        || {
+            db.set_description(path, description.as_deref())
+                .map_err(|e| format!("Database error: {e}"))
+        },
+    )?;
+
+    Ok(description)
+}
+
 /// El árbol de etiquetas de toda la biblioteca, para el gestor. Cada nodo trae su
 /// ruta completa, su hoja y cuántas imágenes tienen esa etiqueta exacta; los
 /// nodos intermedios aparecen aunque nadie los tenga como etiqueta (`"viaje"`
@@ -735,6 +774,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         }
     }
 
@@ -1200,6 +1240,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         }
     }
 
@@ -1729,5 +1770,173 @@ mod tests {
         assert_eq!(en_dos.len(), 1);
         assert_eq!(en_dos[0].original_path, "/a.jpg");
         assert!(db.get_by_path("/a.jpg").unwrap().is_some());
+    }
+
+    // ── set_description: sidecar y cache se mueven juntos (#88) ───────────────
+
+    /// El mismo cierre que usa el comando `set_description` para la cache.
+    fn nota_en_cache<'a>(
+        db: &'a Database,
+        ruta: &'a Path,
+        nota: Option<&'a str>,
+    ) -> impl FnOnce() -> Result<(), String> + 'a {
+        move || {
+            db.set_description(&ruta.to_string_lossy(), nota)
+                .map_err(|e| format!("Database error: {e}"))
+        }
+    }
+
+    fn foto_indexada(db: &Database, dir: &DirTemporal) -> PathBuf {
+        let ruta = dir.imagen();
+        db.insert_or_update_media(&item(&ruta.to_string_lossy(), "2024-03-15 10:00:00"))
+            .unwrap();
+        ruta
+    }
+
+    fn nota_en_base(db: &Database, ruta: &Path) -> Option<String> {
+        db.get_by_path(&ruta.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .description
+    }
+
+    #[test]
+    fn fijar_la_descripcion_la_escribe_en_el_sidecar_y_en_la_cache() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-ok");
+        let img = foto_indexada(&db, &dir);
+
+        commit_sidecar_edit(
+            &img,
+            SidecarEdit::Description(Some("Mi nota".into())),
+            nota_en_cache(&db, &img, Some("Mi nota")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            xmp::read_sidecar(&img).unwrap().description.as_deref(),
+            Some("Mi nota")
+        );
+        assert_eq!(nota_en_base(&db, &img).as_deref(), Some("Mi nota"));
+    }
+
+    #[test]
+    fn fijar_la_descripcion_conserva_el_puntaje_y_las_etiquetas_del_sidecar() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-conserva");
+        let img = foto_indexada(&db, &dir);
+        std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
+
+        commit_sidecar_edit(
+            &img,
+            SidecarEdit::Description(Some("Nota".into())),
+            nota_en_cache(&db, &img, Some("Nota")),
+        )
+        .unwrap();
+
+        let m = xmp::read_sidecar(&img).unwrap();
+        assert_eq!(m.rating, Some(2));
+        assert_eq!(m.description.as_deref(), Some("Nota"));
+    }
+
+    #[test]
+    fn limpiar_la_descripcion_la_saca_del_sidecar_y_de_la_cache() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-limpia");
+        let img = foto_indexada(&db, &dir);
+        commit_sidecar_edit(
+            &img,
+            SidecarEdit::Description(Some("x".into())),
+            nota_en_cache(&db, &img, Some("x")),
+        )
+        .unwrap();
+
+        commit_sidecar_edit(
+            &img,
+            SidecarEdit::Description(None),
+            nota_en_cache(&db, &img, None),
+        )
+        .unwrap();
+
+        assert_eq!(xmp::read_sidecar(&img).unwrap().description, None);
+        assert_eq!(nota_en_base(&db, &img), None);
+    }
+
+    #[test]
+    fn si_la_cache_falla_la_descripcion_del_sidecar_vuelve_al_valor_previo() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-rollback");
+        let img = foto_indexada(&db, &dir);
+        commit_sidecar_edit(
+            &img,
+            SidecarEdit::Description(Some("previa".into())),
+            nota_en_cache(&db, &img, Some("previa")),
+        )
+        .unwrap();
+        let antes = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Description(Some("nueva".into())), || {
+            Err("boom".into())
+        });
+
+        assert_eq!(r, Err("boom".to_string()));
+        let despues = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
+        assert_eq!(despues, antes, "el sidecar debe quedar byte a byte igual");
+        assert_eq!(
+            xmp::read_sidecar(&img).unwrap().description.as_deref(),
+            Some("previa")
+        );
+        assert_eq!(nota_en_base(&db, &img).as_deref(), Some("previa"));
+    }
+
+    #[test]
+    fn si_la_cache_falla_y_no_habia_sidecar_la_descripcion_no_deja_ninguno() {
+        let dir = DirTemporal::nuevo("nota-sin-sidecar");
+        let img = dir.imagen();
+
+        let r = commit_sidecar_edit(&img, SidecarEdit::Description(Some("nota".into())), || {
+            Err("boom".into())
+        });
+
+        assert_eq!(r, Err("boom".to_string()));
+        assert!(!xmp::sidecar_path(&img).exists());
+    }
+
+    // ── set_description devuelve la nota canónica (CodeRabbit, #101) ──────────
+
+    #[test]
+    fn set_description_devuelve_la_nota_normalizada_y_es_la_que_se_guarda() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-canonica");
+        let img = foto_indexada(&db, &dir);
+        let ruta = img.to_string_lossy().to_string();
+
+        // Un tabulador vertical no es XML válido: el backend lo saca y recorta.
+        let r = set_description_impl(&db, &ruta, Some("  a\u{b}b  ".into())).unwrap();
+
+        assert_eq!(r.as_deref(), Some("ab"));
+        assert_eq!(nota_en_base(&db, &img).as_deref(), Some("ab"));
+        assert_eq!(
+            xmp::read_sidecar(&img).unwrap().description.as_deref(),
+            Some("ab")
+        );
+    }
+
+    #[test]
+    fn set_description_con_una_nota_en_blanco_devuelve_none_y_limpia() {
+        let db = Database::in_memory().unwrap();
+        let dir = DirTemporal::nuevo("nota-canonica-vacia");
+        let img = foto_indexada(&db, &dir);
+        let ruta = img.to_string_lossy().to_string();
+        set_description_impl(&db, &ruta, Some("previa".into())).unwrap();
+
+        assert_eq!(
+            set_description_impl(&db, &ruta, Some("\u{b} \n".into())),
+            Ok(None)
+        );
+        assert_eq!(set_description_impl(&db, &ruta, None), Ok(None));
+
+        assert_eq!(nota_en_base(&db, &img), None);
+        assert_eq!(xmp::read_sidecar(&img).unwrap().description, None);
     }
 }

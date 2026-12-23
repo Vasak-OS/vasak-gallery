@@ -197,6 +197,8 @@ components:
     tagPlaceholder: Add tag
     tagLabel: Tags
     removeTag: 'Remove tag {0}'
+    descriptionLabel: Description
+    descriptionPlaceholder: Add a description
     date:
       edit: Edit the date
       precisionLabel: Date precision
@@ -272,6 +274,7 @@ notifications:
   openError: 'Could not open: {0}'
   ratingError: 'Could not save the rating: {0}'
   tagsError: 'Could not save the tags: {0}'
+  descriptionError: 'Could not save the description: {0}'
   captureDateError: 'Could not save the date: {0}'
   shiftDatesError: 'Could not shift the dates: {0}'
 windowControls:

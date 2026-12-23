@@ -26,6 +26,11 @@ export interface MediaItem {
 	/** Etiquetas; ausente si el índice recién migrado no las trae. */
 	tags?: string[];
 	/**
+	 * La descripción o nota libre (de `dc:description` en el sidecar XMP);
+	 * `null`/ausente si la imagen no tiene nota.
+	 */
+	description?: string | null;
+	/**
 	 * Qué parte de `created_at` es real, o `null`/ausente si la derivó el escaneo
 	 * y no está fijada. Ver {@link DatePrecision}.
 	 */

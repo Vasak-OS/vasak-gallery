@@ -23,6 +23,11 @@ pub struct MediaItem {
     /// Etiquetas planas del sidecar XMP.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// La descripción o nota libre del sidecar XMP (`dc:description`); `None` si
+    /// la imagen no tiene nota. Se cachea en el índice para mostrarla sin abrir
+    /// el archivo y para que la búsqueda unificada la mire.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Precisión de la fecha de captura cuando se corrigió a mano: `"full"`,
     /// `"month"` o `"year"`. `None` cuando la fecha la derivó el escaneo del EXIF
     /// o del mtime (sin corregir). Un valor presente también marca la fecha como
@@ -73,6 +78,18 @@ fn tags_to_json(tags: &[String]) -> Option<String> {
     }
 }
 
+/// Normaliza una descripción para la columna `description`: una nota vacía o en
+/// blanco se guarda como `NULL`, no como cadena vacía. Así, en el `COALESCE` del
+/// upsert, un reindexado sin nota conserva la que ya estaba en vez de borrarla
+/// (el borrado autoritativo pasa por `set_description`, igual que con los tags).
+fn description_to_db(description: &Option<String>) -> Option<String> {
+    description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Un campo del filtro, ya recortado y sólo si trae algo: un espacio en blanco
 /// no es un filtro.
 fn non_empty(value: &Option<String>) -> Option<&str> {
@@ -93,13 +110,13 @@ fn escape_like(value: &str) -> String {
 /// Las columnas, en el orden que esperan `row_to_item` y todas las consultas.
 /// Centralizarlo evita que un `SELECT` quede desalineado con el mapeo de filas.
 const MEDIA_COLUMNS: &str =
-    "id, original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision";
+    "id, original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision, description";
 
 /// Las mismas columnas que `MEDIA_COLUMNS`, en el mismo orden, pero calificadas
 /// con el alias `m` de `media_items`: las usa el `JOIN` que trae los ítems de un
 /// álbum, donde un `id` suelto sería ambiguo con `album_items`.
 const MEDIA_COLUMNS_M: &str =
-    "m.id, m.original_path, m.thumbnail_path, m.media_type, m.created_at, m.file_size, m.rating, m.tags, m.date_precision";
+    "m.id, m.original_path, m.thumbnail_path, m.media_type, m.created_at, m.file_size, m.rating, m.tags, m.date_precision, m.description";
 
 fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
     // `rating` se guarda como INTEGER: se lee tolerante y sólo se acepta 0–5.
@@ -122,6 +139,8 @@ fn row_to_item(row: &Row) -> SqliteResult<MediaItem> {
         tags,
         // `date_precision` es texto; `NULL` significa fecha derivada del escaneo.
         date_precision: row.get(8)?,
+        // `description` es texto; `NULL` o vacío significa «sin nota».
+        description: row.get(9)?,
     })
 }
 
@@ -340,6 +359,13 @@ impl Database {
         if !existing.contains("date_precision") {
             conn.execute("ALTER TABLE media_items ADD COLUMN date_precision TEXT", [])?;
         }
+        // Descripción o nota libre del sidecar XMP (`dc:description`), cacheada
+        // para mostrarla y para la búsqueda unificada. `NULL` en los videos, en
+        // las fotos sin nota y en las filas anteriores a esta columna, hasta que
+        // el próximo escaneo la copie del sidecar.
+        if !existing.contains("description") {
+            conn.execute("ALTER TABLE media_items ADD COLUMN description TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -368,8 +394,8 @@ impl Database {
     /// sentencia ni su semántica de `COALESCE`.
     fn insert_or_update_media_conn(conn: &Connection, item: &MediaItem) -> SqliteResult<()> {
         conn.execute(
-            "INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size, rating, tags, date_precision, description)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(original_path) DO UPDATE SET
                 thumbnail_path = excluded.thumbnail_path,
                 media_type = excluded.media_type,
@@ -379,7 +405,8 @@ impl Database {
                 END,
                 rating = COALESCE(excluded.rating, media_items.rating),
                 tags = COALESCE(excluded.tags, media_items.tags),
-                date_precision = COALESCE(excluded.date_precision, media_items.date_precision)",
+                date_precision = COALESCE(excluded.date_precision, media_items.date_precision),
+                description = COALESCE(excluded.description, media_items.description)",
             params![
                 &item.original_path,
                 &item.thumbnail_path,
@@ -389,6 +416,7 @@ impl Database {
                 item.rating,
                 tags_to_json(&item.tags),
                 &item.date_precision,
+                description_to_db(&item.description),
             ],
         )?;
         Ok(())
@@ -424,7 +452,7 @@ impl Database {
         conn.query_row(
             &format!("SELECT {MEDIA_COLUMNS}, mtime FROM media_items WHERE original_path = ?1"),
             params![path],
-            |row| Ok((row_to_item(row)?, row.get::<_, Option<i64>>(9)?)),
+            |row| Ok((row_to_item(row)?, row.get::<_, Option<i64>>(10)?)),
         )
         .optional()
     }
@@ -455,6 +483,26 @@ impl Database {
         conn.execute(
             "UPDATE media_items SET tags = ?1 WHERE original_path = ?2",
             params![tags_to_json(tags), path],
+        )?;
+        Ok(())
+    }
+
+    /// Fija la descripción de una imagen ya indexada, sin tocar sus otros campos.
+    /// Una nota vacía o en blanco deja la columna en `NULL` (sin descripción). No
+    /// hace nada si la ruta no está en el índice.
+    pub fn set_description(&self, path: &str, description: Option<&str>) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        Self::set_description_conn(&conn, path, description)
+    }
+
+    fn set_description_conn(
+        conn: &Connection,
+        path: &str,
+        description: Option<&str>,
+    ) -> SqliteResult<()> {
+        conn.execute(
+            "UPDATE media_items SET description = ?1 WHERE original_path = ?2",
+            params![description_to_db(&description.map(str::to_string)), path],
         )?;
         Ok(())
     }
@@ -648,11 +696,13 @@ impl Database {
 
         Self::insert_or_update_media_conn(&tx, entry.item)?;
 
-        // Puntaje y tags autoritativos sólo si hubo sidecar legible (incluso
-        // vaciándolos): el alta los dejó con el `COALESCE` que preserva lo viejo.
+        // Puntaje, tags y descripción autoritativos sólo si hubo sidecar legible
+        // (incluso vaciándolos): el alta los dejó con el `COALESCE` que preserva
+        // lo viejo.
         if entry.apply_metadata {
             Self::set_rating_conn(&tx, path, entry.item.rating)?;
             Self::set_tags_conn(&tx, path, &entry.item.tags)?;
+            Self::set_description_conn(&tx, path, entry.item.description.as_deref())?;
         }
 
         // Ubicación: toda imagen leída se marca comprobada (con GPS o sin él); un
@@ -743,11 +793,11 @@ impl Database {
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEDIA_COLUMNS}, phash FROM media_items WHERE phash IS NOT NULL"
         ))?;
-        // `row_to_item` lee las columnas 0..=8; el `phash` es la 9.
+        // `row_to_item` lee las columnas 0..=9; el `phash` es la 10.
         let rows: Vec<(MediaItem, u64)> = stmt
             .query_map([], |row| {
                 let item = row_to_item(row)?;
-                let stored: i64 = row.get(9)?;
+                let stored: i64 = row.get(10)?;
                 Ok((item, stored as u64))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -787,13 +837,13 @@ impl Database {
              WHERE lat IS NOT NULL AND lon IS NOT NULL \
              ORDER BY created_at DESC"
         ))?;
-        // `row_to_item` lee las columnas 0..=8; la latitud es la 9 y la
-        // longitud la 10.
+        // `row_to_item` lee las columnas 0..=9; la latitud es la 10 y la
+        // longitud la 11.
         let items = stmt
             .query_map([], |row| {
                 let item = row_to_item(row)?;
-                let lat: f64 = row.get(9)?;
-                let lon: f64 = row.get(10)?;
+                let lat: f64 = row.get(10)?;
+                let lon: f64 = row.get(11)?;
                 Ok(GeolocatedItem { item, lat, lon })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -811,10 +861,16 @@ impl Database {
         let mut args: Vec<String> = Vec::new();
 
         if let Some(name) = non_empty(&filter.query) {
+            // La búsqueda unificada mira el nombre del archivo **y** la
+            // descripción: una foto entra si el texto aparece en cualquiera de los
+            // dos. `description` puede ser `NULL`; `COALESCE` la trata como vacía.
             sql.push_str(&format!(
-                " AND ulower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'"
+                " AND (ulower({SQL_BASENAME}) LIKE '%' || ? || '%' ESCAPE '\\'\
+                 OR ulower(COALESCE(description, '')) LIKE '%' || ? || '%' ESCAPE '\\')"
             ));
-            args.push(escape_like(&name.to_lowercase()));
+            let needle = escape_like(&name.to_lowercase());
+            args.push(needle.clone());
+            args.push(needle);
         }
         if let Some(folder) = non_empty(&filter.folder) {
             sql.push_str(&format!(
@@ -1108,6 +1164,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         }
     }
 
@@ -3197,5 +3254,334 @@ mod tests {
             rutas_del_album(&db, album),
             vec!["/valida.jpg", "/otra.jpg"]
         );
+    }
+
+    // --- Descripción o nota por elemento (#88) --------------------------------
+
+    fn con_nota(path: &str, nota: Option<&str>) -> MediaItem {
+        let mut it = item(path, "image", "2024-01-01 10:00:00");
+        it.description = nota.map(str::to_string);
+        it
+    }
+
+    fn nota_de(db: &Database, path: &str) -> Option<String> {
+        db.get_by_path(path).unwrap().unwrap().description
+    }
+
+    fn buscar(db: &Database, texto: &str) -> Vec<String> {
+        nombres(
+            db,
+            MediaFilter {
+                query: s(texto),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn una_base_vieja_sin_la_columna_description_se_migra_y_conserva_sus_filas() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO media_items (original_path, thumbnail_path, media_type, created_at, file_size)
+            VALUES ('/vieja.jpg', '/vieja.thumb', 'image', '2023-01-01 00:00:00', 7);",
+        )
+        .unwrap();
+
+        let db = Database::from_connection(conn).unwrap();
+
+        let fila = db.get_by_path("/vieja.jpg").unwrap().unwrap();
+        assert_eq!(fila.file_size, 7);
+        assert_eq!(fila.description, None);
+        db.set_description("/vieja.jpg", Some("nota")).unwrap();
+        assert_eq!(nota_de(&db, "/vieja.jpg").as_deref(), Some("nota"));
+    }
+
+    #[test]
+    fn migrar_dos_veces_la_columna_description_no_rompe_ni_borra_la_nota() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("conservada")))
+            .unwrap();
+        db.init_tables().unwrap();
+        db.init_tables().unwrap();
+        assert_eq!(nota_de(&db, "/a.jpg").as_deref(), Some("conservada"));
+    }
+
+    #[test]
+    fn set_description_fija_la_nota_sin_tocar_los_otros_campos() {
+        let db = Database::in_memory().unwrap();
+        let mut it = item("/a.jpg", "image", "2024-01-01 10:00:00");
+        it.rating = Some(4);
+        it.tags = vec!["playa".into()];
+        db.insert_or_update_media(&it).unwrap();
+
+        db.set_description("/a.jpg", Some("Mi nota")).unwrap();
+
+        let fila = db.get_by_path("/a.jpg").unwrap().unwrap();
+        assert_eq!(fila.description.as_deref(), Some("Mi nota"));
+        assert_eq!(fila.rating, Some(4));
+        assert_eq!(fila.tags, vec!["playa"]);
+    }
+
+    #[test]
+    fn set_description_con_none_o_en_blanco_limpia_la_nota() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("x")))
+            .unwrap();
+
+        db.set_description("/a.jpg", None).unwrap();
+        assert_eq!(nota_de(&db, "/a.jpg"), None);
+
+        db.set_description("/a.jpg", Some("otra")).unwrap();
+        db.set_description("/a.jpg", Some("  \n ")).unwrap();
+        assert_eq!(
+            nota_de(&db, "/a.jpg"),
+            None,
+            "un blanco se guarda como NULL"
+        );
+    }
+
+    #[test]
+    fn set_description_en_una_ruta_desconocida_no_hace_nada() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("x")))
+            .unwrap();
+
+        db.set_description("/otra.jpg", Some("nota")).unwrap();
+
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.get_by_path("/otra.jpg").unwrap().is_none());
+        assert_eq!(nota_de(&db, "/a.jpg").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn el_alta_guarda_la_descripcion_del_item() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("  con espacios  ")))
+            .unwrap();
+        assert_eq!(nota_de(&db, "/a.jpg").as_deref(), Some("con espacios"));
+    }
+
+    #[test]
+    fn reindexar_sin_descripcion_conserva_la_vieja() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("vieja")))
+            .unwrap();
+
+        db.insert_or_update_media(&con_nota("/a.jpg", None))
+            .unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("   ")))
+            .unwrap();
+
+        assert_eq!(nota_de(&db, "/a.jpg").as_deref(), Some("vieja"));
+    }
+
+    #[test]
+    fn reindexar_con_una_descripcion_nueva_la_reemplaza() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("vieja")))
+            .unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("nueva")))
+            .unwrap();
+        assert_eq!(nota_de(&db, "/a.jpg").as_deref(), Some("nueva"));
+    }
+
+    #[test]
+    fn index_entry_atomic_con_sidecar_aplica_la_descripcion_incluso_para_limpiarla() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("vieja")))
+            .unwrap();
+
+        // Con sidecar legible y sin nota: es autoritativo y la limpia.
+        let sin_nota = con_nota("/a.jpg", None);
+        db.index_entry_atomic(&entry_for(&sin_nota, true, RELIABLE_PHASH, (1, 1)))
+            .unwrap();
+        assert_eq!(nota_de(&db, "/a.jpg"), None);
+
+        // Con sidecar legible y con nota: la guarda.
+        let con = con_nota("/a.jpg", Some("del sidecar"));
+        db.index_entry_atomic(&entry_for(&con, true, RELIABLE_PHASH, (2, 2)))
+            .unwrap();
+        assert_eq!(nota_de(&db, "/a.jpg").as_deref(), Some("del sidecar"));
+    }
+
+    #[test]
+    fn index_entry_atomic_sin_sidecar_conserva_la_descripcion_de_la_cache() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("en cache")))
+            .unwrap();
+
+        let sin_nota = con_nota("/a.jpg", None);
+        db.index_entry_atomic(&entry_for(&sin_nota, false, RELIABLE_PHASH, (1, 1)))
+            .unwrap();
+
+        assert_eq!(nota_de(&db, "/a.jpg").as_deref(), Some("en cache"));
+    }
+
+    #[test]
+    fn la_busqueda_encuentra_una_foto_por_su_descripcion() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/f/uno.jpg", Some("Cumpleaños de la abuela")))
+            .unwrap();
+        db.insert_or_update_media(&con_nota("/f/dos.jpg", None))
+            .unwrap();
+
+        assert_eq!(buscar(&db, "abuela"), vec!["uno.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_sigue_encontrando_por_nombre_y_mezcla_nombre_y_descripcion() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/f/torta.jpg", None))
+            .unwrap();
+        let mut otra = con_nota("/f/otra.jpg", Some("una torta enorme"));
+        otra.created_at = "2024-02-02 10:00:00".into();
+        db.insert_or_update_media(&otra).unwrap();
+        db.insert_or_update_media(&con_nota("/f/nada.jpg", Some("sin relación")))
+            .unwrap();
+
+        // `otra.jpg` es más nueva, así que sale primero.
+        assert_eq!(buscar(&db, "torta"), vec!["otra.jpg", "torta.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_en_la_descripcion_no_distingue_mayusculas_ni_acentos_de_unicode() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/f/a.jpg", Some("ÁRBOL de Navidad")))
+            .unwrap();
+        assert_eq!(buscar(&db, "árbol"), vec!["a.jpg"]);
+        assert_eq!(buscar(&db, "NAVIDAD"), vec!["a.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_por_descripcion_se_combina_con_los_otros_filtros() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/f/foto.jpg", Some("mar azul")))
+            .unwrap();
+        let mut video = con_nota("/f/clip.mp4", Some("mar azul"));
+        video.media_type = "video".into();
+        db.insert_or_update_media(&video).unwrap();
+        db.insert_or_update_media(&con_nota("/g/otra.jpg", Some("mar azul")))
+            .unwrap();
+
+        let r = nombres(
+            &db,
+            MediaFilter {
+                query: s("azul"),
+                media_type: s("image"),
+                folder: s("/f"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r, vec!["foto.jpg"]);
+    }
+
+    #[test]
+    fn los_comodines_like_en_la_busqueda_por_descripcion_se_toman_literales() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/f/pct.jpg", Some("100% listo")))
+            .unwrap();
+        db.insert_or_update_media(&con_nota("/f/guion.jpg", Some("a_b")))
+            .unwrap();
+        db.insert_or_update_media(&con_nota("/f/otra.jpg", Some("axb listo")))
+            .unwrap();
+
+        assert_eq!(buscar(&db, "%"), vec!["pct.jpg"]);
+        assert_eq!(buscar(&db, "a_b"), vec!["guion.jpg"]);
+        assert_eq!(buscar(&db, "100%"), vec!["pct.jpg"]);
+    }
+
+    #[test]
+    fn una_aguja_que_no_esta_ni_en_el_nombre_ni_en_la_nota_no_devuelve_nada() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/f/a.jpg", Some("hola")))
+            .unwrap();
+        assert!(buscar(&db, "chau").is_empty());
+    }
+
+    // Con la columna nueva se corrieron los índices de las columnas que se leen
+    // detrás de `row_to_item`: lat/lon, phash y mtime tienen que seguir bien.
+
+    #[test]
+    fn con_descripcion_el_mapa_sigue_leyendo_lat_y_lon_en_su_lugar() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("con nota")))
+            .unwrap();
+        db.set_coordinates("/a.jpg", punto(-34.5, -58.25)).unwrap();
+
+        let mapa = db.geolocated().unwrap();
+
+        assert_eq!(mapa.len(), 1);
+        assert_eq!((mapa[0].lat, mapa[0].lon), (-34.5, -58.25));
+        assert_eq!(mapa[0].item.description.as_deref(), Some("con nota"));
+        assert_eq!(mapa[0].item.original_path, "/a.jpg");
+    }
+
+    #[test]
+    fn con_descripcion_los_duplicados_siguen_leyendo_el_phash_en_su_lugar() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("nota a")))
+            .unwrap();
+        db.insert_or_update_media(&con_nota("/b.jpg", Some("nota b")))
+            .unwrap();
+        db.set_phash("/a.jpg", 0b1010).unwrap();
+        db.set_phash("/b.jpg", 0b1010).unwrap();
+
+        let grupos = db.duplicate_groups(0).unwrap();
+
+        assert_eq!(grupos.len(), 1);
+        let mut notas: Vec<_> = grupos[0]
+            .iter()
+            .map(|i| i.description.clone().unwrap())
+            .collect();
+        notas.sort();
+        assert_eq!(notas, vec!["nota a", "nota b"]);
+        assert!(db.images_missing_phash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn con_descripcion_entry_with_mtime_sigue_devolviendo_el_mtime() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("nota")))
+            .unwrap();
+        db.set_signature("/a.jpg", 123_456, 789).unwrap();
+
+        let (fila, mtime) = db.entry_with_mtime("/a.jpg").unwrap().unwrap();
+
+        assert_eq!(mtime, Some(123_456));
+        assert_eq!(fila.file_size, 789);
+        assert_eq!(fila.description.as_deref(), Some("nota"));
+    }
+
+    #[test]
+    fn la_descripcion_viaja_en_los_ids_de_un_album() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("en álbum")))
+            .unwrap();
+        let id = db.get_by_path("/a.jpg").unwrap().unwrap().id;
+        let album = db.create_album("A").unwrap();
+        db.add_items_to_album(album, &[id]).unwrap();
+
+        let items = db.album_items(album).unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].description.as_deref(), Some("en álbum"));
+    }
+
+    #[test]
+    fn la_descripcion_se_serializa_en_el_json_del_item() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_nota("/a.jpg", Some("json")))
+            .unwrap();
+        let json = serde_json::to_value(db.get_by_path("/a.jpg").unwrap().unwrap()).unwrap();
+        assert_eq!(json["description"], "json");
     }
 }

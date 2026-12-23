@@ -34,6 +34,7 @@ import {
 	SeekBar,
 	SegmentedControl,
 	Slider,
+	TextArea,
 	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
@@ -50,6 +51,7 @@ import {
 	addTag,
 	MAX_RATING,
 	nextRating,
+	normalizeDescription,
 	removeTag,
 	useMediaMetadata,
 } from '@/composables/useMediaMetadata';
@@ -277,11 +279,30 @@ function resetControlsTimer() {
 
 // ─── Puntaje y etiquetas (solo imágenes) ──────────────────────────────────────
 
-const { saveRating, saveTags } = useMediaMetadata();
+const { saveRating, saveTags, saveDescription } = useMediaMetadata();
 
 const rating = ref<number | null>(null);
 const tags = ref<string[]>([]);
 const newTag = ref('');
+/** El borrador de la descripción, que se guarda al salir del campo. */
+const description = ref('');
+/**
+ * Los guardados de la descripción se serializan en una cola, como los de las
+ * etiquetas: si dos ediciones rápidas salieran en paralelo podrían escribirse al
+ * revés y ganar la vieja.
+ */
+let descriptionQueue: Promise<unknown> = Promise.resolve();
+/**
+ * El último valor de descripción **pedido a guardar**, ya normalizado, **por
+ * foto** (clave `photoKey`). Se compara contra él —no contra el prop, que llega
+ * atrasado— para no re-guardar lo mismo y para que una restauración al valor
+ * viejo, hecha antes de que vuelva un guardado anterior, igual se guarde. Es por
+ * foto y no un único valor: si no, navegar a otra foto y volver con un guardado
+ * de la primera todavía en vuelo reseteaba la comparación desde el prop atrasado,
+ * y ese guardado pendiente podía pisar una restauración posterior. Sin entrada
+ * para una foto, lo confirmado es el prop ([`confirmedDescription`]).
+ */
+const requestedDescriptions = new Map<string, string | null>();
 
 /**
  * Sincroniza el estado local con `currentItem`. Con la misma foto y guardados
@@ -292,6 +313,20 @@ const newTag = ref('');
  */
 function syncMetadata(keepPendingTags = false) {
 	rating.value = props.currentItem?.rating ?? null;
+	// El borrador de la descripción se descarta sólo al cambiar de foto (cuando
+	// `keepPendingTags` es `false`): con la misma foto, lo que llega es el eco de
+	// un guardado y pisarlo borraría lo que se está escribiendo.
+	if (!keepPendingTags) {
+		// Al cambiar de foto el borrador muestra el último valor pedido para ESA
+		// foto si hay uno en vuelo (volver a ella no lo pierde), y si no, su nota
+		// confirmada. No se resetea nada global: la comparación es por foto.
+		const item = props.currentItem;
+		const key = item ? photoKey(item) : null;
+		description.value =
+			key && requestedDescriptions.has(key)
+				? (requestedDescriptions.get(key) ?? '')
+				: (item?.description ?? '');
+	}
 	if (keepPendingTags && pendingFor(props.currentItem) > 0) return;
 	tags.value = [...(props.currentItem?.tags ?? [])];
 }
@@ -393,6 +428,69 @@ async function submitTag() {
 	const next = addTag(tags.value, newTag.value);
 	newTag.value = '';
 	if (next.length !== tags.value.length) await updateTags(next);
+}
+
+/** La nota confirmada de una foto (la del padre si está, si no la del ítem), normalizada. */
+function confirmedDescription(item: MediaItem) {
+	return normalizeDescription(
+		props.items.find((i) => i.id === item.id)?.description ?? item.description ?? null
+	);
+}
+
+/** El último valor pedido para una foto si hay uno en vuelo; si no, su nota confirmada. */
+function requestedDescriptionFor(item: MediaItem) {
+	const key = photoKey(item);
+	return requestedDescriptions.has(key)
+		? (requestedDescriptions.get(key) ?? null)
+		: confirmedDescription(item);
+}
+
+/**
+ * Guarda la descripción al salir del campo. Normaliza antes de comparar, así un
+ * blur sin cambios reales —o que sólo agregó o sacó espacios— no escribe el
+ * sidecar de nuevo. La comparación es contra el **último valor pedido de esa foto**
+ * (no contra el prop, que llega atrasado): si se escribe «nueva», sale el guardado,
+ * y antes de que vuelva —incluso tras navegar a otra foto y volver— se restaura
+ * «vieja» y se vuelve a salir, ese segundo blur igual guarda «vieja» en vez de
+ * saltearlo. Los guardados se encadenan para que lleguen en orden.
+ *
+ * El eco de un guardado sólo se pinta si no lo superó una edición más nueva de esa
+ * foto, y en el campo sólo si se sigue en ella; si no, el estado local no se toca
+ * (la grilla igual se actualiza por id). Una nota vacía limpia el campo (`null`).
+ */
+async function commitDescription() {
+	const target = props.currentItem;
+	if (!target) return;
+	const key = photoKey(target);
+	const next = normalizeDescription(description.value);
+	if (next === requestedDescriptionFor(target)) return;
+	requestedDescriptions.set(key, next);
+	const request = descriptionQueue.then(() => saveDescription(target.original_path, next));
+	descriptionQueue = request.catch(() => undefined);
+	const saved = await request;
+	// ¿Otra edición más nueva de ESTA foto reemplazó a la que se estaba guardando?
+	const superseded = requestedDescriptions.get(key) !== next;
+	if (saved === undefined) {
+		// Falló y nada más nuevo lo reemplazó: se vuelve a la nota confirmada (en la
+		// comparación siempre, y en el campo sólo si se sigue en esa foto).
+		if (!superseded) {
+			const confirmed = confirmedDescription(target);
+			requestedDescriptions.set(key, confirmed);
+			if (isSamePhoto(props.currentItem, target)) description.value = confirmed ?? '';
+		}
+		return;
+	}
+	if (!superseded) {
+		requestedDescriptions.set(key, saved);
+		if (isSamePhoto(props.currentItem, target)) description.value = saved ?? '';
+	}
+	emitUpdated(target, { description: saved });
+}
+
+/** Al salir del campo de descripción (el `TextArea` es `lazy`): toma el valor y guarda. */
+function onDescriptionChange(value: string) {
+	description.value = value;
+	void commitDescription();
 }
 
 function starLabel(star: number) {
@@ -899,6 +997,22 @@ const mediaSrc = computed(() =>
             />
           </div>
 
+          <!-- ── Descripción / nota ──
+               Nota libre por foto, guardada en `dc:description` del sidecar XMP.
+               El `TextArea` es `lazy`: avisa al salir del campo, no en cada tecla,
+               así cada edición es un solo guardado. -->
+          <div class="flex flex-col gap-1 border-t border-ui-line pt-2" data-description>
+            <TextArea
+              :model-value="description"
+              :rows="2"
+              lazy
+              :maxlength="2000"
+              :aria-label="t('components.lightbox.descriptionLabel')"
+              :placeholder="t('components.lightbox.descriptionPlaceholder')"
+              @update:model-value="onDescriptionChange"
+            />
+          </div>
+
           <!-- ── Fecha de captura ──
                Cerrada muestra la fecha tal cual es (sólo el año, el año y el mes,
                o completa); abierta deja corregirla y elegir hasta dónde es real. -->
@@ -1102,6 +1216,27 @@ const mediaSrc = computed(() =>
             @pause="onVideoPause"
             @error="onVideoError"
           />
+
+          <!-- ── Descripción / nota (también en video) ──
+               La misma nota libre que las imágenes, guardada en `dc:description`
+               del sidecar; el estado y el guardado son los mismos (agnósticos al
+               tipo). Va arriba a la izquierda para no pelearse con los controles
+               de abajo; con el `TextArea` enfocado el teclado es del campo (ver
+               `isEditableTarget`), así el espacio escribe en vez de pausar. -->
+          <div
+            class="absolute left-4 top-16 z-10 flex min-w-0 max-w-sm flex-col gap-1 rounded-corner-m border border-ui-line bg-ui-overlay p-2 shadow-surface-s"
+            data-description
+          >
+            <TextArea
+              :model-value="description"
+              :rows="2"
+              lazy
+              :maxlength="2000"
+              :aria-label="t('components.lightbox.descriptionLabel')"
+              :placeholder="t('components.lightbox.descriptionPlaceholder')"
+              @update:model-value="onDescriptionChange"
+            />
+          </div>
 
           <!-- Error state: el vacío de la librería, con el icono del tema donde
                había un 🎬 escrito. -->

@@ -186,10 +186,14 @@ fn apply_sidecar_to_cache(
         return Ok(());
     }
     if let Some(meta) = crate::indexer::xmp::read_sidecar(path) {
-        if meta.rating != existing.rating || meta.tags != existing.tags {
+        if meta.rating != existing.rating
+            || meta.tags != existing.tags
+            || meta.description != existing.description
+        {
             let key = path.to_str().unwrap_or("");
             db.set_rating(key, meta.rating)?;
             db.set_tags(key, &meta.tags)?;
+            db.set_description(key, meta.description.as_deref())?;
         }
     }
     Ok(())
@@ -365,18 +369,18 @@ fn process_candidate(
             }
         };
 
-        // El sidecar XMP es la fuente de verdad del puntaje y los tags. `Some`
-        // —aunque venga vacío, con el puntaje o los tags borrados— se aplica
-        // autoritativo (puede limpiar); `None` —sin sidecar o ilegible— conserva lo
-        // que haya en la cache.
+        // El sidecar XMP es la fuente de verdad del puntaje, los tags y la
+        // descripción. `Some` —aunque venga vacío, con el puntaje, los tags o la
+        // nota borrados— se aplica autoritativo (puede limpiar); `None` —sin
+        // sidecar o ilegible— conserva lo que haya en la cache.
         let sidecar = if media_type == "image" {
             crate::indexer::xmp::read_sidecar(path)
         } else {
             None
         };
-        let (rating, tags) = match &sidecar {
-            Some(meta) => (meta.rating, meta.tags.clone()),
-            None => (None, Vec::new()),
+        let (rating, tags, description) = match &sidecar {
+            Some(meta) => (meta.rating, meta.tags.clone(), meta.description.clone()),
+            None => (None, Vec::new(), None),
         };
 
         let item = MediaItem {
@@ -391,6 +395,7 @@ fn process_candidate(
             // El escaneo deriva la fecha del EXIF/mtime: no la fija. Si la foto
             // ya tiene una fecha corregida, el upsert la conserva (no la pisa).
             date_precision: None,
+            description,
         };
 
         // El alta de la fila, sus datos derivados (puntaje/tags del sidecar,
@@ -617,6 +622,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         })
         .unwrap();
     }
@@ -824,6 +830,7 @@ mod tests {
             rating: None,
             tags: Vec::new(),
             date_precision: None,
+            description: None,
         })
         .unwrap();
         db.set_signature(&ruta, mtime, size).unwrap();
@@ -1396,5 +1403,189 @@ mod tests {
             std::path::Path::new(&item.thumbnail_path).exists(),
             "la miniatura de la fila debe existir en disco"
         );
+    }
+
+    // --- La descripción del sidecar (#88): se lee al escanear y se reconcilia ----
+
+    /// Escribe el sidecar de `foto` con `dc:description` (o sin ella) y con el
+    /// puntaje dado, como lo dejaría otra app.
+    fn escribir_nota(foto: &Path, nota: Option<&str>, rating: Option<u8>) {
+        use crate::indexer::xmp::{update_xmp, write_sidecar_atomic, SidecarEdit};
+        let xml = update_xmp("", &SidecarEdit::Rating(rating));
+        let xml = update_xmp(&xml, &SidecarEdit::Description(nota.map(str::to_string)));
+        write_sidecar_atomic(foto, &xml).unwrap();
+    }
+
+    fn nota(db: &Database, foto: &Path) -> Option<String> {
+        db.get_by_path(foto.to_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .description
+    }
+
+    fn fila(db: &Database, foto: &Path) -> MediaItem {
+        db.get_by_path(foto.to_str().unwrap()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn escanear_una_imagen_con_sidecar_lee_su_descripcion_a_la_base() {
+        let tmp = Temp::new("nota-alta");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        escribir_nota(&foto, Some("Cumpleaños de la abuela 🎂"), Some(4));
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        assert_eq!(
+            nota(&db, &foto).as_deref(),
+            Some("Cumpleaños de la abuela 🎂")
+        );
+        assert_eq!(puntaje(&db, &foto), Some(4));
+    }
+
+    #[test]
+    fn escanear_una_imagen_sin_nota_en_el_sidecar_deja_la_descripcion_en_null() {
+        let tmp = Temp::new("nota-sin");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        escribir_nota(&foto, None, Some(2));
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        assert_eq!(nota(&db, &foto), None);
+    }
+
+    #[test]
+    fn escanear_una_imagen_sin_sidecar_deja_la_descripcion_en_null() {
+        let tmp = Temp::new("nota-sin-sidecar");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        assert_eq!(nota(&db, &foto), None);
+    }
+
+    #[test]
+    fn reprocesar_con_el_sidecar_sin_nota_limpia_la_descripcion_vieja() {
+        let tmp = Temp::new("nota-reproc-limpia");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        escribir_nota(&foto, Some("vieja"), None);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        assert_eq!(nota(&db, &foto).as_deref(), Some("vieja"));
+        // Otra app borró la nota: sidecar legible, sin `dc:description`.
+        escribir_nota(&foto, None, None);
+        invalidar_firma_guardada(&db, &foto);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        assert_eq!(nota(&db, &foto), None);
+    }
+
+    #[test]
+    fn reprocesar_sin_sidecar_conserva_la_descripcion_de_la_cache() {
+        let tmp = Temp::new("nota-reproc-conserva");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_description(foto.to_str().unwrap(), Some("en cache"))
+            .unwrap();
+        invalidar_firma_guardada(&db, &foto);
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        assert_eq!(nota(&db, &foto).as_deref(), Some("en cache"));
+    }
+
+    #[test]
+    fn apply_sidecar_to_cache_toma_la_descripcion_nueva_del_sidecar() {
+        let tmp = Temp::new("nota-apply-cambia");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_description(foto.to_str().unwrap(), Some("vieja"))
+            .unwrap();
+        // Sólo difiere la nota: puntaje (ninguno) y tags (ninguno) coinciden.
+        escribir_nota(&foto, Some("nueva"), None);
+        let existing = fila(&db, &foto);
+
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
+
+        let despues = fila(&db, &foto);
+        assert_eq!(despues.description.as_deref(), Some("nueva"));
+        assert_eq!(despues.rating, None);
+    }
+
+    #[test]
+    fn apply_sidecar_to_cache_agrega_la_descripcion_a_una_fila_que_no_la_tenia() {
+        let tmp = Temp::new("nota-apply-agrega");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        escribir_nota(&foto, Some("agregada"), None);
+        let existing = fila(&db, &foto);
+        assert_eq!(existing.description, None);
+
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
+
+        assert_eq!(nota(&db, &foto).as_deref(), Some("agregada"));
+    }
+
+    #[test]
+    fn apply_sidecar_to_cache_limpia_la_descripcion_si_el_sidecar_ya_no_la_tiene() {
+        let tmp = Temp::new("nota-apply-limpia");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        db.set_description(foto.to_str().unwrap(), Some("vieja"))
+            .unwrap();
+        escribir_nota(&foto, None, None);
+        let existing = fila(&db, &foto);
+
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
+
+        assert_eq!(nota(&db, &foto), None);
+    }
+
+    #[test]
+    fn apply_sidecar_to_cache_sin_diferencias_no_toca_la_fila() {
+        let tmp = Temp::new("nota-apply-igual");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        escribir_nota(&foto, Some("igual"), Some(3));
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        let existing = fila(&db, &foto);
+
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
+
+        let despues = fila(&db, &foto);
+        assert_eq!(despues.description, existing.description);
+        assert_eq!(despues.rating, existing.rating);
+        assert_eq!(despues.tags, existing.tags);
+    }
+
+    #[test]
+    fn apply_sidecar_to_cache_ignora_lo_que_no_es_imagen() {
+        let tmp = Temp::new("nota-apply-video");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        escribir_nota(&foto, Some("no debería copiarse"), None);
+        let existing = fila(&db, &foto);
+
+        apply_sidecar_to_cache(&db, &foto, "video", &existing).unwrap();
+
+        assert_eq!(nota(&db, &foto), None);
     }
 }

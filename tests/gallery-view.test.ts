@@ -16,10 +16,11 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { ActionButton, Chip, PageHeader } from '@vasakgroup/vue-libvasak';
+import { ActionButton, Chip, PageHeader, SearchField } from '@vasakgroup/vue-libvasak';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import Lightbox from '@/components/Lightbox.vue';
+import ImageGrid from '@/components/ImageGrid.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { MediaItem } from '@/types/gallery';
 import GalleryView from '@/views/GalleryView.vue';
@@ -242,6 +243,73 @@ describe('editar las etiquetas desde el visor', () => {
 		const before = searches();
 
 		wrapper.findComponent(Lightbox).vm.$emit('metadata-updated', edited);
+		await flushPromises();
+
+		expect(searches()).toBe(before);
+	});
+});
+
+describe('editar la descripción desde el visor con una búsqueda de texto', () => {
+	const searches = () => argumentosDe('search_media').length;
+	const conNota: MediaItem = { ...anItem, description: 'mar azul', rating: 2 };
+
+	/** Vista con la foto abierta en el visor, y la búsqueda de texto dada. */
+	async function conVisorAbierto(texto: string) {
+		wrapper = await mountView({}, [conNota]);
+		wrapper.findComponent(ImageGrid).vm.$emit('image-clicked', { item: conNota, items: [conNota] });
+		await flushPromises();
+		if (texto) {
+			wrapper.findComponent(SearchField).vm.$emit('update:modelValue', texto);
+			await flushPromises();
+		}
+		return wrapper;
+	}
+
+	test('con texto en la búsqueda, cambiar la nota reconsulta: la foto puede salir de los resultados', async () => {
+		const view = await conVisorAbierto('azul');
+		const before = searches();
+
+		view.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conNota, description: 'mar' });
+		await flushPromises();
+
+		expect(searches()).toBe(before + 1);
+	});
+
+	test('con texto en la búsqueda, limpiar la nota también reconsulta', async () => {
+		const view = await conVisorAbierto('azul');
+		const before = searches();
+
+		view.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conNota, description: null });
+		await flushPromises();
+
+		expect(searches()).toBe(before + 1);
+	});
+
+	test('sin texto en la búsqueda, cambiar la nota cambia el ítem en su lugar y no reconsulta', async () => {
+		const view = await conVisorAbierto('');
+		const before = searches();
+
+		view.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conNota, description: 'otra' });
+		await flushPromises();
+
+		expect(searches()).toBe(before);
+	});
+
+	test('con un texto en blanco tampoco reconsulta', async () => {
+		const view = await conVisorAbierto('   ');
+		const before = searches();
+
+		view.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conNota, description: 'otra' });
+		await flushPromises();
+
+		expect(searches()).toBe(before);
+	});
+
+	test('con texto en la búsqueda, cambiar sólo el puntaje (misma nota) no reconsulta', async () => {
+		const view = await conVisorAbierto('azul');
+		const before = searches();
+
+		view.findComponent(Lightbox).vm.$emit('metadata-updated', { ...conNota, rating: 5 });
 		await flushPromises();
 
 		expect(searches()).toBe(before);

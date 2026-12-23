@@ -82,6 +82,7 @@ pub fn run() {
             crate::indexer::commands::list_folders,
             crate::indexer::commands::set_rating,
             crate::indexer::commands::set_tags,
+            crate::indexer::commands::set_description,
             crate::indexer::commands::list_tags,
             crate::indexer::commands::rename_tag,
             crate::indexer::commands::delete_tag,

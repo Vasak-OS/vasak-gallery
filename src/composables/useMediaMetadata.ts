@@ -60,6 +60,20 @@ export function removeTag(tags: string[], tag: string): string[] {
 }
 
 /**
+ * Normaliza una descripción para guardarla: recorta los extremos y, si no queda
+ * nada, devuelve `null` —una nota en blanco **limpia** el campo—. El interior,
+ * saltos de línea incluidos, se conserva: una nota puede tener varias líneas. El
+ * backend hace además la normalización autoritativa (saca los caracteres que XML
+ * no admite); acá se recorta para no mandar una nota de sólo espacios y para que
+ * lo que la galería muestra tras guardar coincida con lo guardado.
+ */
+export function normalizeDescription(raw: string | null | undefined): string | null {
+	if (raw == null) return null;
+	const trimmed = raw.trim();
+	return trimmed === '' ? null : trimmed;
+}
+
+/**
  * Puntuar y etiquetar una imagen. Cada función devuelve el valor guardado, o
  * `undefined` si el backend falló (ya avisó con una notificación de error).
  */
@@ -92,5 +106,26 @@ export function useMediaMetadata() {
 		}
 	}
 
-	return { saveRating, saveTags };
+	/**
+	 * Guardar la descripción de una imagen. Devuelve la nota **tal como la guardó el
+	 * backend** —ya normalizada: `null` si quedó vacía y se limpió—, no el texto
+	 * crudo que se mandó, así lo que la galería muestra coincide con lo que quedó en
+	 * el sidecar y la cache (el backend saca además los caracteres que XML no
+	 * admite). `undefined` si el backend falló (ya avisó con una notificación).
+	 */
+	async function saveDescription(
+		path: string,
+		description: string | null
+	): Promise<string | null | undefined> {
+		const value = normalizeDescription(description);
+		try {
+			const stored = await invoke<string | null>('set_description', { path, description: value });
+			return stored;
+		} catch (error) {
+			notify(t('notifications.descriptionError').replace('{0}', String(error)), 'error');
+			return undefined;
+		}
+	}
+
+	return { saveRating, saveTags, saveDescription };
 }
