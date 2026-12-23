@@ -120,6 +120,13 @@ fn basename(path: &str) -> &str {
 /// etiquetas. La comparación es por subcadena sobre el texto en minúsculas
 /// Unicode (`to_lowercase`, la misma regla que `ulower` da en SQL), y toma
 /// `%`/`_` como caracteres normales, no como comodines.
+///
+/// Cada etiqueta se compara tal cual **y** en su forma canónica
+/// ([`normalize_tag_path`]): el autocompletado ofrece la grafía canónica
+/// (`"viaje|japón"`) que da [`Database::tag_counts`], y una foto con la grafía
+/// vieja que el escaneo importa (`"viaje | japón"`, con espacios) sólo coincide
+/// con esa aguja al normalizarla. La comparación cruda se conserva para que el
+/// texto libre siga encontrando («japón» sigue cayendo dentro de `"viaje | japón"`).
 fn media_matches_text(item: &MediaItem, needle: &str) -> bool {
     if basename(&item.original_path)
         .to_lowercase()
@@ -134,9 +141,11 @@ fn media_matches_text(item: &MediaItem, needle: &str) -> bool {
     {
         return true;
     }
-    item.tags
-        .iter()
-        .any(|tag| tag.to_lowercase().contains(needle))
+    item.tags.iter().any(|tag| {
+        tag.to_lowercase().contains(needle)
+            || crate::indexer::tag_tree::normalize_tag_path(tag)
+                .is_some_and(|canonical| canonical.to_lowercase().contains(needle))
+    })
 }
 
 /// Ordena y recorta las etiquetas candidatas para el autocompletado del campo de
