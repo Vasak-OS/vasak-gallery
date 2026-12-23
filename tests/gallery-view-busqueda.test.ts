@@ -276,6 +276,38 @@ describe('una carga de sugerencias tardía no reabre la lista cerrada', () => {
 	});
 });
 
+describe('un clic afuera durante la primera consulta', () => {
+	test('descarta la carga en vuelo: la respuesta tardía no abre la lista', async () => {
+		wrapper = await mountView();
+		const sugerencias = diferirInvoke('search_suggestions');
+		await escribir(wrapper, 'tok');
+		expect(sugerencias.llamadas).toBe(1);
+		expect(opciones(wrapper)).toHaveLength(0);
+
+		document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+		await flushPromises();
+		sugerencias.resolver(0, ['viaje|japón|tokio']);
+		await flushPromises();
+
+		expect(wrapper.find('[role="listbox"]').exists()).toBe(false);
+		expect(opciones(wrapper)).toHaveLength(0);
+		expect(campo(wrapper).props('expanded')).toBe(false);
+	});
+
+	test('un toque dentro del campo durante la carga no la descarta', async () => {
+		wrapper = await mountView();
+		const sugerencias = diferirInvoke('search_suggestions');
+		await escribir(wrapper, 'tok');
+
+		wrapper.find('input').element.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+		await flushPromises();
+		sugerencias.resolver(0, ['viaje|japón|tokio']);
+		await flushPromises();
+
+		expect(opciones(wrapper).length).toBeGreaterThan(0);
+	});
+});
+
 describe('la lista cerrada a propósito y el rebote', () => {
 	const tecla = (view: VueWrapper, key: string) => view.find('input').trigger('keydown', { key });
 
