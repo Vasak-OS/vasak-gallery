@@ -869,6 +869,29 @@ impl Database {
         Ok(paths)
     }
 
+    /// Las rutas de las filas del índice cuyo `file_size` está en `sizes`. Sirve
+    /// a la importación para acotar la deduplicación por contenido: sólo hace
+    /// falta abrir y hashear los archivos de la biblioteca que miden lo mismo que
+    /// algún archivo de origen; los demás no pueden ser idénticos byte a byte.
+    /// `sizes` llega ya en lotes acotados (el que llama lo trocea) para no pasar
+    /// del límite de variables ligadas de SQLite. Con `sizes` vacío no consulta.
+    pub fn paths_with_file_sizes(&self, sizes: &[i64]) -> SqliteResult<Vec<String>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = vec!["?"; sizes.len()].join(",");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT original_path FROM media_items WHERE file_size IN ({placeholders})"
+        ))?;
+        let paths = stmt
+            .query_map(rusqlite::params_from_iter(sizes.iter()), |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     /// Los grupos de candidatos a duplicado del índice.
     ///
     /// Toma todas las imágenes que tienen hash perceptual, las agrupa por

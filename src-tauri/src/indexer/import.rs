@@ -1,0 +1,287 @@
+//! Importación de media desde una tarjeta, una cámara o una carpeta.
+//!
+//! En Linux una tarjeta y una cámara se montan como carpetas (en `/run/media`,
+//! o un montaje MTP del portal), así que para el importador los tres orígenes
+//! son lo mismo: un directorio de origen que se recorre. La importación **copia**
+//! —nunca mueve— a una carpeta nueva dentro de la biblioteca, agrupa los archivos
+//! por hora de captura, saltea lo que ya está indexado y no sobrescribe nunca.
+//! El reindexado de lo copiado lo hace quien llama con el escaneo existente
+//! (`scanner::scan_directories`), apuntado sólo a la carpeta nueva.
+//!
+//! ## Deduplicación por contenido
+//!
+//! «Saltar lo que ya está indexado» se decide por el contenido, no por el nombre
+//! ni por la ruta: un archivo de origen se saltea si ya hay en el índice un
+//! archivo **idéntico byte a byte** (reimportar la misma tarjeta no vuelve a
+//! copiar las fotos que ya entraron, aunque el nombre o la carpeta cambien). Para
+//! no abrir y hashear toda la biblioteca, sólo se comparan los archivos del
+//! índice que miden lo mismo que algún archivo de origen (`paths_with_file_sizes`):
+//! dos archivos de distinto tamaño no pueden ser idénticos. El hash es de la
+//! sesión —se calcula igual en los dos lados dentro de la misma corrida—, así que
+//! no hace falta que sea estable entre versiones ni persistirlo. Dos archivos de
+//! origen idénticos entre sí también deduplican: el segundo se saltea.
+
+use crate::indexer::database::Database;
+use crate::indexer::scanner::capture_datetime_for;
+use crate::indexer::thumbnail::{is_image, is_video};
+use chrono::NaiveDateTime;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::hash::Hasher;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Cuántos tamaños se consultan por lote contra el índice. SQLite limita las
+/// variables ligadas de una sentencia (999 por omisión), así que los tamaños
+/// distintos se trocean en lotes bien por debajo de ese tope.
+const SIZE_QUERY_CHUNK: usize = 400;
+
+/// El resultado de una importación: la carpeta nueva creada y el recuento de lo
+/// que pasó con cada archivo de origen.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportOutcome {
+    /// La carpeta nueva de la biblioteca donde se copió todo. Es lo que el que
+    /// llama reindexa al terminar.
+    pub destination: PathBuf,
+    /// Archivos copiados (nuevos para la biblioteca).
+    pub copied: usize,
+    /// Archivos salteados por estar ya indexados (idénticos a algo del índice o a
+    /// otro archivo ya copiado en esta misma corrida).
+    pub skipped: usize,
+    /// Archivos que no se pudieron leer o copiar.
+    pub errors: usize,
+}
+
+/// La carpeta de la biblioteca donde aterrizan las importaciones: la carpeta de
+/// imágenes del sistema (que el escaneo ya recorre), con respaldo en
+/// `~/Pictures`. Se elige una de las carpetas fijas que escanea la galería para
+/// que lo importado aparezca también en los escaneos futuros, no sólo en el
+/// reindexado puntual del final.
+pub fn default_library_root() -> Result<PathBuf, String> {
+    dirs::picture_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
+        .ok_or_else(|| "No se pudo determinar la carpeta de imágenes".to_string())
+}
+
+/// Importa la media de `source` a una carpeta nueva dentro de `library_root`.
+/// Resuelve un nombre de carpeta libre (sellado con la fecha de la importación) y
+/// delega en [`import_into`]. No reindexa: eso queda para quien llama.
+pub fn import_media(
+    db: &Database,
+    source: &Path,
+    library_root: &Path,
+) -> Result<ImportOutcome, String> {
+    let destination = unique_destination(library_root);
+    import_into(db, source, &destination)
+}
+
+/// El núcleo de la importación, con el destino ya decidido (para poder probarlo
+/// sobre carpetas temporales deterministas). Recorre `source`, saltea lo ya
+/// indexado por contenido, agrupa por hora de captura y copia a `destination`
+/// sin sobrescribir. La carpeta `destination` y sus subcarpetas por hora se
+/// crean a demanda, sólo si hay algo que copiar.
+pub fn import_into(
+    db: &Database,
+    source: &Path,
+    destination: &Path,
+) -> Result<ImportOutcome, String> {
+    if !source.is_dir() {
+        return Err(format!(
+            "El origen no es una carpeta accesible: {}",
+            source.display()
+        ));
+    }
+
+    // Instantánea de los candidatos ANTES de copiar nada: así, aunque el destino
+    // caiga dentro de la biblioteca, el recorrido nunca ve los archivos que esta
+    // misma importación va creando.
+    let candidates = collect_candidates(source);
+
+    // Conjunto de deduplicación: (tamaño, hash de contenido) de los archivos del
+    // índice que miden lo mismo que algún candidato. Se le suman los hashes de lo
+    // que se va copiando, para que dos orígenes idénticos no se dupliquen.
+    let mut seen = library_signatures(db, &candidates)?;
+
+    let mut outcome = ImportOutcome {
+        destination: destination.to_path_buf(),
+        copied: 0,
+        skipped: 0,
+        errors: 0,
+    };
+
+    for (path, media_type, size) in &candidates {
+        let Ok(hash) = content_hash(path) else {
+            outcome.errors += 1;
+            continue;
+        };
+        if seen.contains(&(*size, hash)) {
+            outcome.skipped += 1;
+            continue;
+        }
+
+        let bucket = hour_bucket(&capture_datetime_for(path, media_type));
+        let dir = destination.join(&bucket);
+        if fs::create_dir_all(&dir).is_err() {
+            outcome.errors += 1;
+            continue;
+        }
+        let file_name = path.file_name().unwrap_or_else(|| OsStr::new("archivo"));
+        match copy_no_overwrite(path, &dir, file_name) {
+            Ok(_) => {
+                // Sólo se marca como visto lo que efectivamente se copió, para que
+                // un fallo de copia no haga saltear un candidato idéntico posterior.
+                seen.insert((*size, hash));
+                outcome.copied += 1;
+            }
+            Err(_) => outcome.errors += 1,
+        }
+    }
+
+    Ok(outcome)
+}
+
+/// Los archivos de media bajo `source` (imágenes y videos), con su tipo y su
+/// tamaño. Un archivo sin metadatos legibles se saltea en silencio: se reintenta
+/// en una importación futura, no cuenta como error de ésta.
+fn collect_candidates(source: &Path) -> Vec<(PathBuf, &'static str, i64)> {
+    let mut candidates = Vec::new();
+    for entry in walkdir::WalkDir::new(source)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        let path = entry.path();
+        let media_type = if is_image(path) {
+            "image"
+        } else if is_video(path) {
+            "video"
+        } else {
+            continue;
+        };
+        let Ok(meta) = path.metadata() else {
+            continue;
+        };
+        candidates.push((path.to_path_buf(), media_type, meta.len() as i64));
+    }
+    candidates
+}
+
+/// Arma el conjunto `(tamaño, hash)` de los archivos del índice que podrían ser
+/// idénticos a algún candidato: los que comparten tamaño. Se consultan los
+/// tamaños distintos en lotes acotados y se hashea una sola vez cada archivo del
+/// índice que coincide. Un archivo del índice que ya no está en disco se omite
+/// (no puede deduplicar contra algo que no está).
+fn library_signatures(
+    db: &Database,
+    candidates: &[(PathBuf, &'static str, i64)],
+) -> Result<HashSet<(i64, u64)>, String> {
+    let mut sizes: Vec<i64> = candidates.iter().map(|(_, _, size)| *size).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+
+    let mut seen: HashSet<(i64, u64)> = HashSet::new();
+    for chunk in sizes.chunks(SIZE_QUERY_CHUNK) {
+        let paths = db
+            .paths_with_file_sizes(chunk)
+            .map_err(|e| format!("Error de base de datos: {e}"))?;
+        for path in paths {
+            let path = PathBuf::from(path);
+            if let (Ok(meta), Ok(hash)) = (path.metadata(), content_hash(&path)) {
+                seen.insert((meta.len() as i64, hash));
+            }
+        }
+    }
+    Ok(seen)
+}
+
+/// El hash de contenido de un archivo, leído en bloques para no cargarlo entero
+/// en memoria. Es un hash de sesión (`DefaultHasher`): sólo se compara contra
+/// otros calculados en la misma corrida, nunca se persiste, así que no importa
+/// que no sea estable entre versiones de Rust. Alimentar los bytes por bloques da
+/// el mismo resultado que alimentarlos de una sola vez.
+fn content_hash(path: &Path) -> std::io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = DefaultHasher::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.write(&buf[..read]);
+    }
+    Ok(hasher.finish())
+}
+
+/// La subcarpeta por hora donde cae un archivo, derivada de su fecha de captura
+/// (`YYYY-MM-DD HH:MM:SS`): `YYYY-MM-DD HH`, así una tarde de fotos queda en una
+/// carpeta por hora. Una fecha que no se puede interpretar cae en `sin-fecha`
+/// para no perder el archivo.
+fn hour_bucket(capture_datetime: &str) -> String {
+    match NaiveDateTime::parse_from_str(capture_datetime, "%Y-%m-%d %H:%M:%S") {
+        Ok(dt) => dt.format("%Y-%m-%d %H").to_string(),
+        Err(_) => "sin-fecha".to_string(),
+    }
+}
+
+/// Copia `src` dentro de `dir` sin sobrescribir jamás un archivo que ya esté
+/// ahí. Abre el destino con `create_new` (falla si existe) en vez de
+/// `fs::copy` (que pisaría): si el nombre está tomado, prueba `nombre (1).ext`,
+/// `nombre (2).ext`, … hasta encontrar uno libre. Conserva la fecha de
+/// modificación del original, de la que el escaneo deriva la fecha de un video.
+fn copy_no_overwrite(src: &Path, dir: &Path, file_name: &OsStr) -> std::io::Result<PathBuf> {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = Path::new(file_name)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+
+    let mut attempt = 0usize;
+    loop {
+        let candidate = if attempt == 0 {
+            dir.join(file_name)
+        } else {
+            dir.join(format!("{stem} ({attempt}){ext}"))
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut out) => {
+                let mut input = fs::File::open(src)?;
+                std::io::copy(&mut input, &mut out)?;
+                if let Ok(modified) = src.metadata().and_then(|m| m.modified()) {
+                    let _ = out.set_modified(modified);
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Un nombre de carpeta libre dentro de `library_root`, sellado con la fecha de
+/// la importación (`Importado YYYY-MM-DD HH-MM-SS`). Si ya existiera —dos
+/// importaciones en el mismo segundo—, agrega un sufijo `(n)`. No crea la
+/// carpeta: eso lo hace la copia a demanda.
+fn unique_destination(library_root: &Path) -> PathBuf {
+    let base = format!(
+        "Importado {}",
+        chrono::Local::now().format("%Y-%m-%d %H-%M-%S")
+    );
+    let mut destination = library_root.join(&base);
+    let mut n = 1;
+    while destination.exists() {
+        destination = library_root.join(format!("{base} ({n})"));
+        n += 1;
+    }
+    destination
+}

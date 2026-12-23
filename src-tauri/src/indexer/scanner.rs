@@ -151,6 +151,21 @@ fn capture_datetime(exif_datetime: Option<String>, path: &Path) -> String {
     exif_datetime.unwrap_or_else(|| mtime_datetime(path))
 }
 
+/// La fecha de captura de un archivo —la misma regla que usa el escaneo— sin
+/// pasar por el índice: el EXIF de la imagen con respaldo en el mtime, y el mtime
+/// a secas para los videos (no llevan EXIF). La usa la importación para agrupar
+/// los archivos por hora de captura antes de copiarlos, para que el agrupado
+/// coincida con la fecha que la galería terminará mostrando. Devuelve el formato
+/// `YYYY-MM-DD HH:MM:SS`.
+pub(crate) fn capture_datetime_for(path: &Path, media_type: &str) -> String {
+    let exif_dt = if media_type == "image" {
+        read_image_exif(path).and_then(|(dt, _)| dt)
+    } else {
+        None
+    };
+    capture_datetime(exif_dt, path)
+}
+
 /// Refresca el puntaje y los tags de una imagen ya indexada desde su sidecar
 /// XMP —la fuente de verdad, que viaja con la foto—, sin tocar la miniatura. Es
 /// lo barato que se hace en cada escaneo para una foto que no cambió: así una
@@ -426,7 +441,21 @@ pub async fn scan_media_directories(
     db: &Database,
     window: &Window,
 ) -> Result<ScanProgress, String> {
-    let media_dirs = get_media_directories();
+    scan_directories(db, window, &get_media_directories()).await
+}
+
+/// Escanea un conjunto concreto de directorios en vez de las carpetas fijas de
+/// la biblioteca. Es el núcleo de [`scan_media_directories`] —que le pasa
+/// `get_media_directories()`— y también lo usa la importación para reindexar
+/// sólo la carpeta recién copiada, sin recorrer la biblioteca entera. Comparte
+/// toda la mecánica (reconciliación por firma, procesamiento en paralelo,
+/// relleno de hash y GPS), así que una ruta ya indexada se saltea igual y el
+/// reindexado de lo importado no reprocesa lo que ya estaba.
+pub async fn scan_directories(
+    db: &Database,
+    window: &Window,
+    media_dirs: &[PathBuf],
+) -> Result<ScanProgress, String> {
     info!("Scanning media directories: {:?}", media_dirs);
 
     // La carpeta de miniaturas se resuelve una vez: la usan la invalidación por
@@ -439,7 +468,7 @@ pub async fn scan_media_directories(
     // editó in situ, se la reencola para reindexarla; las anteriores a la firma
     // se rellenan. Todo eso vive en `reconcile_entry`.
     let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
-    for dir in &media_dirs {
+    for dir in media_dirs {
         for entry in WalkDir::new(dir)
             .follow_links(false) // avoid symlink loops / double scans
             .into_iter()

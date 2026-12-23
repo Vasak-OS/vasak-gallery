@@ -14,6 +14,10 @@ views:
     section: Vasak Gallery
     title: Galería
     scan: Escanear
+    import: Importar
+    importDone: 'Se importaron {0} fotos; {1} ya estaban en la biblioteca.'
+    importDoneErrors: 'Se importaron {0} fotos; {1} ya estaban; {2} no se pudieron copiar.'
+    importError: 'No se pudo importar: {0}'
     filterAll: Todo
     filterImages: Imágenes
     filterVideos: Videos
@@ -179,6 +183,9 @@ components:
     loadError: Error al cargar las imágenes
     scanning: Escaneando…
     scanningProgress: 'Escaneando… {0}/{1}'
+    importing: Importando…
+    importingProgress: 'Importando… {0}/{1}'
+    importTitle: Elegí la carpeta, tarjeta o cámara
     empty: No hay imágenes o videos disponibles
     emptyFiltered: No hay nada que coincida con la búsqueda
     scanNow: Escanear ahora

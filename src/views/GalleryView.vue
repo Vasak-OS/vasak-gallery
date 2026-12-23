@@ -404,6 +404,30 @@ function onFolderChange(value: string) {
 	gridRef.value?.setFolder(value);
 }
 
+/** Terminó una importación: se avisa con el recuento y se refresca la lista de
+ * carpetas (la importación creó una carpeta nueva en la biblioteca). */
+function onImportCompleted(summary: { copied: number; skipped: number; errors: number }) {
+	void loadFolders();
+	if (summary.errors > 0) {
+		notify(
+			t('views.gallery.importDoneErrors')
+				.replace('{0}', String(summary.copied))
+				.replace('{1}', String(summary.skipped))
+				.replace('{2}', String(summary.errors))
+		);
+		return;
+	}
+	notify(
+		t('views.gallery.importDone')
+			.replace('{0}', String(summary.copied))
+			.replace('{1}', String(summary.skipped))
+	);
+}
+
+function onImportFailed(message: string) {
+	notify(t('views.gallery.importError').replace('{0}', message));
+}
+
 onMounted(() => {
 	void loadFolders();
 	applyTag();
@@ -667,6 +691,7 @@ async function createAlbumAndAdd() {
       :title="t('views.gallery.title')">
       <template #actions>
         <ActionButton variant="secondary" icon="view-refresh" :label="t('views.gallery.scan')" @click="gridRef?.scanMedia()" />
+        <ActionButton variant="secondary" icon="document-save" :label="t('views.gallery.import')" @click="gridRef?.importMedia()" />
         <ActionButton variant="secondary" icon="view-grid" :label="t('views.gallery.filterAll')" @click="gridRef?.filterByType('all')" />
         <ActionButton variant="secondary" icon="image-x-generic" :label="t('views.gallery.filterImages')" @click="gridRef?.filterByType('image')" />
         <ActionButton variant="secondary" icon="video-x-generic" :label="t('views.gallery.filterVideos')" @click="gridRef?.filterByType('video')" />
@@ -853,6 +878,8 @@ async function createAlbumAndAdd() {
           @image-clicked="openLightbox"
           @timeline-updated="onTimelineUpdated"
           @scan-completed="loadFolders"
+          @import-completed="onImportCompleted"
+          @import-failed="onImportFailed"
           @metadata-updated="onMetadataUpdated"
         />
       </main>

@@ -64,6 +64,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_config_manager::init())
         .plugin(tauri_plugin_i18n_vsk::init_with_path(
             Some(default_locale()),
@@ -78,6 +79,7 @@ pub fn run() {
         .plugin(tauri_plugin_vsk_contextual_menu::init())
         .invoke_handler(tauri::generate_handler![
             crate::indexer::commands::scan_media,
+            crate::indexer::commands::import_media,
             crate::indexer::commands::search_media,
             crate::indexer::commands::list_folders,
             crate::indexer::commands::search_suggestions,

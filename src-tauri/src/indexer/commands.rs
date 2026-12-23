@@ -1,10 +1,11 @@
 use crate::indexer::albums;
 use crate::indexer::capture_date;
 use crate::indexer::database::{Album, Database, GeolocatedItem, MediaFilter, MediaItem};
+use crate::indexer::import;
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
 use crate::indexer::photo_info::{read_photo_metadata, PhotoMetadata};
-use crate::indexer::scanner::{scan_media_directories, ScanProgress};
+use crate::indexer::scanner::{scan_directories, scan_media_directories, ScanProgress};
 use crate::indexer::tag_tree::{self, TagNode};
 use crate::indexer::xmp::{self, SidecarEdit};
 use once_cell::sync::Lazy;
@@ -45,6 +46,56 @@ pub fn scan_media(window: tauri::Window) -> Result<(), String> {
             }
             Err(e) => {
                 eprintln!("Scan error: {}", e);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// El recuento de una importación que va al frontend por el evento
+/// `import_completed`.
+#[derive(Debug, Serialize, Clone)]
+pub struct ImportResponse {
+    pub destination: String,
+    pub copied: usize,
+    pub skipped: usize,
+    pub errors: usize,
+}
+
+/// Importa media desde una carpeta de origen (una tarjeta, una cámara montada o
+/// una carpeta cualquiera) a una carpeta nueva de la biblioteca, y reindexa sólo
+/// lo copiado al terminar. Corre en segundo plano y avisa por eventos:
+/// `import_completed` con el recuento (copiados, salteados por ya estar
+/// indexados, errores), o `import_failed` con el mensaje de error. El
+/// reindexado emite además los `scan_progress`/`scan_completed` de siempre, así
+/// la interfaz muestra el avance con la misma mecánica que un escaneo.
+#[tauri::command]
+pub fn import_media(window: tauri::Window, source: String) -> Result<(), String> {
+    // La carpeta de la biblioteca se resuelve antes de lanzar la tarea, para
+    // poder devolver el error de una vez si el sistema no tiene carpeta de
+    // imágenes.
+    let library_root = import::default_library_root()?;
+    tauri::async_runtime::spawn(async move {
+        let db = get_db();
+        match import::import_media(db, Path::new(&source), &library_root) {
+            Ok(outcome) => {
+                // Reindexa SÓLO la carpeta recién copiada, reusando el escaneo
+                // existente (que saltea por firma lo que ya estaba indexado).
+                let _ =
+                    scan_directories(db, &window, std::slice::from_ref(&outcome.destination)).await;
+                let _ = window.emit(
+                    "import_completed",
+                    ImportResponse {
+                        destination: outcome.destination.to_string_lossy().to_string(),
+                        copied: outcome.copied,
+                        skipped: outcome.skipped,
+                        errors: outcome.errors,
+                    },
+                );
+            }
+            Err(e) => {
+                eprintln!("Import error: {}", e);
+                let _ = window.emit("import_failed", e);
             }
         }
     });
