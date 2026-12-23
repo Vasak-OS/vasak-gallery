@@ -3678,4 +3678,201 @@ mod tests {
         let json = serde_json::to_value(db.get_by_path("/a.jpg").unwrap().unwrap()).unwrap();
         assert_eq!(json["description"], "json");
     }
+
+    // --- Búsqueda unificada con autocompletado (#85) --------------------------
+
+    fn con_tags(path: &str, nota: Option<&str>, tags: &[&str]) -> MediaItem {
+        let mut it = con_nota(path, nota);
+        it.tags = tags.iter().map(|t| t.to_string()).collect();
+        it
+    }
+
+    fn base_unificada() -> Database {
+        let db = Database::in_memory().unwrap();
+        for it in [
+            con_tags("/f/IMG_001.jpg", None, &["viaje|japón|tokio"]),
+            con_tags("/f/IMG_002.jpg", Some("atardecer en el mar"), &[]),
+            con_tags("/f/IMG_003.jpg", None, &["familia"]),
+            con_tags("/f/descuento_50%.jpg", None, &[]),
+            con_tags("/f/oferta.jpg", None, &[]),
+            con_tags("/f/foto_a.jpg", None, &[]),
+            con_tags("/f/fotoXa.jpg", None, &[]),
+        ] {
+            db.insert_or_update_media(&it).unwrap();
+        }
+        db
+    }
+
+    fn buscar_orden(db: &Database, texto: &str) -> Vec<String> {
+        let mut r = buscar(db, texto);
+        r.sort();
+        r
+    }
+
+    #[test]
+    fn una_foto_entra_en_la_busqueda_solo_por_su_etiqueta() {
+        let r = buscar(&base_unificada(), "tokio");
+        assert_eq!(r, ["IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_encuentra_un_tramo_intermedio_de_la_etiqueta_jerarquica() {
+        let r = buscar(&base_unificada(), "japón");
+        assert_eq!(r, ["IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn la_etiqueta_no_distingue_mayusculas() {
+        let r = buscar(&base_unificada(), "FAMILIA");
+        assert_eq!(r, ["IMG_003.jpg"]);
+    }
+
+    #[test]
+    fn el_nombre_del_archivo_sigue_encontrando() {
+        let r = buscar(&base_unificada(), "oferta");
+        assert_eq!(r, ["oferta.jpg"]);
+    }
+
+    #[test]
+    fn la_descripcion_sigue_encontrando() {
+        let r = buscar(&base_unificada(), "atardecer");
+        assert_eq!(r, ["IMG_002.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_une_nombre_descripcion_y_etiqueta_en_un_solo_texto() {
+        // "img_00" está en tres nombres; "mar" sólo en una nota; "tokio" sólo en una etiqueta.
+        let db = base_unificada();
+        assert_eq!(
+            buscar_orden(&db, "img_00"),
+            ["IMG_001.jpg", "IMG_002.jpg", "IMG_003.jpg"]
+        );
+        assert_eq!(buscar(&db, "mar"), ["IMG_002.jpg"]);
+        assert_eq!(buscar(&db, "tokio"), ["IMG_001.jpg"]);
+    }
+
+    #[test]
+    fn el_porcentaje_se_busca_como_caracter_literal_y_no_como_comodin() {
+        let r = buscar(&base_unificada(), "%");
+        assert_eq!(r, ["descuento_50%.jpg"]);
+    }
+
+    #[test]
+    fn el_guion_bajo_se_busca_como_caracter_literal_y_no_como_comodin() {
+        // `_` como comodín de SQL traería también `fotoXa.jpg`.
+        let r = buscar(&base_unificada(), "foto_a");
+        assert_eq!(r, ["foto_a.jpg"]);
+    }
+
+    #[test]
+    fn la_busqueda_no_mira_la_carpeta_aunque_la_etiqueta_si() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&con_tags("/playa/a.jpg", None, &[]))
+            .unwrap();
+        db.insert_or_update_media(&con_tags("/otra/b.jpg", None, &["playa"]))
+            .unwrap();
+        assert_eq!(buscar(&db, "playa"), ["b.jpg"]);
+    }
+
+    #[test]
+    fn el_texto_se_combina_con_los_filtros_estructurados() {
+        let db = Database::in_memory().unwrap();
+        let mut foto = con_tags("/f/a.jpg", None, &["mar"]);
+        foto.media_type = "image".into();
+        let mut video = con_tags("/f/b.mp4", None, &["mar"]);
+        video.media_type = "video".into();
+        db.insert_or_update_media(&foto).unwrap();
+        db.insert_or_update_media(&video).unwrap();
+
+        let r = nombres(
+            &db,
+            MediaFilter {
+                query: s("mar"),
+                media_type: s("video"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r, ["b.mp4"]);
+    }
+
+    #[test]
+    fn el_texto_se_combina_con_el_filtro_jerarquico_de_etiqueta() {
+        let db = base_unificada();
+        let r = nombres(
+            &db,
+            MediaFilter {
+                query: s("img"),
+                tags: s("viaje"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r, ["IMG_001.jpg"]);
+    }
+
+    fn conteos(pares: &[(&str, usize)]) -> Vec<(String, usize)> {
+        pares.iter().map(|(t, n)| (t.to_string(), *n)).collect()
+    }
+
+    #[test]
+    fn las_sugerencias_ponen_la_hoja_antes_que_el_tramo_y_el_tramo_antes_que_el_resto() {
+        // Prefijo "jap": hoja "japonesa" (0), tramo "japón" (1), sólo contenido "anajap" (2).
+        // El conteo va al revés a propósito: el rango pesa más que el uso.
+        let c = conteos(&[
+            ("zz|anajap", 90),
+            ("viaje|japón|tokio", 50),
+            ("comida|japonesa", 1),
+        ]);
+        assert_eq!(
+            rank_tag_suggestions(&c, "jap", 10),
+            ["comida|japonesa", "viaje|japón|tokio", "zz|anajap"]
+        );
+    }
+
+    #[test]
+    fn las_sugerencias_del_mismo_rango_van_por_uso_y_luego_alfabeticas() {
+        let c = conteos(&[("beta", 2), ("alfa", 2), ("azul", 9), ("axiom", 2)]);
+        // "beta" sólo contiene la «a» (rango 2): va último pese a empatar en uso.
+        assert_eq!(
+            rank_tag_suggestions(&c, "a", 10),
+            ["azul", "alfa", "axiom", "beta"]
+        );
+    }
+
+    #[test]
+    fn las_sugerencias_con_prefijo_en_blanco_son_las_mas_usadas() {
+        let c = conteos(&[("rara", 1), ("comun", 30), ("media", 5)]);
+        assert_eq!(
+            rank_tag_suggestions(&c, "   ", 10),
+            ["comun", "media", "rara"]
+        );
+    }
+
+    #[test]
+    fn las_sugerencias_respetan_el_limite() {
+        let c = conteos(&[("a1", 4), ("a2", 3), ("a3", 2), ("a4", 1)]);
+        assert_eq!(rank_tag_suggestions(&c, "a", 2), ["a1", "a2"]);
+        assert!(rank_tag_suggestions(&c, "a", 0).is_empty());
+    }
+
+    #[test]
+    fn las_sugerencias_no_distinguen_mayusculas_y_descartan_lo_que_no_coincide() {
+        let c = conteos(&[("Familia", 3), ("viaje", 9)]);
+        assert_eq!(rank_tag_suggestions(&c, "FAM", 10), ["Familia"]);
+        assert!(rank_tag_suggestions(&c, "zzz", 10).is_empty());
+    }
+
+    #[test]
+    fn las_sugerencias_de_la_base_pesan_por_cantidad_de_fotos() {
+        let db = Database::in_memory().unwrap();
+        for (path, tags) in [
+            ("/a.jpg", &["tren"][..]),
+            ("/b.jpg", &["trabajo"][..]),
+            ("/c.jpg", &["trabajo"][..]),
+        ] {
+            db.insert_or_update_media(&con_tags(path, None, tags))
+                .unwrap();
+        }
+        assert_eq!(db.tag_suggestions("tr", 10).unwrap(), ["trabajo", "tren"]);
+        assert_eq!(db.tag_suggestions("", 1).unwrap(), ["trabajo"]);
+    }
 }
