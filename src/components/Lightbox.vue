@@ -792,6 +792,11 @@ watch(
 		document.body.style.overflow = open ? 'hidden' : '';
 		if (!open) {
 			resetZoom();
+			// El panel de info se cierra al cerrar el visor: así reabrir una foto
+			// nunca muestra el mini-mapa ni pide teselas sin que la persona vuelva a
+			// abrir el panel. El visor queda montado entre aperturas —lo reusa la
+			// galería—, por eso hay que reponerlo a mano.
+			showInfo.value = false;
 			if (videoRef.value) videoRef.value.pause();
 		}
 	}

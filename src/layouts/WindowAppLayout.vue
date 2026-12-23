@@ -31,9 +31,18 @@ onMounted(async () => {
 	// galería se quedaba con los valores por defecto hasta reiniciar.
 	try {
 		unListenConfig.value = await listen('config-changed', async () => {
-			document.startViewTransition(() => {
+			// Recargar la config en vivo no puede depender de `startViewTransition`:
+			// en un runtime que no la tiene, llamarla tiraría antes de recargar y un
+			// cambio de preferencia —p. ej. apagar el mini-mapa de la galería— no se
+			// aplicaría hasta reiniciar. Con la API, la transición; sin ella, directo.
+			const recargar = () => {
 				configStore.loadConfig().then(() => saveTheme());
-			});
+			};
+			if (typeof document.startViewTransition === 'function') {
+				document.startViewTransition(recargar);
+			} else {
+				recargar();
+			}
 		});
 	} catch (error: any) {
 		console.error('No se pudo escuchar los cambios de configuración', error);
