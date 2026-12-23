@@ -160,6 +160,11 @@ let suggestToken = 0;
 // consulta de la grilla, que sí tiene que seguir corriendo; por eso se suprime
 // sólo la parte de sugerencias en vez de cancelar el temporizador.
 let suggestionsDismissed = false;
+// Cuántas cargas de sugerencias están en vuelo. Mientras hay alguna, el clic
+// afuera también tiene que cerrar, aunque la lista todavía no esté abierta (la
+// primera búsqueda): si no, su respuesta abriría la lista después de que la
+// persona ya se fue del campo.
+let pendingFetches = 0;
 const searchRoot = ref<HTMLElement | null>(null);
 
 const activeOptionId = computed(() =>
@@ -180,6 +185,18 @@ function hideSuggestions() {
 	activeIndex.value = -1;
 }
 
+// El listener de clic afuera vive mientras la lista está abierta o hay una
+// búsqueda en vuelo. `addEventListener` con la misma función no duplica, y
+// quitar uno ausente no molesta, así que se puede reconciliar cuantas veces haga
+// falta.
+function syncOutsideListener() {
+	if (suggestOpen.value || pendingFetches > 0) {
+		document.addEventListener('pointerdown', onDocPointer);
+	} else {
+		document.removeEventListener('pointerdown', onDocPointer);
+	}
+}
+
 async function fetchSuggestions(text: string) {
 	// El token se toma al entrar, antes del corte por prefijo vacío, así una
 	// respuesta tardía no pisa a una carga más nueva.
@@ -190,24 +207,33 @@ async function fetchSuggestions(text: string) {
 		return;
 	}
 	const types = typeSuggestions(prefix, typeLabels(), t('views.gallery.suggestTypeCaption'));
-	let tags: SearchSuggestion[] = [];
+	pendingFetches++;
+	syncOutsideListener();
 	try {
-		const paths = await invoke<string[]>('search_suggestions', {
-			prefix,
-			limit: SUGGEST_LIMIT,
-		});
-		tags = tagSuggestions(paths);
-	} catch {
-		// Sin sugerencias de etiquetas se sigue con las de tipo: el autocompletado
-		// es una ayuda, no una condición para buscar.
-		tags = [];
+		let tags: SearchSuggestion[] = [];
+		try {
+			const paths = await invoke<string[]>('search_suggestions', {
+				prefix,
+				limit: SUGGEST_LIMIT,
+			});
+			tags = tagSuggestions(paths);
+		} catch {
+			// Sin sugerencias de etiquetas se sigue con las de tipo: el autocompletado
+			// es una ayuda, no una condición para buscar.
+			tags = [];
+		}
+		// Una respuesta vieja, o una que llega después de cerrar la lista a
+		// propósito (elegir, Enter, Escape, clic afuera), no la abre.
+		if (token !== suggestToken || suggestionsDismissed) return;
+		suggestions.value = mergeSuggestions(types, tags, SUGGEST_LIMIT);
+		suggestOpen.value = suggestions.value.length > 0;
+		activeIndex.value = -1;
+	} finally {
+		// Se baja el pendiente con la lista ya decidida (abierta o no), así el
+		// listener no se quita un instante para volver a ponerse.
+		pendingFetches--;
+		syncOutsideListener();
 	}
-	// Una respuesta vieja, o una que llega después de cerrar la lista a propósito,
-	// no la abre.
-	if (token !== suggestToken || suggestionsDismissed) return;
-	suggestions.value = mergeSuggestions(types, tags, SUGGEST_LIMIT);
-	suggestOpen.value = suggestions.value.length > 0;
-	activeIndex.value = -1;
 }
 
 /** Cierra la lista a propósito: no reaparece hasta que se vuelva a escribir. */
@@ -331,10 +357,9 @@ function onListMove(event: MouseEvent) {
 function onDocPointer(event: PointerEvent) {
 	if (searchRoot.value && !searchRoot.value.contains(event.target as Node)) closeSuggestions();
 }
-watch(suggestOpen, (open) => {
-	if (open) document.addEventListener('pointerdown', onDocPointer);
-	else document.removeEventListener('pointerdown', onDocPointer);
-});
+// Abrir o cerrar la lista cambia si el listener hace falta; una carga en vuelo lo
+// reconcilia por su cuenta en `fetchSuggestions`.
+watch(suggestOpen, syncOutsideListener);
 onUnmounted(() => {
 	clearTimeout(searchTimer);
 	document.removeEventListener('pointerdown', onDocPointer);
