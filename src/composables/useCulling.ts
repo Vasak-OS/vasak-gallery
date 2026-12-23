@@ -61,43 +61,76 @@ export function nextMark(current: CullMark | undefined, pressed: CullMark): Cull
 }
 
 /**
- * El índice que resulta de mover el foco con una flecha sobre una grilla de
- * `columns` columnas y `total` elementos. Izquierda/derecha se mueven de a uno;
- * arriba/abajo, una fila (`columns`); `Home`/`End` van a los extremos. Nunca se
- * sale del rango: un movimiento que caería afuera deja el foco donde estaba
- * (bajar desde la última fila no hace nada), salvo `Home`/`End`. Las columnas
- * las mide el componente del DOM; acá es sólo aritmética, para poder probarla.
+ * El índice que resulta de mover el foco con una flecha sobre la grilla.
+ *
+ * La grilla NO es una sola rejilla continua: cada mes es su propia rejilla de
+ * `columns` columnas, apiladas una debajo de otra (todas del mismo ancho). Por
+ * eso `monthCounts` lleva cuántas fotos tiene cada mes, en orden visual: así
+ * arriba/abajo respetan la columna al cruzar el borde entre dos meses —si no,
+ * bajar desde el último renglón (parcial) de un mes caía en la columna
+ * equivocada del siguiente—. Izquierda/derecha y `Home`/`End` recorren el orden
+ * plano. Nunca se sale del rango: un movimiento que caería afuera deja el foco
+ * donde estaba. Es sólo aritmética, para poder probarla; las columnas las mide
+ * el componente del DOM.
  */
 export function nextGridIndex(
 	current: number,
 	key: string,
 	columns: number,
-	total: number
+	monthCounts: number[]
 ): number {
+	const total = monthCounts.reduce((sum, count) => sum + count, 0);
 	if (total <= 0) return current;
 	const cols = Math.max(1, Math.floor(columns));
-	const clamp = (i: number) => Math.min(total - 1, Math.max(0, i));
-	const cur = clamp(current);
+	const clampFlat = (i: number) => Math.min(total - 1, Math.max(0, i));
+	const cur = clampFlat(current);
+
 	switch (key) {
 		case 'ArrowRight':
-			return clamp(cur + 1);
+			return clampFlat(cur + 1);
 		case 'ArrowLeft':
-			return clamp(cur - 1);
-		case 'ArrowDown': {
-			const next = cur + cols;
-			return next < total ? next : cur;
-		}
-		case 'ArrowUp': {
-			const next = cur - cols;
-			return next >= 0 ? next : cur;
-		}
+			return clampFlat(cur - 1);
 		case 'Home':
 			return 0;
 		case 'End':
 			return total - 1;
-		default:
-			return cur;
 	}
+	if (key !== 'ArrowUp' && key !== 'ArrowDown') return cur;
+
+	// Ubicar en qué mes cae el foco y su índice local dentro de ese mes.
+	let month = 0;
+	let start = 0;
+	while (month < monthCounts.length - 1 && cur >= start + monthCounts[month]) {
+		start += monthCounts[month];
+		month += 1;
+	}
+	const count = monthCounts[month];
+	const local = cur - start;
+	const col = local % cols;
+
+	if (key === 'ArrowDown') {
+		const down = local + cols;
+		// Hay un renglón abajo en el mismo mes: misma columna.
+		if (down < count) return start + down;
+		// Si no, al primer renglón del mes siguiente, misma columna (acotada a lo
+		// que ese renglón tiene). Sin mes siguiente, no se mueve.
+		const nextCount = monthCounts[month + 1] ?? 0;
+		if (nextCount === 0) return cur;
+		const nextFirstRow = Math.min(cols, nextCount);
+		return start + count + Math.min(col, nextFirstRow - 1);
+	}
+
+	// ArrowUp: hay un renglón arriba en el mismo mes.
+	const up = local - cols;
+	if (up >= 0) return start + up;
+	// Si no, al último renglón del mes anterior, misma columna (acotada). Sin mes
+	// anterior, no se mueve.
+	if (month === 0) return cur;
+	const prevCount = monthCounts[month - 1];
+	const prevStart = start - prevCount;
+	const lastRowStart = Math.floor((prevCount - 1) / cols) * cols;
+	const lastRowCount = prevCount - lastRowStart;
+	return prevStart + lastRowStart + Math.min(col, lastRowCount - 1);
 }
 
 /** Una ruta que no se pudo mandar a la papelera, con el motivo. */
@@ -184,11 +217,18 @@ export function useCulling() {
 	async function trashRejected(): Promise<TrashReport | undefined> {
 		const paths = rejectedPaths();
 		if (paths.length === 0) return undefined;
+		// Las rutas que de verdad se mandaron, congeladas antes del `await`: durante
+		// la llamada la persona puede rechazar otra foto (el diálogo se cierra al
+		// confirmar), y esa no entró al lote. Sólo se limpia la marca de las que se
+		// enviaron y no fallaron; una rechazada después conserva la suya.
+		const submitted = new Set(paths);
 		try {
 			const report = await invoke<TrashReport>('delete_many_to_trash', { paths });
 			const failedPaths = new Set(report.failed.map((failure) => failure.path));
 			for (const [id, entry] of [...marks.entries()]) {
-				if (entry.mark === 'reject' && !failedPaths.has(entry.path)) marks.delete(id);
+				if (entry.mark === 'reject' && submitted.has(entry.path) && !failedPaths.has(entry.path)) {
+					marks.delete(id);
+				}
 			}
 			return report;
 		} catch (error) {

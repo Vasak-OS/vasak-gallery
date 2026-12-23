@@ -30,6 +30,8 @@ const emit = defineEmits<{
 	'scan-started': [];
 	'scan-completed': [{ total: number; errors: number }];
 	'timeline-updated': [entries: TimelineEntry[]];
+	/** Se puntuó una foto desde la grilla con el teclado y ya está guardada. */
+	'metadata-updated': [item: MediaItem];
 }>();
 
 const props = withDefaults(
@@ -200,23 +202,35 @@ function focusCard(id: number) {
 	gridRoot.value?.querySelector<HTMLElement>(`[data-media-id="${id}"]`)?.focus();
 }
 
-/** Mueve el foco con una flecha, con las columnas medidas y el orden visual. */
+/**
+ * Mueve el foco con una flecha. Le pasa a `nextGridIndex` el tamaño de cada mes
+ * (en orden visual), no sólo el total: cada mes es su propia rejilla, y así
+ * arriba/abajo respetan la columna al cruzar el borde entre dos meses.
+ */
 function moveFocus(key: string) {
 	const items = flatItems.value;
 	if (items.length === 0) return;
 	const current = Math.max(0, focusIndexOf(focusedId.value));
-	const next = nextGridIndex(current, key, measureColumns(), items.length);
+	const monthCounts = groupedByMonth.value.map((group) => group.items.length);
+	const next = nextGridIndex(current, key, measureColumns(), monthCounts);
 	const target = items[next];
 	if (target) focusCard(target.id);
 }
 
-/** Fija el puntaje de la foto enfocada (0 lo quita) reusando el `set_rating` de siempre. */
+/**
+ * Fija el puntaje de la foto enfocada (0 lo quita) reusando el `set_rating` de
+ * siempre. Además de reflejarlo en la grilla, avisa al padre (`metadata-updated`):
+ * si el visor ya está abierto sobre esa foto, se mantiene al día por el mismo
+ * camino que usa el puntaje del visor.
+ */
 async function rateItem(id: number, value: number) {
 	const item = flatItems.value.find((entry) => entry.id === id);
 	if (!item) return;
 	const saved = await saveRating(item.original_path, value === 0 ? null : value);
 	if (saved === undefined) return;
-	updateItem({ ...item, rating: saved });
+	const updated = { ...item, rating: saved };
+	updateItem(updated);
+	emit('metadata-updated', updated);
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {

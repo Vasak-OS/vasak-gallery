@@ -88,7 +88,7 @@ const rating = computed(() => {
     type="button"
     :data-media-id="item.id"
     :aria-pressed="selectable ? selected : undefined"
-    class="group cursor-pointer rounded-corner-m p-2 text-left focus-visible:outline-none"
+    class="group cursor-pointer rounded-corner-m p-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus focus-visible:ring-inset"
     :class="focused ? 'ring-2 ring-ui-focus ring-inset' : ''"
     @click="emit('click', item)"
     @mouseenter="isHovered = true"

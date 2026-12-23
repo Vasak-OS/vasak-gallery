@@ -536,6 +536,7 @@ async function createAlbumAndAdd() {
           @image-clicked="openLightbox"
           @timeline-updated="onTimelineUpdated"
           @scan-completed="loadFolders"
+          @metadata-updated="onMetadataUpdated"
         />
       </main>
       <!-- Al lado de la grilla, en el ancho de siempre. -->

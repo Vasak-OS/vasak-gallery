@@ -780,6 +780,9 @@ function handleKeydown(e: KeyboardEvent) {
 	// Teclas de culling: `P`/`X`/`U` marcan y `0`–`5` puntúan la foto abierta. Van
 	// después del zoom y la navegación —que no son teclas de culling— y sólo si
 	// hay foto. (El `0` ya no resetea el zoom; eso sigue en el doble clic y en `-`.)
+	// Con un modificador puesto es un atajo del sistema (Ctrl+X, etc.), no culling:
+	// se ignora, igual que en la grilla.
+	if (e.ctrlKey || e.metaKey || e.altKey) return;
 	const action = cullingActionForKey(e.key);
 	if (!action) return;
 	const item = props.currentItem;
