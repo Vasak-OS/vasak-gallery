@@ -154,6 +154,12 @@ const activeIndex = ref(-1);
 // Token de la carga de sugerencias: una respuesta que llega tarde no pisa a una
 // más nueva (el campo rebota y se escribe rápido).
 let suggestToken = 0;
+// La lista se cerró a propósito (elegir, Enter, Escape, clic afuera) y no debe
+// reaparecer sola: ni una carga en vuelo ni el rebote pendiente la reabren hasta
+// que la persona vuelva a escribir. El rebote comparte temporizador con la
+// consulta de la grilla, que sí tiene que seguir corriendo; por eso se suprime
+// sólo la parte de sugerencias en vez de cancelar el temporizador.
+let suggestionsDismissed = false;
 const searchRoot = ref<HTMLElement | null>(null);
 
 const activeOptionId = computed(() =>
@@ -165,16 +171,22 @@ function typeLabels() {
 	return { image: t('views.gallery.filterImages'), video: t('views.gallery.filterVideos') };
 }
 
+/**
+ * Esconde la lista sin marcarla como descartada: la usa un texto nuevo, que la
+ * va a reabrir con sugerencias frescas en cuanto corra el rebote.
+ */
+function hideSuggestions() {
+	suggestOpen.value = false;
+	activeIndex.value = -1;
+}
+
 async function fetchSuggestions(text: string) {
-	// El token se toma al entrar, antes del corte por prefijo vacío: así toda
-	// carga nueva —y todo cierre, que también lo sube— invalida a una anterior
-	// que siga en vuelo, y una respuesta tardía no reabre la lista ya cerrada.
+	// El token se toma al entrar, antes del corte por prefijo vacío, así una
+	// respuesta tardía no pisa a una carga más nueva.
 	const token = ++suggestToken;
 	const prefix = text.trim();
 	if (!prefix) {
-		suggestions.value = [];
-		suggestOpen.value = false;
-		activeIndex.value = -1;
+		hideSuggestions();
 		return;
 	}
 	const types = typeSuggestions(prefix, typeLabels(), t('views.gallery.suggestTypeCaption'));
@@ -190,23 +202,33 @@ async function fetchSuggestions(text: string) {
 		// es una ayuda, no una condición para buscar.
 		tags = [];
 	}
-	// Una respuesta vieja no reabre una lista que ya se cerró o cambió.
-	if (token !== suggestToken) return;
+	// Una respuesta vieja, o una que llega después de cerrar la lista a propósito,
+	// no la abre.
+	if (token !== suggestToken || suggestionsDismissed) return;
 	suggestions.value = mergeSuggestions(types, tags, SUGGEST_LIMIT);
 	suggestOpen.value = suggestions.value.length > 0;
 	activeIndex.value = -1;
 }
 
+/** Cierra la lista a propósito: no reaparece hasta que se vuelva a escribir. */
 function closeSuggestions() {
-	// Sube el token para que una carga en vuelo no reabra la lista al resolver.
+	suggestionsDismissed = true;
+	// Descarta una respuesta en vuelo; al rebote pendiente lo frena el flag.
 	suggestToken++;
-	suggestOpen.value = false;
-	activeIndex.value = -1;
+	hideSuggestions();
 }
 
-/** Cada tecla: refleja el texto y rebota la consulta de la grilla y las sugerencias. */
+/**
+ * Cada tecla: refleja el texto, esconde la lista vieja —obsoleta para el texto
+ * nuevo— y rebota la consulta de la grilla y las sugerencias frescas.
+ */
 function onSearchInput(value: string) {
 	searchText.value = value;
+	// Escribir vuelve a habilitar las sugerencias y oculta la lista anterior, para
+	// que una opción resaltada del texto viejo no se pueda elegir con Enter antes
+	// de que llegue la lista nueva.
+	suggestionsDismissed = false;
+	hideSuggestions();
 	clearTimeout(searchTimer);
 	searchTimer = setTimeout(() => {
 		gridRef.value?.setSearch(value);
@@ -238,29 +260,70 @@ function pickSuggestion(suggestion: SearchSuggestion) {
 	}
 }
 
-// Las teclas del `SearchField`: recorrer la lista, elegir y cerrar. Enter con una
-// opción recorrida corta el `search` del campo (`stopPropagation`) para que no
-// busque el texto tal cual encima de la elección; sin opción, lo deja buscar.
+/** Recorre la lista con las flechas; desde «nada» baja a la primera y sube a la última. */
+function moveActive(delta: number) {
+	const n = suggestions.value.length;
+	if (n === 0) return;
+	activeIndex.value =
+		activeIndex.value < 0 ? (delta > 0 ? 0 : n - 1) : (activeIndex.value + delta + n) % n;
+}
+
+/** Elige la opción recorrida, si hay una. */
+function chooseActive() {
+	if (activeIndex.value >= 0 && activeIndex.value < suggestions.value.length) {
+		pickSuggestion(suggestions.value[activeIndex.value]);
+	}
+}
+
+// Las teclas llegan por el `SearchField` (el foco vive en el campo, no en la
+// lista). Enter con una opción recorrida corta el `search` del campo
+// (`stopPropagation`) para que no busque el texto crudo encima de la elección;
+// sin opción, lo deja buscar.
 function onSearchKeydown(event: KeyboardEvent) {
 	if (!suggestOpen.value || suggestions.value.length === 0) return;
 	if (event.key === 'ArrowDown') {
 		event.preventDefault();
-		activeIndex.value = (activeIndex.value + 1) % suggestions.value.length;
+		moveActive(1);
 	} else if (event.key === 'ArrowUp') {
 		event.preventDefault();
-		activeIndex.value =
-			activeIndex.value <= 0 ? suggestions.value.length - 1 : activeIndex.value - 1;
+		moveActive(-1);
 	} else if (event.key === 'Enter') {
 		if (activeIndex.value >= 0) {
 			event.preventDefault();
 			event.stopPropagation();
-			pickSuggestion(suggestions.value[activeIndex.value]);
+			chooseActive();
 		}
 	} else if (event.key === 'Escape') {
 		event.preventDefault();
 		event.stopPropagation();
 		closeSuggestions();
 	}
+}
+
+/**
+ * El índice de la opción bajo un evento del panel, leído del `data-index` del
+ * `<li>`; `null` si el evento no cayó sobre una opción. El clic y el movimiento
+ * del ratón se delegan al panel en vez de ir en cada `<li>`: así no hay
+ * manejadores de ratón por fila sin su par de teclado (el teclado se atiende en
+ * el campo), que es lo que marca la guardia de accesibilidad.
+ */
+function optionIndex(event: Event): number | null {
+	const el = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-index]');
+	if (!el) return null;
+	const index = Number(el.dataset.index);
+	return Number.isInteger(index) ? index : null;
+}
+
+function onListClick(event: MouseEvent) {
+	const index = optionIndex(event);
+	if (index !== null && index >= 0 && index < suggestions.value.length) {
+		pickSuggestion(suggestions.value[index]);
+	}
+}
+
+function onListMove(event: MouseEvent) {
+	const index = optionIndex(event);
+	if (index !== null) activeIndex.value = index;
 }
 
 // Un clic fuera del campo y su lista cierra las sugerencias, como cualquier
@@ -623,49 +686,61 @@ async function createAlbumAndAdd() {
         <!-- La lista de sugerencias, dibujada por la página (no por el sistema)
              con la forma del desplegable del sistema (decisión 8): panel
              `ui-float`, opciones `rounded-corner-m`, la recorrida con el velo
-             `ui-hover` y el anillo de foco. -->
-        <ul
+             `ui-hover` y el anillo de foco. El clic y el movimiento del ratón se
+             atienden en el panel (no en cada `<li>`), que también lleva las teclas
+             de respaldo: así una opción no queda con eventos de ratón sin su par
+             de teclado (el teclado se atiende en el campo). -->
+        <div
           v-if="suggestOpen"
-          :id="listboxId"
-          role="listbox"
-          :aria-label="t('views.gallery.searchLabel')"
-          class="absolute left-0 z-30 mt-1 max-h-72 w-full min-w-[min(18rem,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-y-auto rounded-corner-l border border-ui-line bg-ui-float p-1 text-tx-main shadow-surface-m"
+          class="absolute left-0 z-30 mt-1 w-full min-w-[min(18rem,calc(100vw-16px))] max-w-[calc(100vw-16px)] rounded-corner-l border border-ui-line bg-ui-float text-tx-main shadow-surface-m"
+          @mousedown.prevent
+          @click="onListClick"
+          @mousemove="onListMove"
+          @keydown.down.prevent="moveActive(1)"
+          @keydown.up.prevent="moveActive(-1)"
+          @keydown.enter.prevent="chooseActive"
+          @keydown.escape.prevent="closeSuggestions"
         >
-          <li
-            v-for="(suggestion, index) in suggestions"
-            :id="`${listboxId}-opt-${index}`"
-            :key="`${suggestion.kind}:${suggestion.value}`"
-            role="option"
-            :aria-selected="index === activeIndex"
-            class="flex min-h-8 cursor-pointer items-center gap-2 rounded-corner-m px-3 py-1 text-label-m text-tx-main transition-colors duration-200 ease-ui"
-            :class="
-              index === activeIndex
-                ? 'bg-ui-hover outline-2 -outline-offset-2 outline-ui-focus'
-                : 'hover:bg-ui-hover'
-            "
-            @mousedown.prevent
-            @click="pickSuggestion(suggestion)"
-            @mousemove="activeIndex = index"
+          <ul
+            :id="listboxId"
+            role="listbox"
+            :aria-label="t('views.gallery.searchLabel')"
+            class="max-h-72 overflow-y-auto p-1"
           >
-            <ThemeIcon
-              :name="
-                suggestion.kind === 'tag'
-                  ? 'tag'
-                  : suggestion.value === 'image'
-                    ? 'image-x-generic'
-                    : 'video-x-generic'
+            <li
+              v-for="(suggestion, index) in suggestions"
+              :id="`${listboxId}-opt-${index}`"
+              :key="`${suggestion.kind}:${suggestion.value}`"
+              :data-index="index"
+              role="option"
+              :aria-selected="index === activeIndex"
+              class="flex min-h-8 cursor-pointer items-center gap-2 rounded-corner-m px-3 py-1 text-label-m text-tx-main transition-colors duration-200 ease-ui"
+              :class="
+                index === activeIndex
+                  ? 'bg-ui-hover outline-2 -outline-offset-2 outline-ui-focus'
+                  : 'hover:bg-ui-hover'
               "
-              type="symbol"
-              :size="16"
-              class="shrink-0 opacity-60"
-              alt=""
-            />
-            <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
-            <span v-if="suggestion.detail" class="shrink-0 truncate text-body-xs text-tx-muted">
-              {{ suggestion.detail }}
-            </span>
-          </li>
-        </ul>
+            >
+              <ThemeIcon
+                :name="
+                  suggestion.kind === 'tag'
+                    ? 'tag'
+                    : suggestion.value === 'image'
+                      ? 'image-x-generic'
+                      : 'video-x-generic'
+                "
+                type="symbol"
+                :size="16"
+                class="shrink-0 opacity-60"
+                alt=""
+              />
+              <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
+              <span v-if="suggestion.detail" class="shrink-0 truncate text-body-xs text-tx-muted">
+                {{ suggestion.detail }}
+              </span>
+            </li>
+          </ul>
+        </div>
       </div>
       <SelectField
         class="min-w-0 basis-44 text-label-m"
