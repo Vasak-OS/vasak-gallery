@@ -182,3 +182,318 @@ pub fn write(
     std::fs::write(&output, bytes).map_err(|e| format!("No se pudo guardar el collage: {e}"))?;
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+
+    const ROJO: [u8; 3] = [255, 0, 0];
+    const AZUL: [u8; 3] = [0, 0, 255];
+
+    fn params(columns: u32) -> CollageParams {
+        CollageParams {
+            columns,
+            cell: 100,
+            gap: 10,
+            padding: 20,
+        }
+    }
+
+    fn centro(layout: &Layout, i: usize) -> (u32, u32) {
+        let c = layout.cells[i];
+        (c.x + c.size / 2, c.y + c.size / 2)
+    }
+
+    // --- for_count ---
+
+    #[test]
+    fn sin_columnas_la_grilla_es_lo_mas_cuadrada_posible() {
+        assert_eq!(CollageParams::for_count(1, None).columns, 1);
+        assert_eq!(CollageParams::for_count(2, None).columns, 2);
+        assert_eq!(CollageParams::for_count(4, None).columns, 2);
+        assert_eq!(CollageParams::for_count(5, None).columns, 3);
+        assert_eq!(CollageParams::for_count(9, None).columns, 3);
+        assert_eq!(CollageParams::for_count(10, None).columns, 4);
+    }
+
+    #[test]
+    fn sin_columnas_la_grilla_se_acota_a_ocho() {
+        assert_eq!(CollageParams::for_count(64, None).columns, 8);
+        assert_eq!(CollageParams::for_count(1000, None).columns, 8);
+    }
+
+    #[test]
+    fn con_columnas_pedidas_se_usan_acotadas_de_uno_a_ocho() {
+        assert_eq!(CollageParams::for_count(100, Some(3)).columns, 3);
+        assert_eq!(CollageParams::for_count(100, Some(8)).columns, 8);
+        assert_eq!(CollageParams::for_count(100, Some(50)).columns, 8);
+        assert_eq!(CollageParams::for_count(100, Some(1)).columns, 1);
+    }
+
+    #[test]
+    fn cero_columnas_se_ignora_y_se_decide_sola() {
+        assert_eq!(CollageParams::for_count(9, Some(0)).columns, 3);
+    }
+
+    #[test]
+    fn for_count_con_cero_fotos_deja_una_columna() {
+        assert_eq!(CollageParams::for_count(0, None).columns, 1);
+    }
+
+    // --- plan_layout ---
+
+    #[test]
+    fn una_foto_ocupa_una_celda_con_margen() {
+        let l = plan_layout(1, &params(2));
+        assert_eq!(
+            l.cells,
+            vec![Cell {
+                x: 20,
+                y: 20,
+                size: 100
+            }]
+        );
+        assert_eq!((l.width, l.height), (140, 140));
+    }
+
+    #[test]
+    fn tres_fotos_en_dos_columnas_dejan_la_ultima_fila_incompleta() {
+        let l = plan_layout(3, &params(2));
+        assert_eq!(l.cells.len(), 3);
+        assert_eq!((l.cells[0].x, l.cells[0].y), (20, 20));
+        assert_eq!((l.cells[1].x, l.cells[1].y), (130, 20));
+        assert_eq!((l.cells[2].x, l.cells[2].y), (20, 130));
+        // 2 columnas: 20*2 + 2*100 + 10 = 250; 2 filas: igual.
+        assert_eq!((l.width, l.height), (250, 250));
+    }
+
+    #[test]
+    fn cuatro_fotos_en_dos_columnas_llenan_la_grilla() {
+        let l = plan_layout(4, &params(2));
+        let pos: Vec<(u32, u32)> = l.cells.iter().map(|c| (c.x, c.y)).collect();
+        assert_eq!(pos, vec![(20, 20), (130, 20), (20, 130), (130, 130)]);
+        assert_eq!((l.width, l.height), (250, 250));
+    }
+
+    #[test]
+    fn cinco_fotos_en_tres_columnas_usan_dos_filas() {
+        let l = plan_layout(5, &params(3));
+        let pos: Vec<(u32, u32)> = l.cells.iter().map(|c| (c.x, c.y)).collect();
+        assert_eq!(
+            pos,
+            vec![(20, 20), (130, 20), (240, 20), (20, 130), (130, 130)]
+        );
+        // 3 columnas: 40 + 300 + 20 = 360; 2 filas: 40 + 200 + 10 = 250.
+        assert_eq!((l.width, l.height), (360, 250));
+    }
+
+    #[test]
+    fn el_ancho_usa_solo_las_columnas_realmente_ocupadas() {
+        // 2 fotos con 4 columnas: ancho de 2 celdas, no de 4.
+        let l = plan_layout(2, &params(4));
+        assert_eq!(l.width, 20 * 2 + 2 * 100 + 10);
+        assert_eq!(l.height, 20 * 2 + 100);
+    }
+
+    #[test]
+    fn la_altura_sale_de_las_filas_con_techo() {
+        let p = params(3);
+        assert_eq!(plan_layout(3, &p).height, 140); // 1 fila
+        assert_eq!(plan_layout(4, &p).height, 250); // 2 filas
+        assert_eq!(plan_layout(7, &p).height, 360); // 3 filas
+    }
+
+    #[test]
+    fn cero_fotos_no_tiene_celdas_y_el_lienzo_es_solo_margen() {
+        let l = plan_layout(0, &params(3));
+        assert!(l.cells.is_empty());
+        assert_eq!((l.width, l.height), (40, 40));
+    }
+
+    #[test]
+    fn plan_layout_tiene_una_celda_por_foto_y_ninguna_se_sale_del_lienzo() {
+        for cols in 1..=8 {
+            for count in 0..=30usize {
+                let p = params(cols);
+                let l = plan_layout(count, &p);
+                assert_eq!(l.cells.len(), count, "count={count} cols={cols}");
+                for c in &l.cells {
+                    assert!(
+                        c.x + c.size + p.padding <= l.width,
+                        "x fuera: count={count} cols={cols}"
+                    );
+                    assert!(
+                        c.y + c.size + p.padding <= l.height,
+                        "y fuera: count={count} cols={cols}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_layout_con_cero_columnas_se_trata_como_una() {
+        let l = plan_layout(3, &params(0));
+        assert_eq!(l.cells.len(), 3);
+        assert!(l.cells.iter().all(|c| c.x == 20));
+    }
+
+    // --- fit_cover ---
+
+    #[test]
+    fn fit_cover_devuelve_exactamente_el_cuadrado_pedido() {
+        for (w, h) in [(200, 100), (100, 200), (50, 50), (10, 400), (7, 5)] {
+            let out = fit_cover(&solida(w, h, ROJO), 64);
+            assert_eq!(out.dimensions(), (64, 64), "origen {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn fit_cover_recorta_centrado_sin_deformar() {
+        // Apaisada: mitad izquierda roja, mitad derecha azul. El recorte
+        // centrado a un cuadrado conserva ambas mitades.
+        let img = DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(200, 100, |x, _| {
+            if x < 100 {
+                Rgb(ROJO)
+            } else {
+                Rgb(AZUL)
+            }
+        }));
+        let out = fit_cover(&img, 100);
+        assert_eq!(out.get_pixel(5, 50).0, ROJO);
+        assert_eq!(out.get_pixel(94, 50).0, AZUL);
+    }
+
+    #[test]
+    fn fit_cover_amplia_una_imagen_mas_chica_que_la_celda() {
+        let out = fit_cover(&solida(4, 4, AZUL), 32);
+        assert_eq!(out.dimensions(), (32, 32));
+        assert_eq!(out.get_pixel(16, 16).0, AZUL);
+    }
+
+    // --- compose ---
+
+    #[test]
+    fn compose_pinta_cada_foto_en_su_celda() {
+        let imgs = [solida(80, 60, ROJO), solida(60, 80, AZUL)];
+        let l = plan_layout(2, &params(2));
+        let lienzo = compose(&imgs, &l);
+
+        assert_eq!(lienzo.dimensions(), (l.width, l.height));
+        let (x0, y0) = centro(&l, 0);
+        let (x1, y1) = centro(&l, 1);
+        assert_eq!(lienzo.get_pixel(x0, y0).0, ROJO);
+        assert_eq!(lienzo.get_pixel(x1, y1).0, AZUL);
+    }
+
+    #[test]
+    fn compose_deja_el_margen_y_la_separacion_en_blanco() {
+        let imgs = [solida(80, 80, ROJO), solida(80, 80, AZUL)];
+        let l = plan_layout(2, &params(2));
+        let lienzo = compose(&imgs, &l);
+        // Esquina (margen) y franja entre las dos celdas (separación de 10px).
+        assert_eq!(lienzo.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(
+            lienzo.get_pixel(l.width - 1, l.height - 1).0,
+            [255, 255, 255]
+        );
+        assert_eq!(lienzo.get_pixel(125, 70).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn compose_con_menos_imagenes_que_celdas_deja_el_fondo_blanco() {
+        let imgs = [solida(50, 50, ROJO)];
+        // El plan es de 4 celdas; sólo hay una imagen.
+        let l = plan_layout(4, &params(2));
+        let lienzo = compose(&imgs, &l);
+
+        let (x0, y0) = centro(&l, 0);
+        assert_eq!(lienzo.get_pixel(x0, y0).0, ROJO);
+        for i in 1..4 {
+            let (x, y) = centro(&l, i);
+            assert_eq!(lienzo.get_pixel(x, y).0, [255, 255, 255], "celda {i}");
+        }
+    }
+
+    #[test]
+    fn compose_con_mas_imagenes_que_celdas_ignora_las_de_mas() {
+        let imgs = [solida(50, 50, ROJO), solida(50, 50, AZUL)];
+        let l = plan_layout(1, &params(1));
+        let lienzo = compose(&imgs, &l);
+        assert_eq!(lienzo.dimensions(), (140, 140));
+        let (x, y) = centro(&l, 0);
+        assert_eq!(lienzo.get_pixel(x, y).0, ROJO);
+    }
+
+    #[test]
+    fn compose_sin_nada_devuelve_un_lienzo_valido() {
+        let lienzo = compose(&[], &plan_layout(0, &params(2)));
+        assert!(lienzo.width() >= 1 && lienzo.height() >= 1);
+    }
+
+    // --- encode_jpeg ---
+
+    #[test]
+    fn encode_jpeg_produce_bytes_que_se_vuelven_a_abrir_con_las_mismas_dimensiones() {
+        let lienzo = RgbImage::from_pixel(120, 80, Rgb(ROJO));
+        let bytes = encode_jpeg(&lienzo, 90).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "falta la firma JPEG");
+        let vuelta = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((vuelta.width(), vuelta.height()), (120, 80));
+    }
+
+    // --- nombres y write ---
+
+    #[test]
+    fn el_archivo_del_collage_lleva_el_instante() {
+        assert_eq!(
+            collage_file_name("20240501-123000"),
+            "collage-20240501-123000.jpg"
+        );
+    }
+
+    #[test]
+    fn write_guarda_un_jpeg_abrible_con_la_grilla_esperada() {
+        let fotos = Temp::new("collage-fotos");
+        let destino = Temp::new("collage-destino");
+        let t1 = guardar_solida(fotos.path(), "1.jpg", 60, 40, ROJO);
+        let t2 = guardar_solida(fotos.path(), "2.jpg", 40, 60, AZUL);
+        let t3 = guardar_solida(fotos.path(), "3.jpg", 50, 50, ROJO);
+        let o = Path::new("/no/importa.jpg");
+        let resueltas = vec![
+            resuelta(o, &t1, "2024-05-01", None),
+            resuelta(o, &t2, "2024-05-01", None),
+            resuelta(o, &t3, "2024-05-01", None),
+        ];
+
+        let salida = write(destino.path(), Some(2), &resueltas).unwrap();
+        assert_eq!(salida.parent().unwrap(), destino.path());
+        assert!(salida
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("collage-"));
+
+        let img = image::open(&salida).unwrap();
+        let esperado = plan_layout(3, &CollageParams::for_count(3, Some(2)));
+        assert_eq!(
+            (img.width(), img.height()),
+            (esperado.width, esperado.height)
+        );
+    }
+
+    #[test]
+    fn write_falla_con_mensaje_si_una_miniatura_no_se_puede_abrir() {
+        let destino = Temp::new("collage-falla");
+        let r = resuelta(
+            Path::new("/no/importa.jpg"),
+            Path::new("/no/existe/miniatura.jpg"),
+            "2024-05-01",
+            None,
+        );
+        let err = write(destino.path(), None, &[r]).unwrap_err();
+        assert!(err.contains("miniatura"), "mensaje inesperado: {err}");
+    }
+}

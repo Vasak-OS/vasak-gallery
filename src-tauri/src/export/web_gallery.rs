@@ -196,3 +196,212 @@ pub fn write(
 
     Ok(root)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+
+    fn entrada(thumb: &str, full: &str, caption: &str, is_video: bool) -> WebEntry {
+        WebEntry {
+            thumb_src: thumb.to_string(),
+            full_href: full.to_string(),
+            caption: caption.to_string(),
+            is_video,
+        }
+    }
+
+    #[test]
+    fn el_nombre_de_la_carpeta_lleva_el_instante() {
+        assert_eq!(
+            gallery_dir_name("20240501-123000"),
+            "galeria-web-20240501-123000"
+        );
+    }
+
+    #[test]
+    fn el_html_escapa_el_titulo_y_nunca_lo_deja_crudo() {
+        let html = render_index_html(r#"<script>alert("x")</script> & 'co'"#, &[]);
+        assert!(
+            html.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;co&#39;")
+        );
+        assert!(!html.contains("<script>alert"));
+        // El título aparece en <title> y en el <h1>.
+        assert_eq!(html.matches("&lt;script&gt;alert").count(), 2);
+    }
+
+    #[test]
+    fn el_html_escapa_las_captions_y_los_atributos() {
+        let entries = [entrada(
+            "thumbs/0001.jpg",
+            "originals/0001-x.jpg",
+            r#"a"><img src=x onerror=1> & b"#,
+            false,
+        )];
+        let html = render_index_html("t", &entries);
+        assert!(html.contains("a&quot;&gt;&lt;img src=x onerror=1&gt; &amp; b"));
+        assert!(!html.contains("onerror=1>"));
+        assert!(!html.contains(r#"alt="a">"#));
+    }
+
+    #[test]
+    fn el_html_escapa_tambien_las_rutas_de_las_entradas() {
+        let entries = [entrada(r#"t"x.jpg"#, r#"o"y.jpg"#, "c", false)];
+        let html = render_index_html("t", &entries);
+        assert!(html.contains(r#"src="t&quot;x.jpg""#));
+        assert!(html.contains(r#"href="o&quot;y.jpg""#));
+    }
+
+    #[test]
+    fn cada_entrada_produce_un_enlace_al_original_con_su_miniatura() {
+        let entries = [
+            entrada("thumbs/0001.jpg", "originals/0001-a.jpg", "a.jpg", false),
+            entrada("thumbs/0002.jpg", "originals/0002-b.mp4", "b.mp4", true),
+        ];
+        let html = render_index_html("Mi galería", &entries);
+
+        assert!(html.contains(r#"href="originals/0001-a.jpg""#));
+        assert!(html.contains(r#"<img src="thumbs/0001.jpg""#));
+        assert!(html.contains(r#"href="originals/0002-b.mp4""#));
+        assert!(html.contains(r#"<img src="thumbs/0002.jpg""#));
+        assert_eq!(html.matches(r#"class="cell""#).count(), 2);
+        assert!(html.contains(r#"data-index="0""#));
+        assert!(html.contains(r#"data-index="1""#));
+    }
+
+    #[test]
+    fn data_video_refleja_si_la_entrada_es_video() {
+        let entries = [
+            entrada("t1", "o1", "foto", false),
+            entrada("t2", "o2", "clip", true),
+        ];
+        let html = render_index_html("t", &entries);
+        let foto = html.split("data-index=\"0\"").nth(1).unwrap();
+        let clip = html.split("data-index=\"1\"").nth(1).unwrap();
+        assert!(foto.starts_with(r#" data-video="false""#));
+        assert!(clip.starts_with(r#" data-video="true""#));
+    }
+
+    #[test]
+    fn el_html_informa_la_cantidad_de_entradas() {
+        let tres: Vec<WebEntry> = (0..3)
+            .map(|i| entrada(&format!("t{i}"), &format!("o{i}"), "c", false))
+            .collect();
+        assert!(render_index_html("t", &tres).contains(r#"<p class="count">3</p>"#));
+        assert!(render_index_html("t", &[]).contains(r#"<p class="count">0</p>"#));
+    }
+
+    #[test]
+    fn el_html_es_autocontenido() {
+        let html = render_index_html("t", &[entrada("t", "o", "c", false)]);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("<style>") && html.contains("<script>"));
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("<script src"));
+        assert!(!html.contains("<link "));
+    }
+
+    #[test]
+    fn write_crea_la_galeria_con_miniaturas_originales_e_index() {
+        let fotos = Temp::new("web-fotos");
+        let destino = Temp::new("web-destino");
+
+        let orig_a = guardar_solida(fotos.path(), "Mi Foto (1).PNG", 30, 20, [200, 0, 0]);
+        let orig_b = guardar_solida(fotos.path(), "mi foto (1).png", 20, 30, [0, 0, 200]);
+        let thumb_a = guardar_solida(fotos.path(), "ta.jpg", 10, 10, [200, 0, 0]);
+        let thumb_b = guardar_solida(fotos.path(), "tb.jpg", 10, 10, [0, 0, 200]);
+
+        let resueltas = vec![
+            resuelta(&orig_a, &thumb_a, "2024-05-01 10:00:00", None),
+            resuelta(&orig_b, &thumb_b, "2024-05-02 10:00:00", None),
+        ];
+        let raiz = write(destino.path(), Some("  Verano <2024>  "), &resueltas).unwrap();
+
+        assert_eq!(raiz.parent().unwrap(), destino.path());
+        assert!(raiz
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("galeria-web-"));
+
+        // Miniaturas y originales copiados con nombres seguros y únicos, aunque
+        // los dos originales se llamen casi igual.
+        assert!(raiz.join("thumbs/0001.jpg").is_file());
+        assert!(raiz.join("thumbs/0002.jpg").is_file());
+        assert!(raiz.join("originals/0001-Mi-Foto-1-.PNG").is_file());
+        assert!(raiz.join("originals/0002-mi-foto-1-.png").is_file());
+        assert_eq!(
+            std::fs::read(raiz.join("originals/0001-Mi-Foto-1-.PNG")).unwrap(),
+            std::fs::read(&orig_a).unwrap()
+        );
+
+        let html = std::fs::read_to_string(raiz.join("index.html")).unwrap();
+        assert!(html.contains(r#"href="originals/0001-Mi-Foto-1-.PNG""#));
+        assert!(html.contains(r#"href="originals/0002-mi-foto-1-.png""#));
+        assert!(html.contains(r#"<img src="thumbs/0001.jpg""#));
+        assert!(html.contains(r#"<img src="thumbs/0002.jpg""#));
+        // El título se recorta y se escapa; la caption es el nombre original.
+        assert!(html.contains("<title>Verano &lt;2024&gt;</title>"));
+        assert!(html.contains("Mi Foto (1).PNG"));
+    }
+
+    #[test]
+    fn write_sin_titulo_usa_el_de_omision() {
+        let fotos = Temp::new("web-sin-titulo-fotos");
+        let destino = Temp::new("web-sin-titulo-destino");
+        let orig = guardar_solida(fotos.path(), "a.png", 8, 8, [1, 2, 3]);
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 4, 4, [1, 2, 3]);
+        let resueltas = vec![resuelta(&orig, &thumb, "2024-05-01", None)];
+
+        for titulo in [None, Some("   ")] {
+            let raiz = write(destino.path(), titulo, &resueltas).unwrap();
+            let html = std::fs::read_to_string(raiz.join("index.html")).unwrap();
+            assert!(html.contains("<title>Galería</title>"));
+            std::fs::remove_dir_all(raiz).unwrap();
+        }
+    }
+
+    #[test]
+    fn write_agrega_la_extension_cuando_el_original_no_la_tiene() {
+        let fotos = Temp::new("web-sin-ext-fotos");
+        let destino = Temp::new("web-sin-ext-destino");
+        let orig = fotos.path().join("sinextension");
+        std::fs::write(&orig, b"bytes").unwrap();
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 4, 4, [1, 2, 3]);
+        let resueltas = vec![resuelta(&orig, &thumb, "2024-05-01", None)];
+
+        let raiz = write(destino.path(), None, &resueltas).unwrap();
+        assert!(raiz.join("originals/0001-sinextension.jpg").is_file());
+    }
+
+    #[test]
+    fn write_marca_los_videos_en_el_html() {
+        let fotos = Temp::new("web-video-fotos");
+        let destino = Temp::new("web-video-destino");
+        let orig = fotos.path().join("clip.mp4");
+        std::fs::write(&orig, b"no-es-un-video-de-verdad").unwrap();
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 4, 4, [1, 2, 3]);
+        let mut r = resuelta(&orig, &thumb, "2024-05-01", None);
+        r.item.media_type = "video".to_string();
+
+        let raiz = write(destino.path(), None, &[r]).unwrap();
+        let html = std::fs::read_to_string(raiz.join("index.html")).unwrap();
+        assert!(html.contains(r#"data-video="true""#));
+    }
+
+    #[test]
+    fn write_falla_con_mensaje_si_falta_el_original() {
+        let fotos = Temp::new("web-falta-fotos");
+        let destino = Temp::new("web-falta-destino");
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 4, 4, [1, 2, 3]);
+        let resueltas = vec![resuelta(
+            &fotos.path().join("borrada.png"),
+            &thumb,
+            "2024-05-01",
+            None,
+        )];
+        let err = write(destino.path(), None, &resueltas).unwrap_err();
+        assert!(err.contains("original"), "mensaje inesperado: {err}");
+    }
+}

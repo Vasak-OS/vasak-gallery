@@ -235,3 +235,369 @@ pub fn extension_or_default(path: &str) -> String {
         .filter(|e| !e.is_empty())
         .unwrap_or_else(|| "jpg".to_string())
 }
+
+/// Utilidades compartidas por las pruebas de los submódulos: carpeta temporal,
+/// imágenes en memoria y filas del índice armadas a mano.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{MediaItem, Resolved};
+    use image::{DynamicImage, ImageBuffer, Rgb};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CONTADOR: AtomicUsize = AtomicUsize::new(0);
+
+    /// Carpeta temporal única por prueba; se borra al soltarla.
+    pub struct Temp(pub PathBuf);
+
+    impl Temp {
+        pub fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-export-{}-{}-{}",
+                name,
+                std::process::id(),
+                CONTADOR.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Una imagen de un solo color.
+    pub fn solida(w: u32, h: u32, color: [u8; 3]) -> DynamicImage {
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(w, h, Rgb(color)))
+    }
+
+    /// Guarda una imagen de color sólido en `dir/name` (el formato sale de la
+    /// extensión) y devuelve la ruta.
+    pub fn guardar_solida(dir: &Path, name: &str, w: u32, h: u32, color: [u8; 3]) -> PathBuf {
+        let path = dir.join(name);
+        solida(w, h, color).save(&path).unwrap();
+        path
+    }
+
+    /// Una fila del índice mínima para `path`.
+    pub fn item(path: &Path, media_type: &str, created_at: &str, rating: Option<u8>) -> MediaItem {
+        MediaItem {
+            id: 0,
+            original_path: path.to_string_lossy().into_owned(),
+            thumbnail_path: String::new(),
+            media_type: media_type.to_string(),
+            created_at: created_at.to_string(),
+            file_size: 1,
+            rating,
+            tags: Vec::new(),
+            description: None,
+            date_precision: None,
+        }
+    }
+
+    /// Una foto resuelta: su original y su miniatura ya existen en disco.
+    pub fn resuelta(
+        original: &Path,
+        thumbnail: &Path,
+        created_at: &str,
+        rating: Option<u8>,
+    ) -> Resolved {
+        Resolved {
+            item: item(original, "image", created_at, rating),
+            thumbnail: thumbnail.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    // --- escape_html ---
+
+    #[test]
+    fn escape_html_escapa_los_cinco_caracteres_peligrosos() {
+        assert_eq!(
+            escape_html(r#"<a href="x" t='y'>&</a>"#),
+            "&lt;a href=&quot;x&quot; t=&#39;y&#39;&gt;&amp;&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn escape_html_no_toca_el_texto_comun_ni_los_acentos() {
+        assert_eq!(
+            escape_html("Vacaciones ñandú 2024 / ok"),
+            "Vacaciones ñandú 2024 / ok"
+        );
+        assert_eq!(escape_html(""), "");
+    }
+
+    #[test]
+    fn escape_html_no_escapa_dos_veces_el_ampersand_de_una_entidad_generada() {
+        // El & inicial se escapa una sola vez: "&lt;" de entrada pasa a "&amp;lt;".
+        assert_eq!(escape_html("&lt;"), "&amp;lt;");
+    }
+
+    // --- safe_file_name ---
+
+    #[test]
+    fn safe_file_name_deja_los_caracteres_permitidos() {
+        assert_eq!(safe_file_name("foto_1-final.v2.JPG"), "foto_1-final.v2.JPG");
+    }
+
+    #[test]
+    fn safe_file_name_reemplaza_lo_raro_y_colapsa_los_guiones() {
+        assert_eq!(safe_file_name("mi foto (1)?#.jpg"), "mi-foto-1-.jpg");
+        assert_eq!(safe_file_name("a   b///c"), "a-b-c");
+        assert_eq!(safe_file_name("ñandú.png"), "and-.png");
+    }
+
+    #[test]
+    fn safe_file_name_recorta_los_guiones_de_los_bordes() {
+        assert_eq!(safe_file_name("  foto  "), "foto");
+        assert_eq!(safe_file_name("--x--"), "x");
+    }
+
+    #[test]
+    fn safe_file_name_vacio_o_sin_nada_aprovechable_da_archivo() {
+        assert_eq!(safe_file_name(""), "archivo");
+        assert_eq!(safe_file_name("???"), "archivo");
+        assert_eq!(safe_file_name("ñ"), "archivo");
+    }
+
+    // --- extension_or_default ---
+
+    #[test]
+    fn extension_or_default_devuelve_la_extension_en_minuscula() {
+        assert_eq!(extension_or_default("/x/foto.JPG"), "jpg");
+        assert_eq!(extension_or_default("/x/clip.Mp4"), "mp4");
+        assert_eq!(extension_or_default("a.tar.gz"), "gz");
+    }
+
+    #[test]
+    fn extension_or_default_sin_extension_cae_a_jpg() {
+        assert_eq!(extension_or_default("/x/foto"), "jpg");
+        assert_eq!(extension_or_default(""), "jpg");
+        assert_eq!(extension_or_default("/x/termina_en_punto."), "jpg");
+    }
+
+    // --- Resolved ---
+
+    #[test]
+    fn resolved_expone_nombre_de_archivo_y_si_es_video() {
+        let r = Resolved {
+            item: item(Path::new("/a/b/clip.mp4"), "video", "2024-01-01", None),
+            thumbnail: PathBuf::from("/t.jpg"),
+        };
+        assert_eq!(r.file_name(), "clip.mp4");
+        assert!(r.is_video());
+
+        let foto = Resolved {
+            item: item(Path::new("/a/b/foto.jpg"), "image", "2024-01-01", None),
+            thumbnail: PathBuf::from("/t.jpg"),
+        };
+        assert!(!foto.is_video());
+    }
+
+    // --- run_export ---
+
+    /// `XDG_CACHE_HOME` es global al proceso: `run_export` ubica las miniaturas
+    /// con ella, así que quien la toca toma este cerrojo hasta terminar. Evita
+    /// además escribir miniaturas en la cache real de quien corre las pruebas.
+    static CERROJO_CACHE: Mutex<()> = Mutex::new(());
+
+    struct CacheAislada {
+        previo: Option<OsString>,
+        _cerrojo: MutexGuard<'static, ()>,
+    }
+
+    impl CacheAislada {
+        fn fijar(carpeta: &Path) -> Self {
+            let cerrojo = CERROJO_CACHE
+                .lock()
+                .unwrap_or_else(|envenenado| envenenado.into_inner());
+            let previo = std::env::var_os("XDG_CACHE_HOME");
+            std::env::set_var("XDG_CACHE_HOME", carpeta);
+            Self {
+                previo,
+                _cerrojo: cerrojo,
+            }
+        }
+    }
+
+    impl Drop for CacheAislada {
+        fn drop(&mut self) {
+            match self.previo.take() {
+                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+                None => std::env::remove_var("XDG_CACHE_HOME"),
+            }
+        }
+    }
+
+    fn pedido(paths: Vec<String>, mode: ExportMode, destination: &Path) -> ExportRequest {
+        ExportRequest {
+            paths,
+            mode,
+            destination: destination.to_string_lossy().into_owned(),
+            title: None,
+            columns: None,
+        }
+    }
+
+    #[test]
+    fn run_export_con_destino_inexistente_falla_sin_tocar_nada() {
+        let tmp = Temp::new("destino-inexistente");
+        let db = Database::in_memory().unwrap();
+        let req = pedido(
+            vec!["/x.jpg".into()],
+            ExportMode::Collage,
+            &tmp.path().join("no-existe"),
+        );
+        let err = run_export(&db, &req).unwrap_err();
+        assert!(err.contains("no existe"), "mensaje inesperado: {err}");
+    }
+
+    #[test]
+    fn run_export_con_destino_que_es_un_archivo_falla() {
+        let tmp = Temp::new("destino-archivo");
+        let archivo = tmp.path().join("archivo.txt");
+        std::fs::write(&archivo, "x").unwrap();
+        let db = Database::in_memory().unwrap();
+        let req = pedido(vec![], ExportMode::Web, &archivo);
+        assert!(run_export(&db, &req).unwrap_err().contains("no existe"));
+    }
+
+    #[test]
+    fn run_export_con_seleccion_vacia_falla() {
+        let tmp = Temp::new("seleccion-vacia");
+        let cache = Temp::new("seleccion-vacia-cache");
+        let _entorno = CacheAislada::fijar(cache.path());
+        let db = Database::in_memory().unwrap();
+        let req = pedido(vec![], ExportMode::ContactSheet, tmp.path());
+        let err = run_export(&db, &req).unwrap_err();
+        assert!(
+            err.contains("nada para exportar"),
+            "mensaje inesperado: {err}"
+        );
+    }
+
+    #[test]
+    fn run_export_con_rutas_fuera_del_indice_falla_y_no_escribe_nada() {
+        let tmp = Temp::new("fuera-del-indice");
+        let cache = Temp::new("fuera-del-indice-cache");
+        let _entorno = CacheAislada::fijar(cache.path());
+        let db = Database::in_memory().unwrap();
+        let req = pedido(
+            vec!["/no/esta/uno.jpg".into(), "/no/esta/dos.jpg".into()],
+            ExportMode::Collage,
+            tmp.path(),
+        );
+        assert!(run_export(&db, &req).is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn run_export_saltea_las_rutas_fuera_del_indice_y_exporta_el_resto() {
+        let fotos = Temp::new("mixto-fotos");
+        let destino = Temp::new("mixto-destino");
+        let cache = Temp::new("mixto-cache");
+        let _entorno = CacheAislada::fijar(cache.path());
+
+        let roja = guardar_solida(fotos.path(), "roja.png", 40, 30, [255, 0, 0]);
+        let azul = guardar_solida(fotos.path(), "azul.png", 30, 40, [0, 0, 255]);
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(&roja, "image", "2024-05-01 10:00:00", None))
+            .unwrap();
+        db.insert_or_update_media(&item(&azul, "image", "2024-05-02 10:00:00", Some(3)))
+            .unwrap();
+
+        let fantasma = "/no/esta/en/el/indice.jpg".to_string();
+        let req = pedido(
+            vec![
+                roja.to_string_lossy().into_owned(),
+                fantasma.clone(),
+                azul.to_string_lossy().into_owned(),
+            ],
+            ExportMode::ContactSheet,
+            destino.path(),
+        );
+
+        let reporte = run_export(&db, &req).unwrap();
+        assert_eq!(reporte.exported, 2);
+        assert_eq!(reporte.skipped.len(), 1);
+        assert_eq!(reporte.skipped[0].path, fantasma);
+        assert!(reporte.skipped[0].reason.contains("índice"));
+
+        let salida = PathBuf::from(&reporte.output_path);
+        assert!(salida.is_file());
+        assert_eq!(salida.parent().unwrap(), destino.path());
+        let html = std::fs::read_to_string(&salida).unwrap();
+        assert_eq!(html.matches("<figure").count(), 2);
+    }
+
+    #[test]
+    fn run_export_despacha_cada_modo_a_su_salida() {
+        let fotos = Temp::new("modos-fotos");
+        let destino = Temp::new("modos-destino");
+        let cache = Temp::new("modos-cache");
+        let _entorno = CacheAislada::fijar(cache.path());
+
+        let foto = guardar_solida(fotos.path(), "uno.png", 20, 20, [10, 200, 10]);
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(&foto, "image", "2024-05-01 10:00:00", None))
+            .unwrap();
+        let ruta = foto.to_string_lossy().into_owned();
+
+        let web = run_export(
+            &db,
+            &pedido(vec![ruta.clone()], ExportMode::Web, destino.path()),
+        )
+        .unwrap();
+        let web = PathBuf::from(web.output_path);
+        assert!(web.is_dir());
+        assert!(web.join("index.html").is_file());
+
+        let collage = run_export(
+            &db,
+            &pedido(vec![ruta.clone()], ExportMode::Collage, destino.path()),
+        )
+        .unwrap();
+        let collage = PathBuf::from(collage.output_path);
+        assert_eq!(collage.extension().unwrap(), "jpg");
+        assert!(image::open(&collage).is_ok());
+
+        let hoja = run_export(
+            &db,
+            &pedido(vec![ruta], ExportMode::ContactSheet, destino.path()),
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(hoja.output_path).extension().unwrap(), "html");
+    }
+
+    #[test]
+    fn el_modo_de_exportacion_se_deserializa_en_camel_case() {
+        let req: ExportRequest = serde_json::from_str(
+            r#"{"paths":["/a.jpg"],"mode":"contactSheet","destination":"/tmp"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.mode, ExportMode::ContactSheet);
+        assert!(req.title.is_none() && req.columns.is_none());
+
+        let web: ExportRequest =
+            serde_json::from_str(r#"{"paths":[],"mode":"web","destination":"/tmp","columns":3}"#)
+                .unwrap();
+        assert_eq!(web.mode, ExportMode::Web);
+        assert_eq!(web.columns, Some(3));
+    }
+}
