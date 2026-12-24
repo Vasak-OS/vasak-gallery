@@ -104,6 +104,7 @@ pub fn run() {
             crate::indexer::commands::delete_to_trash,
             crate::indexer::commands::delete_many_to_trash,
             crate::indexer::commands::clear_cache,
+            crate::indexer::commands::export_selection,
             crate::clipboard::clipboard_copy_text,
             crate::clipboard::clipboard_copy_image,
             crate::commands::webkit::tune_webview,
@@ -114,6 +115,7 @@ pub fn run() {
 
 pub mod clipboard;
 pub mod commands;
+pub mod export;
 pub mod indexer;
 
 #[cfg(test)]

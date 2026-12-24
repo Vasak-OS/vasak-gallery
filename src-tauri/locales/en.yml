@@ -40,6 +40,7 @@ views:
     selection:
       count: '{0} selected'
       addToAlbum: Add to album
+      export: Export
       cancel: Cancel
     addToAlbum:
       title: Add to album
@@ -73,6 +74,23 @@ views:
       cancel: Cancel
       done: Sent {0} to the trash
       someFailed: 'Could not send {0} to the trash'
+    export:
+      title: Export the selection
+      summary: '{0} photos will be exported.'
+      modeLabel: Format
+      modeWeb: Web gallery
+      modeCollage: Collage
+      modeContactSheet: Contact sheet
+      titleLabel: Title
+      titlePlaceholder: Gallery title
+      columns: Columns
+      hint: You will choose the destination folder next.
+      destTitle: Choose the destination folder
+      choose: Choose folder and export
+      cancel: Cancel
+      done: Exported {0} photos
+      someSkipped: 'Could not export {0} photos'
+      error: 'Could not export: {0}'
   duplicates:
     section: Vasak Gallery
     title: Duplicates

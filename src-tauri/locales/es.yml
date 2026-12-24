@@ -40,6 +40,7 @@ views:
     selection:
       count: '{0} seleccionadas'
       addToAlbum: Agregar al álbum
+      export: Exportar
       cancel: Cancelar
     addToAlbum:
       title: Agregar al álbum
@@ -73,6 +74,23 @@ views:
       cancel: Cancelar
       done: Se enviaron {0} a la papelera
       someFailed: 'No se pudieron enviar {0} a la papelera'
+    export:
+      title: Exportar la selección
+      summary: 'Se exportan {0} fotos.'
+      modeLabel: Formato
+      modeWeb: Galería web
+      modeCollage: Collage
+      modeContactSheet: Hoja de contacto
+      titleLabel: Título
+      titlePlaceholder: Título de la galería
+      columns: Columnas
+      hint: Al continuar vas a elegir la carpeta de destino.
+      destTitle: Elegí la carpeta de destino
+      choose: Elegir carpeta y exportar
+      cancel: Cancelar
+      done: Se exportaron {0} fotos
+      someSkipped: 'No se pudieron exportar {0} fotos'
+      error: 'No se pudo exportar: {0}'
   duplicates:
     section: Vasak Gallery
     title: Duplicados
