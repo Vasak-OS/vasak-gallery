@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from '@tauri-apps/api/core';
+import { open as openFolderDialog } from '@tauri-apps/plugin-dialog';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
@@ -674,6 +675,103 @@ async function createAlbumAndAdd() {
 		);
 	}
 }
+
+// ─── Exportar la selección ───────────────────────────────────────────────────
+// Tres formas de sacar lo elegido hacia afuera (galería web, collage u hoja de
+// contacto). Se elige el modo en el diálogo y, al confirmar, se pide la carpeta
+// de destino con el selector nativo y se dispara `export_selection` en el
+// backend, que resuelve las rutas contra el índice, reúsa las miniaturas y
+// escribe la salida. El trabajo pesado (componer, escribir) corre en un hilo
+// aparte del backend; acá sólo se avisa el resultado.
+type ExportMode = 'web' | 'collage' | 'contactSheet';
+
+interface ExportReport {
+	outputPath: string;
+	exported: number;
+	skipped: Array<{ path: string; reason: string }>;
+}
+
+const exportOpen = ref(false);
+const exportMode = ref<ExportMode>('web');
+const exportTitle = ref('');
+const exportColumns = ref(4);
+const exporting = ref(false);
+
+const exportModeOptions = computed(() => [
+	{ label: t('views.gallery.export.modeWeb'), value: 'web' },
+	{ label: t('views.gallery.export.modeCollage'), value: 'collage' },
+	{ label: t('views.gallery.export.modeContactSheet'), value: 'contactSheet' },
+]);
+
+function openExport() {
+	if (selectionCount.value === 0) return;
+	exportTitle.value = '';
+	exportOpen.value = true;
+}
+
+function onExportModeChange(value: string) {
+	exportMode.value = value as ExportMode;
+}
+
+/**
+ * Pide la carpeta de destino y exporta lo elegido en el modo actual. Los ids se
+ * congelan antes de abrir el selector: entre que se abre y se confirma, la
+ * persona podría cambiar la marcación, y el lote tiene que caer sobre lo que
+ * confirmó. Cancelar el selector no exporta nada ni toca el estado.
+ */
+async function runExport() {
+	if (exporting.value) return;
+	const items: MediaItem[] = gridRef.value?.selectedItems() ?? [];
+	const paths = items.map((item) => item.original_path);
+	if (paths.length === 0) return;
+
+	let destination: string | null = null;
+	try {
+		const picked = await openFolderDialog({
+			directory: true,
+			multiple: false,
+			title: t('views.gallery.export.destTitle'),
+		});
+		destination = typeof picked === 'string' ? picked : null;
+	} catch (e) {
+		notify(
+			t('views.gallery.export.error').replace('{0}', () => String(e)),
+			'error'
+		);
+		return;
+	}
+	// Se canceló el selector: no se exporta nada.
+	if (!destination) return;
+
+	exporting.value = true;
+	try {
+		const report = await invoke<ExportReport>('export_selection', {
+			request: {
+				paths,
+				mode: exportMode.value,
+				destination,
+				title: exportTitle.value.trim() || null,
+				columns: exportColumns.value > 0 ? exportColumns.value : null,
+			},
+		});
+		exportOpen.value = false;
+		gridRef.value?.exitSelection();
+		notify(t('views.gallery.export.done').replace('{0}', String(report.exported)));
+		if (report.skipped.length > 0) {
+			notify(
+				t('views.gallery.export.someSkipped').replace('{0}', String(report.skipped.length)),
+				'error'
+			);
+		}
+	} catch (e) {
+		notify(
+			t('views.gallery.export.error').replace('{0}', () => String(e)),
+			'error'
+		);
+	} finally {
+		exporting.value = false;
+	}
+}
 </script>
 
 <template>
@@ -863,6 +961,13 @@ async function createAlbumAndAdd() {
         @click="openAddToAlbum"
       />
       <ActionButton
+        variant="secondary"
+        icon="document-send"
+        :label="t('views.gallery.selection.export')"
+        :disabled="selectionCount === 0"
+        @click="openExport"
+      />
+      <ActionButton
         variant="ghost"
         :label="t('views.gallery.selection.cancel')"
         @click="toggleSelecting"
@@ -1038,6 +1143,65 @@ async function createAlbumAndAdd() {
         </DialogBody>
         <DialogFooter>
           <ActionButton variant="ghost" :label="t('views.gallery.addToAlbum.cancel')" @click="addOpen = false" />
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <!-- Exportar la selección: elegir el modo (galería web, collage u hoja de
+         contacto) y, al confirmar, la carpeta de destino. El título va en la
+         galería y la hoja; las columnas, en el collage y la hoja. -->
+    <Dialog :open="exportOpen" @update:open="(open) => { if (!open) exportOpen = false; }">
+      <DialogContent size="md" :aria-label="t('views.gallery.export.title')">
+        <DialogHeader>
+          <DialogTitle>{{ t('views.gallery.export.title') }}</DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <p class="mb-3 text-body-m text-tx-muted">
+            {{ t('views.gallery.export.summary').replace('{0}', String(selectionCount)) }}
+          </p>
+          <div class="mb-3">
+            <SelectField
+              class="text-label-m"
+              :model-value="exportMode"
+              :options="exportModeOptions"
+              :label="t('views.gallery.export.modeLabel')"
+              @update:model-value="onExportModeChange"
+            />
+          </div>
+          <div v-if="exportMode !== 'collage'" class="mb-3">
+            <TextInput
+              v-model="exportTitle"
+              class="w-full"
+              :aria-label="t('views.gallery.export.titleLabel')"
+              :placeholder="t('views.gallery.export.titlePlaceholder')"
+            />
+          </div>
+          <div
+            v-if="exportMode !== 'web'"
+            class="mb-1 flex flex-col gap-1 text-label-s text-tx-muted"
+          >
+            <span>{{ t('views.gallery.export.columns') }}</span>
+            <NumberField
+              v-model="exportColumns"
+              class="w-20"
+              :aria-label="t('views.gallery.export.columns')"
+            />
+          </div>
+          <p class="mt-2 text-label-s text-tx-muted">{{ t('views.gallery.export.hint') }}</p>
+        </DialogBody>
+        <DialogFooter>
+          <ActionButton
+            variant="ghost"
+            :label="t('views.gallery.export.cancel')"
+            @click="exportOpen = false"
+          />
+          <ActionButton
+            variant="primary"
+            icon="document-send"
+            :label="t('views.gallery.export.choose')"
+            :disabled="exporting || selectionCount === 0"
+            @click="runExport"
+          />
         </DialogFooter>
       </DialogContent>
     </Dialog>

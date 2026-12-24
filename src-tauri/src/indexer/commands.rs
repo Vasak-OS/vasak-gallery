@@ -884,6 +884,20 @@ pub fn clear_cache() -> Result<String, String> {
     Ok("Cache cleared successfully".to_string())
 }
 
+/// Exporta la selección (galería web, collage u hoja de contacto). Corre en un
+/// hilo aparte: compone imágenes y escribe archivos, que es trabajo de disco y
+/// CPU que no debe trabar el hilo de la interfaz. La lógica vive en
+/// [`crate::export`]; acá sólo se le pasa la base y la petición.
+#[tauri::command]
+pub async fn export_selection(
+    request: crate::export::ExportRequest,
+) -> Result<crate::export::ExportReport, String> {
+    let db = get_db();
+    tauri::async_runtime::spawn_blocking(move || crate::export::run_export(db, &request))
+        .await
+        .map_err(|e| format!("Error en el hilo de exportación: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
