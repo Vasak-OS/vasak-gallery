@@ -47,7 +47,7 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", 
 /// acepta. La comparación ignora mayúsculas (`.JPG` cuenta).
 pub fn es_imagen(ruta: &Path) -> bool {
     ruta.extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
 }
