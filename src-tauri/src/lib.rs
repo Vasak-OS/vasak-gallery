@@ -1,5 +1,49 @@
 use std::path::PathBuf;
 
+use tauri::Manager;
+
+/// Con qué nombre se le pide al escritorio traer la ventana al frente.
+const APP_ID: &str = "vasak-gallery";
+
+/// Le pide al escritorio que ponga esta ventana adelante.
+///
+/// En Wayland un cliente **no puede** traerse solo al frente: el protocolo no lo
+/// permite, y `set_focus` no hace nada. Sin esto, reabrir la galería con la app
+/// ya abierta deja la ventana detrás de la que tenga el foco y parece que no
+/// pasó nada. Es el mismo mensaje que usan `vasak-text` y `vasak-settings`.
+async fn bring_to_front() {
+    let connection = match zbus::Connection::session().await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[vasak-gallery] sin bus de sesión para pedir el frente: {e}");
+            return;
+        }
+    };
+
+    match present_app_message() {
+        Ok(message) => {
+            if let Err(e) = connection.send(&message).await {
+                eprintln!("[vasak-gallery] no se pudo pedir traer la ventana al frente: {e}");
+            }
+        }
+        Err(e) => eprintln!("[vasak-gallery] no se pudo armar el pedido de traer al frente: {e}"),
+    }
+}
+
+/// El pedido `PresentApp` al escritorio, sin mandarlo: separado para poder
+/// probar que va sin esperar respuesta y sin arrancar el escritorio.
+fn present_app_message() -> zbus::Result<zbus::message::Message> {
+    zbus::message::Message::method_call("/org/vasak/os/Desktop", "PresentApp")
+        .and_then(|b| b.destination("org.vasak.os.Desktop"))
+        .and_then(|b| b.interface("org.vasak.os.Desktop"))
+        .and_then(|b| b.with_flags(zbus::message::Flags::NoReplyExpected))
+        // Y sin arrancar el escritorio si no está: reabrir la galería no tiene
+        // por qué encenderlo. `NoReplyExpected` no evita esa activación, hace
+        // falta decirlo aparte.
+        .and_then(|b| b.with_flags(zbus::message::Flags::NoAutoStart))
+        .and_then(|b| b.build(&(APP_ID,)))
+}
+
 /// Where the translations live.
 ///
 /// The i18n plugin only probes paths relative to the executable and the working
@@ -76,6 +120,27 @@ pub fn run() {
         // arranca otro plugin es de los más probables y de los que menos rastro
         // dejan — sin esto sólo queda un volcado de núcleo sin símbolos.
         .plugin(tauri_plugin_vsk_journal::init())
+        // Una sola ventana. Reabrir la galería con la app ya corriendo —el
+        // doble clic en el lanzador, o «abrir con» desde el gestor de
+        // archivos— trae al frente la ventana que ya está en vez de levantar un
+        // segundo backend de Rust con otro WebKit de ~150 MB al lado. Va
+        // después del diario aunque el plugin sugiera registrarlo primero: lo
+        // que se gana adelantándolo —que el segundo proceso salga unos
+        // milisegundos antes— no compensa perder el rastro de un pánico ahí.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // La segunda invocación sólo trae la ventana al frente y sale. No
+            // rutea la imagen del argumento: la galería todavía no tiene un
+            // visor de «abrir con» una ruta suelta (el Lightbox trabaja sobre
+            // ítems del índice), así que ese visor queda para un cambio aparte
+            // dentro de la iniciativa Vasak-OS/.github#60.
+            let Some(window) = app.get_webview_window("main") else {
+                return;
+            };
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            tauri::async_runtime::spawn(bring_to_front());
+        }))
         .plugin(tauri_plugin_vsk_contextual_menu::init())
         .invoke_handler(tauri::generate_handler![
             crate::indexer::commands::scan_media,
@@ -118,7 +183,8 @@ pub mod indexer;
 
 #[cfg(test)]
 mod tests {
-    use super::language_from_locales;
+    use super::{language_from_locales, present_app_message, APP_ID};
+    use zbus::message::Flags;
 
     #[test]
     fn la_primera_variable_con_contenido_manda() {
@@ -160,5 +226,30 @@ mod tests {
         for locale in ["en", "en_US", "en_US.UTF-8", "en@piglatin"] {
             assert_eq!(language_from_locales(&[Some(locale)]), "en", "{locale}");
         }
+    }
+
+    #[test]
+    fn el_pedido_al_frente_va_al_escritorio_sin_respuesta_ni_arranque() {
+        let message = present_app_message().expect("el pedido se arma");
+        let header = message.header();
+        assert_eq!(
+            header.destination().map(|d| d.as_str()),
+            Some("org.vasak.os.Desktop")
+        );
+        assert_eq!(
+            header.interface().map(|i| i.as_str()),
+            Some("org.vasak.os.Desktop")
+        );
+        assert_eq!(header.member().map(|m| m.as_str()), Some("PresentApp"));
+        assert_eq!(
+            header.path().map(|p| p.as_str()),
+            Some("/org/vasak/os/Desktop")
+        );
+        let flags = header.primary().flags();
+        assert!(flags.contains(Flags::NoReplyExpected));
+        assert!(flags.contains(Flags::NoAutoStart));
+        let (id,): (String,) = message.body().deserialize().expect("cuerpo (s)");
+        assert_eq!(id, APP_ID);
+        assert_eq!(id, "vasak-gallery");
     }
 }
