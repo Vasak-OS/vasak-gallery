@@ -19,6 +19,7 @@
 //! sí se prueba: los resolvedores [`ruta_desde_argumento`], [`primera_imagen`] y
 //! [`es_imagen`] son funciones puras, sin ventana ni bus.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -55,11 +56,11 @@ pub fn es_imagen(ruta: &Path) -> bool {
 /// Decodifica las secuencias `%XX` de una URI, byte a byte.
 ///
 /// Una secuencia mal formada (`%` sin dos dígitos hexadecimales detrás) se deja
-/// tal cual: vale más una ruta con un `%` literal que perder el carácter. Los
-/// bytes decodificados se reensamblan como UTF-8 con reemplazo, porque un nombre
-/// de archivo es una ruta, no texto garantizado.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+/// tal cual: vale más una ruta con un `%` literal que perder el carácter. Se
+/// trabaja en bytes de punta a punta —no en `&str`— porque un nombre de archivo
+/// en Linux es una secuencia de bytes, no texto UTF-8 garantizado: convertirlo
+/// antes de tiempo paniquearía o lo rompería.
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -73,7 +74,7 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// El valor de un dígito hexadecimal (`0`–`9`, `a`–`f`, `A`–`F`), o `None`.
@@ -94,20 +95,45 @@ fn hex_val(b: u8) -> Option<u8> {
 /// `%20` tipeado a mano en una ruta es parte del nombre, no un espacio. Una ruta
 /// relativa se resuelve contra el directorio del proceso que la pasó (`cwd`), no
 /// contra el de la galería viva, que puede ser otro; una absoluta queda igual.
-pub fn ruta_desde_argumento(arg: &str, cwd: &Path) -> PathBuf {
-    let crudo = if let Some(resto) = arg.strip_prefix("file://localhost") {
-        percent_decode(resto)
-    } else if let Some(resto) = arg.strip_prefix("file://") {
-        percent_decode(resto)
-    } else {
-        arg.to_string()
-    };
-    let ruta = PathBuf::from(crudo);
+///
+/// Toma un `OsStr`, no un `&str`, para no paniquear con un nombre de archivo que
+/// no es UTF-8 válido (perfectamente legal en Linux): esos bytes se preservan.
+pub fn ruta_desde_argumento(arg: &OsStr, cwd: &Path) -> PathBuf {
+    let ruta = normalizar_argumento(arg);
     if ruta.is_absolute() {
         ruta
     } else {
         cwd.join(ruta)
     }
+}
+
+/// Saca el prefijo `file://` (y `file://localhost`) y, si lo había, decodifica el
+/// `%` —todo en bytes—. Una ruta pelada queda intacta. En Linux un `OsStr` es
+/// una secuencia de bytes, así que un nombre no-UTF-8 pasa sin romperse.
+#[cfg(unix)]
+fn normalizar_argumento(arg: &OsStr) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = arg.as_bytes();
+    for prefijo in [b"file://localhost".as_slice(), b"file://".as_slice()] {
+        if let Some(resto) = bytes.strip_prefix(prefijo) {
+            return PathBuf::from(OsString::from_vec(percent_decode(resto)));
+        }
+    }
+    PathBuf::from(arg.to_os_string())
+}
+
+/// Variante portable fuera de Unix. El taller es Linux; esto sólo mantiene la
+/// compilación, y ahí los nombres no-UTF-8 no existen.
+#[cfg(not(unix))]
+fn normalizar_argumento(arg: &OsStr) -> PathBuf {
+    let texto = arg.to_string_lossy();
+    for prefijo in ["file://localhost", "file://"] {
+        if let Some(resto) = texto.strip_prefix(prefijo) {
+            let bytes = percent_decode(resto.as_bytes());
+            return PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    PathBuf::from(texto.into_owned())
 }
 
 /// La primera imagen mostrable entre los argumentos: la primera ruta que resuelve
@@ -118,7 +144,7 @@ pub fn ruta_desde_argumento(arg: &str, cwd: &Path) -> PathBuf {
 /// lista de argumentos de verdad.
 pub fn primera_imagen<I>(args: I, cwd: &Path) -> Option<PathBuf>
 where
-    I: IntoIterator<Item = String>,
+    I: IntoIterator<Item = OsString>,
 {
     args.into_iter()
         .map(|arg| ruta_desde_argumento(&arg, cwd))
@@ -131,7 +157,9 @@ where
 /// directorio actual del proceso.
 pub fn imagen_de_arranque() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    primera_imagen(std::env::args().skip(1), &cwd)
+    // `args_os`, no `args`: `std::env::args` paniquea si un argumento no es UTF-8
+    // válido, y un nombre de archivo en Linux puede no serlo.
+    primera_imagen(std::env::args_os().skip(1), &cwd)
 }
 
 /// La imagen que todavía falta mostrar.
@@ -161,11 +189,27 @@ pub fn tomar_imagen_pendiente(estado: tauri::State<'_, ImagenPendiente>) -> Opti
 ///
 /// Siempre se trae la ventana al frente (lo que ya hacía #108). Además, si la
 /// segunda invocación trae una imagen, se la muestra en la ventana viva: se
-/// emite [`OPEN_IMAGE_EVENT`] —el webview ya está montado y escuchando— y se
-/// guarda como pendiente, por si el evento se adelantara a que el oyente esté
-/// listo. `argv` y `cwd` son los del **segundo** proceso, no los de la galería
-/// viva: las rutas relativas se resuelven contra ese `cwd`.
+/// emite [`OPEN_IMAGE_EVENT`] —el webview ya está montado y escuchando—. `argv` y
+/// `cwd` son los del **segundo** proceso, no los de la galería viva: las rutas
+/// relativas se resuelven contra ese `cwd`.
+///
+/// La imagen se resuelve y se guarda como pendiente **antes** de exigir la
+/// ventana `main`: este callback puede dispararse antes de que esa ventana
+/// exista, y salir sin guardar perdería la imagen. Guardada, el visor la toma al
+/// montar aunque la ventana todavía no estuviera.
 pub fn al_reabrir<R: tauri::Runtime>(app: &tauri::AppHandle<R>, argv: Vec<String>, cwd: String) {
+    let ruta = primera_imagen(
+        argv.into_iter().skip(1).map(OsString::from),
+        &PathBuf::from(cwd),
+    )
+    .map(|ruta| ruta.to_string_lossy().into_owned());
+
+    if let Some(ref ruta) = ruta {
+        if let Ok(mut pendiente) = app.state::<ImagenPendiente>().0.lock() {
+            *pendiente = Some(ruta.clone());
+        }
+    }
+
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -174,11 +218,7 @@ pub fn al_reabrir<R: tauri::Runtime>(app: &tauri::AppHandle<R>, argv: Vec<String
     let _ = window.set_focus();
     tauri::async_runtime::spawn(bring_to_front());
 
-    if let Some(ruta) = primera_imagen(argv.into_iter().skip(1), &PathBuf::from(cwd)) {
-        let ruta = ruta.to_string_lossy().into_owned();
-        if let Ok(mut pendiente) = app.state::<ImagenPendiente>().0.lock() {
-            *pendiente = Some(ruta.clone());
-        }
+    if let Some(ruta) = ruta {
         let _ = window.emit(OPEN_IMAGE_EVENT, ruta);
     }
 }
@@ -225,6 +265,7 @@ fn present_app_message() -> zbus::Result<zbus::message::Message> {
 #[cfg(test)]
 mod tests {
     use super::{es_imagen, present_app_message, primera_imagen, ruta_desde_argumento, APP_ID};
+    use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
     use zbus::message::Flags;
 
@@ -256,8 +297,8 @@ mod tests {
         }
     }
 
-    fn texto(ruta: &Path) -> String {
-        ruta.to_string_lossy().into_owned()
+    fn texto(ruta: &Path) -> OsString {
+        ruta.as_os_str().to_os_string()
     }
 
     #[test]
@@ -289,7 +330,7 @@ mod tests {
     fn una_uri_file_triple_barra_pierde_el_prefijo() {
         let cwd = Path::new("/cwd");
         assert_eq!(
-            ruta_desde_argumento("file:///home/u/a.png", cwd),
+            ruta_desde_argumento(OsStr::new("file:///home/u/a.png"), cwd),
             PathBuf::from("/home/u/a.png")
         );
     }
@@ -298,7 +339,7 @@ mod tests {
     fn una_uri_file_localhost_pierde_el_prefijo() {
         let cwd = Path::new("/cwd");
         assert_eq!(
-            ruta_desde_argumento("file://localhost/home/u/a.png", cwd),
+            ruta_desde_argumento(OsStr::new("file://localhost/home/u/a.png"), cwd),
             PathBuf::from("/home/u/a.png")
         );
     }
@@ -307,11 +348,11 @@ mod tests {
     fn una_uri_file_se_decodifica_por_ciento() {
         let cwd = Path::new("/cwd");
         assert_eq!(
-            ruta_desde_argumento("file:///home/u/a%20b.png", cwd),
+            ruta_desde_argumento(OsStr::new("file:///home/u/a%20b.png"), cwd),
             PathBuf::from("/home/u/a b.png")
         );
         assert_eq!(
-            ruta_desde_argumento("file://localhost/home/u/a%20b.png", cwd),
+            ruta_desde_argumento(OsStr::new("file://localhost/home/u/a%20b.png"), cwd),
             PathBuf::from("/home/u/a b.png")
         );
     }
@@ -320,7 +361,7 @@ mod tests {
     fn una_ruta_pelada_no_se_decodifica() {
         let cwd = Path::new("/cwd");
         assert_eq!(
-            ruta_desde_argumento("/home/u/a%20b.png", cwd),
+            ruta_desde_argumento(OsStr::new("/home/u/a%20b.png"), cwd),
             PathBuf::from("/home/u/a%20b.png")
         );
     }
@@ -328,7 +369,7 @@ mod tests {
     #[test]
     fn una_ruta_relativa_se_resuelve_contra_el_cwd() {
         assert_eq!(
-            ruta_desde_argumento("fotos/a.png", Path::new("/cwd")),
+            ruta_desde_argumento(OsStr::new("fotos/a.png"), Path::new("/cwd")),
             PathBuf::from("/cwd/fotos/a.png")
         );
     }
@@ -336,7 +377,7 @@ mod tests {
     #[test]
     fn una_ruta_absoluta_no_se_toca_con_el_cwd() {
         assert_eq!(
-            ruta_desde_argumento("/home/u/a.png", Path::new("/cwd")),
+            ruta_desde_argumento(OsStr::new("/home/u/a.png"), Path::new("/cwd")),
             PathBuf::from("/home/u/a.png")
         );
     }
@@ -392,7 +433,7 @@ mod tests {
         let dir = Carpeta::nueva("relativa");
         let foto = dir.archivo("rel.gif");
         assert_eq!(
-            primera_imagen(vec!["rel.gif".to_string()], &dir.0),
+            primera_imagen(vec![OsString::from("rel.gif")], &dir.0),
             Some(foto)
         );
     }
@@ -401,17 +442,17 @@ mod tests {
     fn una_uri_file_con_espacios_llega_a_la_imagen_real() {
         let dir = Carpeta::nueva("uri");
         let foto = dir.archivo("con espacio.png");
-        let uri = format!(
-            "file://{}",
-            texto(&dir.0).to_string() + "/con%20espacio.png"
-        );
+        let uri = OsString::from(format!(
+            "file://{}/con%20espacio.png",
+            dir.0.to_string_lossy()
+        ));
         assert_eq!(primera_imagen(vec![uri], Path::new("/otro")), Some(foto));
     }
 
     #[test]
     fn sin_argumentos_no_hay_imagen() {
         assert_eq!(
-            primera_imagen(Vec::<String>::new(), Path::new("/cwd")),
+            primera_imagen(Vec::<OsString>::new(), Path::new("/cwd")),
             None
         );
     }
@@ -439,5 +480,63 @@ mod tests {
         let (id,): (String,) = message.body().deserialize().expect("cuerpo (s)");
         assert_eq!(id, APP_ID);
         assert_eq!(id, "vasak-gallery");
+    }
+
+    #[cfg(unix)]
+    mod no_utf8 {
+        use super::*;
+        use std::os::unix::ffi::OsStrExt;
+
+        #[test]
+        fn un_argumento_con_bytes_no_utf8_no_paniquea_y_se_resuelve() {
+            let arg = OsStr::from_bytes(b"/tmp/\xFF.png");
+            assert_eq!(
+                ruta_desde_argumento(arg, Path::new("/cwd")),
+                PathBuf::from(arg)
+            );
+            let rel = OsStr::from_bytes(b"\xFE\xFF.png");
+            assert_eq!(
+                ruta_desde_argumento(rel, Path::new("/cwd"))
+                    .as_os_str()
+                    .as_bytes(),
+                b"/cwd/\xFE\xFF.png"
+            );
+        }
+
+        #[test]
+        fn una_imagen_con_nombre_no_utf8_se_encuentra() {
+            let dir = Carpeta::nueva("no-utf8");
+            let ruta = dir.0.join(OsStr::from_bytes(b"foto-\xFF.png"));
+            std::fs::write(&ruta, b"x").expect("se crea el archivo");
+            // Ruta pelada y relativa al cwd.
+            assert_eq!(
+                primera_imagen(vec![ruta.as_os_str().to_os_string()], Path::new("/otro")),
+                Some(ruta.clone())
+            );
+            assert_eq!(
+                primera_imagen(
+                    vec![OsStr::from_bytes(b"foto-\xFF.png").to_os_string()],
+                    &dir.0
+                ),
+                Some(ruta)
+            );
+        }
+
+        #[test]
+        fn una_uri_file_con_bytes_no_utf8_decodificados_por_ciento_se_encuentra() {
+            let dir = Carpeta::nueva("uri-no-utf8");
+            let ruta = dir.0.join(OsStr::from_bytes(b"x\xFFy.png"));
+            std::fs::write(&ruta, b"x").expect("se crea el archivo");
+            let mut uri = b"file://".to_vec();
+            uri.extend_from_slice(dir.0.as_os_str().as_bytes());
+            uri.extend_from_slice(b"/x%FFy.png");
+            assert_eq!(
+                primera_imagen(
+                    vec![OsStr::from_bytes(&uri).to_os_string()],
+                    Path::new("/otro")
+                ),
+                Some(ruta)
+            );
+        }
     }
 }

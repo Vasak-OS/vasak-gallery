@@ -140,6 +140,11 @@ export async function open(ruta: string) {
 	abiertos.push(ruta);
 }
 
+/** `openPath` del plugin opener: como `open`, anota la ruta y no abre nada. */
+export async function openPath(ruta: string) {
+	abiertos.push(ruta);
+}
+
 export async function writeConfig(_clave: string, _valor: unknown) {}
 
 /** Cada menú contextual que se pidió abrir: las entradas que se ofrecieron. */

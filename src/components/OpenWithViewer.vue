@@ -14,10 +14,10 @@
  */
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { open as shellOpen } from '@tauri-apps/plugin-shell';
+import { openPath } from '@tauri-apps/plugin-opener';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { ActionButton, Dialog, DialogContent, EmptyState } from '@vasakgroup/vue-libvasak';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 
 const { t } = useI18n();
 
@@ -35,10 +35,15 @@ const fileName = computed(() => {
 });
 const dialogLabel = computed(() => t('components.openWith.label').replace('{0}', fileName.value));
 
-// Una imagen nueva borra el error de la anterior.
-watch(ruta, () => {
+/**
+ * Muestra una imagen por su ruta y limpia el error de carga en CADA apertura.
+ * No se usa un `watch` sobre `ruta`: reabrir la misma ruta —la misma imagen, o
+ * una que se arregló en disco— no lo dispararía y el error viejo quedaría pegado.
+ */
+function abrir(p: string) {
 	loadFailed.value = false;
-});
+	ruta.value = p;
+}
 
 function close() {
 	ruta.value = null;
@@ -47,27 +52,31 @@ function close() {
 async function openWithSystem() {
 	if (!ruta.value) return;
 	try {
-		await shellOpen(ruta.value);
+		await openPath(ruta.value);
 	} catch (err) {
 		console.error('Failed to open with system app:', err);
 	}
 }
 
 onMounted(async () => {
-	try {
-		const inicial = await invoke<string | null>('tomar_imagen_pendiente');
-		if (inicial) ruta.value = inicial;
-	} catch {
-		// Sin imagen pendiente: queda la galería normal.
-	}
+	// El oyente se registra ANTES de drenar la imagen pendiente: si un evento
+	// `abrir-imagen` llegara entre el drenaje y el `listen`, se perdería.
 	try {
 		const un = await listen<string>('abrir-imagen', (e) => {
-			ruta.value = e.payload;
+			abrir(e.payload);
 		});
 		if (disposed) un();
 		else unlisten = un;
 	} catch {
 		// Sin canal de eventos no hay "abrir con" en vivo.
+	}
+	// Recién después se toma la imagen del arranque en frío, y sólo si un evento
+	// no mostró ya una: no se pisa una apertura más nueva con la pendiente vieja.
+	try {
+		const inicial = await invoke<string | null>('tomar_imagen_pendiente');
+		if (inicial && ruta.value === null) abrir(inicial);
+	} catch {
+		// Sin imagen pendiente: queda la galería normal.
 	}
 });
 

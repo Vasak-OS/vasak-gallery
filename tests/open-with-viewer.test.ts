@@ -7,7 +7,14 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import OpenWithViewer from '@/components/OpenWithViewer.vue';
-import { abiertos, argumentosDe, emit, olvidarTodo, responderInvoke } from './dobles';
+import {
+	abiertos,
+	argumentosDe,
+	diferirInvoke,
+	emit,
+	olvidarTodo,
+	responderInvoke,
+} from './dobles';
 
 const mounted = new Set<VueWrapper>();
 
@@ -100,5 +107,32 @@ describe('visor abrir con', () => {
 		await emit('abrir-imagen', '/home/u/buena.png');
 		await flushPromises();
 		expect(imagen()?.getAttribute('src')).toContain(encodeURIComponent('/home/u/buena.png'));
+	});
+
+	test('una imagen que llega por evento mientras se pide la pendiente no la pisa la pendiente', async () => {
+		const pendiente = diferirInvoke('tomar_imagen_pendiente');
+		const wrapper = mount(OpenWithViewer, { attachTo: document.body });
+		mounted.add(wrapper);
+		await flushPromises();
+		// El evento llega con la pendiente todavía sin responder...
+		await emit('abrir-imagen', '/home/u/evento.png');
+		await flushPromises();
+		// ...y recién después responde la pendiente, que es más vieja.
+		pendiente.resolver(0, '/home/u/vieja.png');
+		await flushPromises();
+		expect(imagen()?.getAttribute('src')).toContain(encodeURIComponent('/home/u/evento.png'));
+		expect(imagen()?.getAttribute('src')).not.toContain(encodeURIComponent('/home/u/vieja.png'));
+	});
+
+	test('reabrir la misma ruta después de un error vuelve a mostrar la imagen', async () => {
+		responderInvoke('tomar_imagen_pendiente', '/home/u/misma.png');
+		await montar();
+		imagen()?.dispatchEvent(new Event('error'));
+		await flushPromises();
+		expect(imagen()).toBeNull();
+		await emit('abrir-imagen', '/home/u/misma.png');
+		await flushPromises();
+		expect(imagen()?.getAttribute('src')).toContain(encodeURIComponent('/home/u/misma.png'));
+		expect(document.body.textContent).not.toContain('components.openWith.loadError');
 	});
 });
