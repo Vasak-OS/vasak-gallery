@@ -105,10 +105,13 @@ figcaption{display:flex;flex-direction:column;line-height:1.3}\
 /// devuelve tal cual (recortada), para no inventar nada.
 pub fn short_date(created_at: &str) -> String {
     let trimmed = created_at.trim();
-    if trimmed.len() >= 10 {
-        let head = &trimmed[..10];
-        let looks_like_date = head.as_bytes()[4] == b'-' && head.as_bytes()[7] == b'-';
-        if looks_like_date {
+    // `get(..10)` en vez de `&trimmed[..10]`: el segundo corta por byte y entra
+    // en pánico si el byte 10 cae dentro de un carácter multibyte (un
+    // `created_at` no ASCII), y un pánico acá rompería toda la exportación. Con
+    // los primeros 10 bytes ya aislados, indexar `as_bytes()` en 4 y 7 es seguro.
+    if let Some(head) = trimmed.get(..10) {
+        let bytes = head.as_bytes();
+        if bytes[4] == b'-' && bytes[7] == b'-' {
             return head.to_string();
         }
     }
