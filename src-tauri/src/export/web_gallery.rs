@@ -161,7 +161,7 @@ pub fn write(
         // `safe_file_name` ya deja la extensión si venía; si no, se agrega una.
         let original_name = if Path::new(&original_name)
             .extension()
-            .and_then(|e| e.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .map(|e| e.eq_ignore_ascii_case(&original_ext))
             .unwrap_or(false)
         {

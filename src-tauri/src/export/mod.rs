@@ -93,7 +93,7 @@ impl Resolved {
     pub fn file_name(&self) -> &str {
         Path::new(&self.item.original_path)
             .file_name()
-            .and_then(|n| n.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .unwrap_or(&self.item.original_path)
     }
 
@@ -230,8 +230,8 @@ pub fn safe_file_name(name: &str) -> String {
 pub fn extension_or_default(path: &str) -> String {
     Path::new(path)
         .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_lowercase)
         .filter(|e| !e.is_empty())
         .unwrap_or_else(|| "jpg".to_string())
 }
