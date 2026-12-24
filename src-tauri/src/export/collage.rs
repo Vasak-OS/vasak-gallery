@@ -169,7 +169,10 @@ pub fn write(
     for entry in resolved {
         let img = image::open(&entry.thumbnail)
             .map_err(|e| format!("No se pudo abrir la miniatura: {e}"))?;
-        images.push(img);
+        // La edición no destructiva se aplica a la miniatura: el recorte es en
+        // fracciones y el resto no depende de la resolución, así que el collage
+        // muestra la foto editada igual que el visor.
+        images.push(entry.apply_edits(img));
     }
 
     let params = CollageParams::for_count(images.len(), columns);

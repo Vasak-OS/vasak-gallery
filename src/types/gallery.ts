@@ -37,6 +37,38 @@ export interface MediaItem {
 	date_precision?: DatePrecision | null;
 }
 
+/**
+ * Un recorte, en fracciones (0..1) del lienzo ya rotado: `left`/`top` son la
+ * esquina superior izquierda y `right`/`bottom` la inferior derecha, con
+ * `left < right` y `top < bottom`. Es el mismo contrato que el backend
+ * (`CropRect` en `edits.rs`).
+ */
+export interface CropRect {
+	left: number;
+	top: number;
+	right: number;
+	bottom: number;
+}
+
+/**
+ * Los parámetros de edición no destructiva de una foto, tal como viajan entre el
+ * front y el backend (comandos `get_edits`/`set_edits`). Todos los valores neutros
+ * equivalen a «sin editar»: se muestra y se exporta el original tal cual.
+ *
+ * `rotation` es un múltiplo de 90° en sentido horario; `straighten` el ángulo fino
+ * de enderezado en grados; `crop` el recorte (o `null`); `brightness`, `contrast`
+ * y `saturation` son factores con `1` neutro, con la semántica de los filtros CSS
+ * homónimos (así la vista previa del editor y el render coinciden).
+ */
+export interface EditSettings {
+	rotation: number;
+	straighten: number;
+	crop: CropRect | null;
+	brightness: number;
+	contrast: number;
+	saturation: number;
+}
+
 export interface MediaItemWithLoading extends MediaItem {
 	isLoaded?: boolean;
 	isError?: boolean;

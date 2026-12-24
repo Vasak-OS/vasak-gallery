@@ -19,7 +19,7 @@
  * El comentario va acá y no arriba de la raíz de la plantilla: un comentario
  * ahí la convierte en un fragmento y se pierde la raíz.
  */
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
@@ -38,6 +38,7 @@ import {
 	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import ImageEditor from '@/components/ImageEditor.vue';
 import LocationMiniMap from '@/components/LocationMiniMap.vue';
 import {
 	type CaptureDateFields,
@@ -50,6 +51,7 @@ import {
 import { type CullMark, cullingActionForKey, useCulling } from '@/composables/useCulling';
 import { useEmbeddedMap } from '@/composables/useEmbeddedMap';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
+import { isIdentity } from '@/composables/useImageEditor';
 import {
 	addTag,
 	MAX_RATING,
@@ -73,7 +75,7 @@ import {
 	type PhotoMetadata,
 } from '@/tools/exif-format';
 import { fullViewPath } from '@/tools/image-formats';
-import type { DatePrecision, LightboxProps, MediaItem } from '@/types/gallery';
+import type { DatePrecision, EditSettings, LightboxProps, MediaItem } from '@/types/gallery';
 
 // ─── Props & Emits ────────────────────────────────────────────────────────────
 
@@ -888,8 +890,79 @@ const dialogLabel = computed(() => t('components.lightbox.label').replace('{0}',
  * la miniatura ya decodificada por el backend en vez del original crudo, que se
  * vería roto; el resto usa el original. Lo decide {@link fullViewPath}.
  */
-const mediaSrc = computed(() =>
+// ─── Edición no destructiva ─────────────────────────────────────────────────────
+
+/** El editor está abierto sobre esta foto. */
+const isEditing = ref(false);
+/**
+ * La vista previa de la foto **con las ediciones aplicadas**, renderizada por el
+ * backend (data URI). `null` cuando la foto no tiene ediciones: se muestra el
+ * original directo. Así el visor refleja el recorte, la rotación y los ajustes sin
+ * tocar el archivo.
+ */
+const editedPreview = ref<string | null>(null);
+
+/**
+ * La fuente de la imagen o el video a tamaño completo.
+ *
+ * Si la foto tiene ediciones, se muestra la vista previa renderizada; si no, el
+ * original. Para las imágenes cuyo formato WebKitGTK no decodifica
+ * (HEIC/AVIF/RAW) cae a la miniatura ya decodificada por el backend en vez del
+ * original crudo, que se vería roto; lo decide {@link fullViewPath}.
+ */
+const mediaSrc = computed(() => {
+	if (editedPreview.value) return editedPreview.value;
+	return props.currentItem ? convertFileSrc(fullViewPath(props.currentItem)) : '';
+});
+
+/** La fuente del original sin editar, para el lienzo del editor. */
+const editorSrc = computed(() =>
 	props.currentItem ? convertFileSrc(fullViewPath(props.currentItem)) : ''
+);
+
+/**
+ * Recalcula la vista previa editada de la foto actual: si tiene ediciones, pide al
+ * backend que la renderice; si no, muestra el original. Descarta el resultado si
+ * mientras tanto se cambió de foto (evita que la preview de una foto pise a otra).
+ */
+async function refreshEditedPreview(): Promise<void> {
+	editedPreview.value = null;
+	const item = props.currentItem;
+	if (!item) return;
+	if (item.media_type !== 'image') return;
+	const path = item.original_path;
+	try {
+		const edits = await invoke<EditSettings>('get_edits', { path });
+		if (isIdentity(edits)) return;
+		const dataUrl = await invoke<string>('render_edited_preview', { path, maxEdge: 2560 });
+		if (props.currentItem?.original_path === path) editedPreview.value = dataUrl;
+	} catch {
+		// Si falla el render, se muestra el original: la edición no bloquea el visor.
+	}
+}
+
+function openEditor() {
+	isEditing.value = true;
+}
+
+function closeEditor() {
+	isEditing.value = false;
+}
+
+/** Tras guardar en el editor: cerrar y refrescar lo que muestra el visor. */
+function onEditorSaved() {
+	isEditing.value = false;
+	refreshEditedPreview();
+}
+
+// Al cambiar de foto: cerrar el editor y recalcular su vista previa editada.
+watch(
+	() => props.currentItem?.id,
+	() => {
+		isEditing.value = false;
+		refreshEditedPreview();
+	},
+	{ immediate: true }
 );
 </script>
 
@@ -924,10 +997,23 @@ const mediaSrc = computed(() =>
           @click="emit('close')"
         />
 
+        <!-- ── Editor no destructivo ──
+             Capa encima del visor; al guardar refresca la vista previa editada. -->
+        <ImageEditor
+          v-if="isEditing && currentItem.media_type === 'image'"
+          :path="currentItem.original_path"
+          :image-src="editorSrc"
+          @close="closeEditor"
+          @saved="onEditorSaved"
+        />
+
         <!-- ── Contador y nombre del archivo ──
              Iban los dos en `left-4 top-4`, uno encima del otro: con una foto
              abierta el nombre tapaba el contador entero. Ahora van en fila. -->
-        <div class="absolute left-4 right-16 top-4 z-10 flex min-w-0 items-center gap-2">
+        <div
+          class="absolute left-4 top-4 z-10 flex min-w-0 items-center gap-2"
+          :class="currentItem.media_type === 'image' ? 'right-28' : 'right-16'"
+        >
           <span v-if="items.length > 1" class="flex shrink-0" data-counter>
             <Badge variant="overlay" size="md" class="tabular-nums shadow-surface-s">
               {{ currentIndex + 1 }} / {{ items.length }}
@@ -969,6 +1055,21 @@ const mediaSrc = computed(() =>
           label=""
           :icon-alt="t('components.lightbox.next')"
           @click="navigateNext"
+        />
+
+        <!-- ── Editar (sólo imágenes) ──
+             Abre el editor no destructivo encima del visor. Va al final de la
+             superposición, después de navegar, para que el orden del DOM deje a
+             cerrar, anterior y siguiente primero. -->
+        <ActionButton
+          v-if="currentItem.media_type === 'image'"
+          class="absolute right-16 top-4 z-10"
+          variant="overlay"
+          custom-class="shadow-surface-s"
+          icon="tool-crop"
+          label=""
+          :icon-alt="t('components.editor.title')"
+          @click="openEditor"
         />
 
         <!-- ════════════════════════════════════════════════════════════════════

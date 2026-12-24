@@ -134,7 +134,7 @@ fn ext_lower(path: &Path) -> Option<String> {
 /// celular (HEIF/HEIC/AVIF) y de cámara (RAW) terminan en la misma tubería que
 /// un JPEG. Los formatos que `image` abre nativo (jpg, png, gif, webp, bmp,
 /// tiff) siguen por `image::open`.
-fn decode_image(path: &Path) -> Result<DynamicImage, String> {
+pub(crate) fn decode_image(path: &Path) -> Result<DynamicImage, String> {
     match ext_lower(path).as_deref() {
         Some(ext) if HEIF_EXTENSIONS.contains(&ext) => decode_heif(path),
         Some(ext) if RAW_EXTENSIONS.contains(&ext) => decode_raw_preview(path),

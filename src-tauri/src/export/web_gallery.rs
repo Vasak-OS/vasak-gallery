@@ -156,7 +156,15 @@ pub fn write(
         // igual, y mantiene el orden de la selección.
         let stem = format!("{:04}", index + 1);
         let thumb_name = format!("{stem}.jpg");
-        let original_ext = extension_or_default(&entry.item.original_path);
+        // Una foto editada se re-encodea a JPEG (formato que escribe cualquier
+        // origen, HEIF/RAW incluidos); una sin editar conserva su extensión y se
+        // copia tal cual. Los videos no se editan.
+        let edit = entry.has_edits() && !entry.is_video();
+        let original_ext = if edit {
+            "jpg".to_string()
+        } else {
+            extension_or_default(&entry.item.original_path)
+        };
         let original_name = format!("{stem}-{}", safe_file_name(entry.file_name()));
         // `safe_file_name` ya deja la extensión si venía; si no, se agrega una.
         let original_name = if Path::new(&original_name)
@@ -170,13 +178,32 @@ pub fn write(
             format!("{original_name}.{original_ext}")
         };
 
-        std::fs::copy(&entry.thumbnail, thumbs_dir.join(&thumb_name))
-            .map_err(|e| format!("No se pudo copiar la miniatura: {e}"))?;
-        std::fs::copy(
-            &entry.item.original_path,
-            originals_dir.join(&original_name),
-        )
-        .map_err(|e| format!("No se pudo copiar el original: {e}"))?;
+        if edit {
+            // La miniatura (siempre JPEG) y el original se decodifican, se les
+            // aplican las ediciones y se guardan editados. El archivo de origen
+            // nunca se toca: la edición es no destructiva.
+            let thumb = image::open(&entry.thumbnail)
+                .map_err(|e| format!("No se pudo abrir la miniatura: {e}"))?;
+            entry
+                .apply_edits(thumb)
+                .save(thumbs_dir.join(&thumb_name))
+                .map_err(|e| format!("No se pudo guardar la miniatura editada: {e}"))?;
+
+            let original =
+                crate::indexer::thumbnail::decode_image(Path::new(&entry.item.original_path))?;
+            entry
+                .apply_edits(original)
+                .save(originals_dir.join(&original_name))
+                .map_err(|e| format!("No se pudo guardar el original editado: {e}"))?;
+        } else {
+            std::fs::copy(&entry.thumbnail, thumbs_dir.join(&thumb_name))
+                .map_err(|e| format!("No se pudo copiar la miniatura: {e}"))?;
+            std::fs::copy(
+                &entry.item.original_path,
+                originals_dir.join(&original_name),
+            )
+            .map_err(|e| format!("No se pudo copiar el original: {e}"))?;
+        }
 
         entries.push(WebEntry {
             thumb_src: format!("thumbs/{thumb_name}"),
