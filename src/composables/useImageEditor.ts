@@ -339,6 +339,14 @@ export function useImageEditor() {
 	/** Lo último que quedó guardado, para saber si hay cambios sin guardar. */
 	const saved = ref<EditSettings>({ ...DEFAULT_EDITS });
 	const isSaving = ref(false);
+	/** `true` mientras se cargan los parámetros guardados (antes, no hay con qué editar). */
+	const isLoading = ref(false);
+	/**
+	 * Un sello que crece en cada `load`. La carga es asíncrona; si se pide otra
+	 * (o se cambia de foto) antes de que vuelva la primera, la primera ya no
+	 * corresponde y no se aplica: así un resultado viejo no pisa una sesión nueva.
+	 */
+	let loadToken = 0;
 
 	const current = computed(() => history.value.present);
 	const hasEdits = computed(() => !isIdentity(current.value));
@@ -348,9 +356,16 @@ export function useImageEditor() {
 	);
 	const undoable = computed(() => canUndo(history.value));
 	const redoable = computed(() => canRedo(history.value));
+	/**
+	 * El editor está ocupado (cargando o guardando): no se aceptan cambios. Evita
+	 * que una edición hecha durante la carga la pise el resultado que llega después,
+	 * y que un cambio durante el guardado se descarte al volver lo guardado.
+	 */
+	const busy = computed(() => isLoading.value || isSaving.value);
 
-	/** Aplica un cambio como paso nuevo del historial. */
+	/** Aplica un cambio como paso nuevo del historial. Se ignora si está ocupado. */
 	function commit(next: EditSettings) {
+		if (busy.value) return;
 		history.value = historyPush(history.value, next);
 	}
 
@@ -361,20 +376,32 @@ export function useImageEditor() {
 
 	/** Lee los parámetros guardados de una imagen y reinicia el historial con ellos. */
 	async function load(path: string): Promise<void> {
+		const token = ++loadToken;
+		isLoading.value = true;
 		try {
 			const edits = await invoke<EditSettings>('get_edits', { path });
+			// Una carga más nueva ya empezó: este resultado quedó viejo, no se aplica.
+			if (token !== loadToken) return;
 			const normalized = normalizeEdits(edits);
 			history.value = historyInit(normalized);
 			saved.value = normalized;
 		} catch (error) {
+			if (token !== loadToken) return;
 			history.value = historyInit({ ...DEFAULT_EDITS });
 			saved.value = { ...DEFAULT_EDITS };
 			notify(t('notifications.editsLoadError').replace('{0}', String(error)), 'error');
+		} finally {
+			// Sólo la carga vigente baja la bandera: una vieja que vuelve tarde no
+			// destraba una nueva que sigue en curso.
+			if (token === loadToken) isLoading.value = false;
 		}
 	}
 
 	/** Persiste los parámetros actuales. Devuelve `true` si se guardó. */
 	async function save(path: string): Promise<boolean> {
+		// No se guarda sin haber cargado (los parámetros serían los neutros, no los
+		// de la foto) ni durante otro guardado.
+		if (busy.value) return false;
 		isSaving.value = true;
 		try {
 			const stored = await invoke<EditSettings>('set_edits', {
@@ -425,9 +452,11 @@ export function useImageEditor() {
 		commit({ ...DEFAULT_EDITS });
 	}
 	function undo() {
+		if (busy.value) return;
 		history.value = historyUndo(history.value);
 	}
 	function redo() {
+		if (busy.value) return;
 		history.value = historyRedo(history.value);
 	}
 
@@ -436,6 +465,8 @@ export function useImageEditor() {
 		hasEdits,
 		isDirty,
 		isSaving,
+		isLoading,
+		busy,
 		undoable,
 		redoable,
 		load,

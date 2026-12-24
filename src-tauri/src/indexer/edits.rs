@@ -43,11 +43,22 @@ impl CropRect {
     /// (si vinieran cruzados se intercambian) y con un tamaño mínimo para no
     /// producir un recorte de ancho o alto cero.
     fn normalize(self) -> CropRect {
-        let clamp01 = |v: f32| v.clamp(0.0, 1.0);
-        let mut left = clamp01(self.left);
-        let mut right = clamp01(self.right);
-        let mut top = clamp01(self.top);
-        let mut bottom = clamp01(self.bottom);
+        // Un borde no finito (NaN/∞) cae a su valor neutro —0 para los bordes que
+        // abren, 1 para los que cierran—, no al recorte de un píxel que daría
+        // comparar contra NaN (toda comparación con NaN es falsa, así que ni el
+        // orden ni el tamaño mínimo lo tocarían). Así un `cropRight="NaN"` en el
+        // sidecar vuelve al cuadro completo y `is_full` lo descarta.
+        let clamp01 = |v: f32, neutral: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                neutral
+            }
+        };
+        let mut left = clamp01(self.left, 0.0);
+        let mut right = clamp01(self.right, 1.0);
+        let mut top = clamp01(self.top, 0.0);
+        let mut bottom = clamp01(self.bottom, 1.0);
         if left > right {
             std::mem::swap(&mut left, &mut right);
         }
@@ -176,7 +187,7 @@ impl EditSettings {
     /// rotación de 90° → enderezado → recorte → brillo → contraste → saturación.
     pub fn apply(&self, image: &DynamicImage) -> DynamicImage {
         let settings = self.normalize();
-        let mut img: RgbImage = image.to_rgb8();
+        let mut img: RgbImage = rgb8_over_black(image);
 
         img = match settings.rotation {
             90 => image::imageops::rotate90(&img),
@@ -204,6 +215,29 @@ impl EditSettings {
 
         DynamicImage::ImageRgb8(img)
     }
+}
+
+/// Convierte a RGB de 8 bits **aplanando el canal alfa sobre negro**: cada canal
+/// se multiplica por `a/255`, así un píxel transparente queda negro, igual que el
+/// relleno del enderezado. Descartar el alfa sin más (`to_rgb8`) dejaría el color
+/// crudo de un píxel transparente —un rojo con alfa 0 saldría rojo opaco—, que es
+/// lo que se vería en la vista previa y en la exportación aunque el editor lo
+/// oculte. Una imagen sin alfa no paga nada: es la conversión directa.
+fn rgb8_over_black(image: &DynamicImage) -> RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    let rgba = image.to_rgba8();
+    let mut out = RgbImage::new(rgba.width(), rgba.height());
+    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
+        let a = src.0[3] as u32;
+        dst.0 = [
+            (src.0[0] as u32 * a / 255) as u8,
+            (src.0[1] as u32 * a / 255) as u8,
+            (src.0[2] as u32 * a / 255) as u8,
+        ];
+    }
+    out
 }
 
 /// Lleva una rotación cualquiera al múltiplo de 90° más cercano dentro de
@@ -793,5 +827,74 @@ mod tests {
         .apply(&rejilla(4, 4));
         assert_eq!((out.width(), out.height()), (2, 4));
         assert_eq!(pixel(&out, 0, 0), [0, 0, 0]);
+    }
+
+    // ── Tanda 2: bordes no finitos y alfa ───────────────────────────────────
+
+    #[test]
+    fn un_borde_no_finito_cae_al_cuadro_completo_y_se_descarta() {
+        for c in [
+            recorte(0.0, 0.0, f32::NAN, 1.0),
+            recorte(f32::NAN, 0.0, 1.0, 1.0),
+            recorte(0.0, f32::NAN, 1.0, 1.0),
+            recorte(0.0, 0.0, 1.0, f32::NAN),
+            recorte(f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+            recorte(
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+            ),
+        ] {
+            let s = con(|s| s.crop = Some(c)).normalize();
+            assert!(s.crop.is_none(), "{c:?} debía descartarse");
+            assert!(s.is_identity());
+        }
+    }
+
+    #[test]
+    fn un_borde_no_finito_toma_su_valor_neutro_sin_perder_los_demas() {
+        let c = recorte(0.2, 0.3, f32::NAN, 0.8).normalize();
+        assert_eq!(c, recorte(0.2, 0.3, 1.0, 0.8));
+        let c = recorte(f32::NAN, 0.3, 0.7, f32::INFINITY).normalize();
+        assert_eq!(c, recorte(0.0, 0.3, 0.7, 1.0));
+    }
+
+    #[test]
+    fn un_recorte_valido_conserva_sus_valores() {
+        let s = con(|s| s.crop = Some(recorte(0.1, 0.1, 0.9, 0.9))).normalize();
+        assert_eq!(s.crop, Some(recorte(0.1, 0.1, 0.9, 0.9)));
+    }
+
+    fn con_alfa(rgba: [u8; 4]) -> DynamicImage {
+        DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba(rgba)))
+    }
+
+    #[test]
+    fn un_pixel_transparente_sale_negro_al_aplicar() {
+        let out = EditSettings::default().apply(&con_alfa([255, 0, 0, 0]));
+        assert_eq!(pixel(&out, 0, 0), [0, 0, 0]);
+    }
+
+    #[test]
+    fn un_pixel_opaco_conserva_su_color() {
+        let out = EditSettings::default().apply(&con_alfa([200, 100, 50, 255]));
+        assert_eq!(pixel(&out, 0, 0), [200, 100, 50]);
+    }
+
+    #[test]
+    fn un_alfa_intermedio_multiplica_el_color_por_a_sobre_255() {
+        let out = EditSettings::default().apply(&con_alfa([200, 100, 50, 128]));
+        let p = pixel(&out, 0, 0);
+        for (got, c) in p.iter().zip([200u32, 100, 50]) {
+            let want = (c * 128 / 255) as i32;
+            assert!((*got as i32 - want).abs() <= 1, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn una_imagen_sin_alfa_no_cambia_al_aplanar() {
+        let out = EditSettings::default().apply(&rejilla(3, 3));
+        assert_eq!(pixel(&out, 2, 1), [2, 1, 7]);
     }
 }

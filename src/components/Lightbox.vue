@@ -743,6 +743,10 @@ function isEditableTarget(target: EventTarget | null) {
  */
 function handleKeydown(e: KeyboardEvent) {
 	if (!props.isOpen) return;
+	// Con el editor abierto, sus atajos y su estado mandan: las teclas del visor
+	// (navegar, zoom, culling) se suspenden para no cambiar de foto —lo que
+	// desmontaría el editor y perdería los cambios sin guardar— ni marcar por detrás.
+	if (isEditing.value) return;
 	// Si un control de adentro ya atendió la tecla (el `SegmentedControl` de la
 	// precisión hace `preventDefault` en las flechas), no se navega ni se hace zoom
 	// encima: así elegir la precisión no cambia de foto y pierde el borrador.
@@ -901,6 +905,11 @@ const isEditing = ref(false);
  * tocar el archivo.
  */
 const editedPreview = ref<string | null>(null);
+/**
+ * Sello que crece en cada `refreshEditedPreview`: un render que vuelve después de
+ * que empezó otro refresco ya no corresponde y se descarta.
+ */
+let previewToken = 0;
 
 /**
  * La fuente de la imagen o el video a tamaño completo.
@@ -926,6 +935,10 @@ const editorSrc = computed(() =>
  * mientras tanto se cambió de foto (evita que la preview de una foto pise a otra).
  */
 async function refreshEditedPreview(): Promise<void> {
+	// Cada refresco toma un sello nuevo; un render anterior que vuelve tarde ya no
+	// corresponde y se descarta, aunque sea de la misma foto (p. ej. tras un reset
+	// que salió por identidad, el render viejo con la rotación no debe reaparecer).
+	const token = ++previewToken;
 	editedPreview.value = null;
 	const item = props.currentItem;
 	if (!item) return;
@@ -933,9 +946,12 @@ async function refreshEditedPreview(): Promise<void> {
 	const path = item.original_path;
 	try {
 		const edits = await invoke<EditSettings>('get_edits', { path });
+		if (token !== previewToken) return;
 		if (isIdentity(edits)) return;
 		const dataUrl = await invoke<string>('render_edited_preview', { path, maxEdge: 2560 });
-		if (props.currentItem?.original_path === path) editedPreview.value = dataUrl;
+		if (token === previewToken && props.currentItem?.original_path === path) {
+			editedPreview.value = dataUrl;
+		}
 	} catch {
 		// Si falla el render, se muestra el original: la edición no bloquea el visor.
 	}
@@ -952,7 +968,8 @@ function closeEditor() {
 /** Tras guardar en el editor: cerrar y refrescar lo que muestra el visor. */
 function onEditorSaved() {
 	isEditing.value = false;
-	refreshEditedPreview();
+	// `refreshEditedPreview` atrapa sus propios errores; se descarta la promesa.
+	void refreshEditedPreview();
 }
 
 // Al cambiar de foto: cerrar el editor y recalcular su vista previa editada.
@@ -960,7 +977,7 @@ watch(
 	() => props.currentItem?.id,
 	() => {
 		isEditing.value = false;
-		refreshEditedPreview();
+		void refreshEditedPreview();
 	},
 	{ immediate: true }
 );

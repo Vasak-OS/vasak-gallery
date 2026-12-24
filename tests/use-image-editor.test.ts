@@ -497,4 +497,124 @@ describe('useImageEditor', () => {
 		expect(ed.isDirty.value).toBe(true);
 		expect(ed.isSaving.value).toBe(false);
 	});
+
+	test('una carga vieja que vuelve después de otra no se aplica', async () => {
+		const get = diferirInvoke('get_edits');
+		const ed = useImageEditor();
+
+		const a = ed.load('/fotos/a.jpg');
+		const b = ed.load('/fotos/b.jpg');
+		get.resolver(1, edits({ rotation: 180 })); // B vuelve primero
+		await b;
+		get.resolver(0, edits({ rotation: 90 })); // A vuelve tarde
+		await a;
+
+		expect(ed.current.value.rotation).toBe(180);
+		expect(ed.isDirty.value).toBe(false);
+		expect(ed.undoable.value).toBe(false);
+	});
+
+	test('una carga vieja que falla tarde no pisa la vigente ni destraba isLoading', async () => {
+		const get = diferirInvoke('get_edits');
+		const ed = useImageEditor();
+
+		const a = ed.load('/fotos/a.jpg');
+		const b = ed.load('/fotos/b.jpg');
+		get.rechazar(0);
+		await a;
+		expect(ed.isLoading.value).toBe(true);
+		get.resolver(1, edits({ rotation: 270 }));
+		await b;
+
+		expect(ed.current.value.rotation).toBe(270);
+		expect(ed.isLoading.value).toBe(false);
+	});
+
+	test('isLoading está activo mientras carga y baja al terminar la carga vigente', async () => {
+		const get = diferirInvoke('get_edits');
+		const ed = useImageEditor();
+		expect(ed.isLoading.value).toBe(false);
+
+		const p = ed.load('/fotos/a.jpg');
+		expect(ed.isLoading.value).toBe(true);
+		expect(ed.busy.value).toBe(true);
+		get.resolver(0, edits());
+		await p;
+
+		expect(ed.isLoading.value).toBe(false);
+		expect(ed.busy.value).toBe(false);
+	});
+
+	test('durante la carga no se aceptan cambios; al terminar sí', async () => {
+		const get = diferirInvoke('get_edits');
+		const ed = useImageEditor();
+		const p = ed.load('/fotos/a.jpg');
+
+		ed.turnRight();
+		ed.setBrightnessSlider(40);
+		ed.setStraighten(10);
+		ed.setCrop({ left: 0.1, top: 0.1, right: 0.9, bottom: 0.9 });
+		expect(ed.current.value).toEqual(DEFAULT_EDITS);
+		expect(ed.undoable.value).toBe(false);
+		ed.undo();
+		ed.redo();
+		ed.reset();
+		expect(ed.undoable.value).toBe(false);
+
+		get.resolver(0, edits());
+		await p;
+		ed.turnRight();
+		expect(ed.current.value.rotation).toBe(90);
+	});
+
+	test('durante el guardado no se aceptan cambios, undo ni redo', async () => {
+		const set = diferirInvoke('set_edits');
+		const ed = useImageEditor();
+		ed.setRotation(90);
+		ed.setBrightnessSlider(10);
+		ed.undo();
+		const antes = { ...ed.current.value };
+
+		const p = ed.save('/fotos/a.jpg');
+		ed.turnRight();
+		ed.setContrastSlider(30);
+		expect(ed.current.value).toEqual(antes);
+		ed.undo();
+		ed.redo();
+		ed.reset();
+		expect(ed.current.value).toEqual(antes);
+		expect(ed.redoable.value).toBe(true);
+
+		set.resolver(0, edits({ rotation: 90 }));
+		await p;
+		ed.turnRight();
+		expect(ed.current.value.rotation).toBe(180);
+	});
+
+	test('save no hace nada y devuelve false mientras carga', async () => {
+		const get = diferirInvoke('get_edits');
+		const ed = useImageEditor();
+		const p = ed.load('/fotos/a.jpg');
+
+		const ok = await ed.save('/fotos/a.jpg');
+
+		expect(ok).toBe(false);
+		expect(argumentosDe('set_edits')).toEqual([]);
+		get.resolver(0, edits());
+		await p;
+	});
+
+	test('save no hace nada y devuelve false durante otro guardado', async () => {
+		const set = diferirInvoke('set_edits');
+		const ed = useImageEditor();
+		ed.setRotation(90);
+
+		const primero = ed.save('/fotos/a.jpg');
+		const segundo = await ed.save('/fotos/a.jpg');
+
+		expect(segundo).toBe(false);
+		expect(argumentosDe('set_edits').length).toBe(1);
+		set.resolver(0, edits({ rotation: 90 }));
+		expect(await primero).toBe(true);
+	});
 });

@@ -1,5 +1,5 @@
 use crate::indexer::phash;
-use image::DynamicImage;
+use image::{DynamicImage, ImageDecoder};
 use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
 use rawler::decoders::{RawDecodeParams, RawLoader};
 use rawler::rawsource::RawSource;
@@ -141,6 +141,42 @@ pub(crate) fn decode_image(path: &Path) -> Result<DynamicImage, String> {
         _ => image::open(path)
             .map_err(|e| format!("Error reading image '{}': {}", path.display(), e)),
     }
+}
+
+/// Como [`decode_image`], pero **aplicando la orientación EXIF** al decodificar un
+/// formato estándar (JPEG, TIFF, WebP…): deja los píxeles en la orientación en la
+/// que se ven, no en la del sensor. Es la que hay que usar antes de aplicar una
+/// edición y re-rasterizar (vista previa editada, original editado de la galería
+/// web): el navegador respeta la orientación EXIF al mostrar el original, así que
+/// si el render la ignorara una foto con `Orientation=6` saldría de costado con
+/// sólo tocarle el brillo, y el recorte elegiría otra región que la del editor.
+/// HEIF y RAW ya vienen orientados de su decodificador, así que caen a
+/// [`decode_image`] sin cambio.
+pub(crate) fn decode_image_oriented(path: &Path) -> Result<DynamicImage, String> {
+    match ext_lower(path).as_deref() {
+        Some(ext) if HEIF_EXTENSIONS.contains(&ext) => decode_heif(path),
+        Some(ext) if RAW_EXTENSIONS.contains(&ext) => decode_raw_preview(path),
+        _ => decode_standard_oriented(path),
+    }
+}
+
+/// Decodifica un formato que `image` abre nativo y le aplica la orientación EXIF.
+/// Los formatos sin esa metadata (PNG, GIF, BMP) usan la implementación neutra por
+/// omisión del decodificador, así que para ellos es la decodificación directa.
+fn decode_standard_oriented(path: &Path) -> Result<DynamicImage, String> {
+    let mut decoder = image::ImageReader::open(path)
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?
+        .with_guessed_format()
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?
+        .into_decoder()
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// Decodifica un HEIF/HEIC/AVIF con libheif a RGB de 8 bits. libheif decodifica
@@ -732,5 +768,59 @@ mod tests {
 
         assert!(regenerate_image_thumbnail_in(&foto, &thumbs).is_err());
         assert_eq!(std::fs::read(&previa.thumbnail_path).unwrap(), bytes);
+    }
+
+    /// Inserta un segmento APP1/EXIF con `Orientation = orientacion` justo
+    /// después del SOI de un JPEG (TIFF little-endian, un solo tag).
+    fn jpeg_con_orientacion(jpeg: &[u8], orientacion: u16) -> Vec<u8> {
+        let mut tiff: Vec<u8> = vec![b'I', b'I', 0x2A, 0, 8, 0, 0, 0];
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // una entrada
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // cuenta
+        tiff.extend_from_slice(&orientacion.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]); // relleno del valor
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // sin IFD siguiente
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        let len = (payload.len() + 2) as u16;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn decodificar_orientado_sin_exif_da_la_misma_imagen_que_decodificar() {
+        let tmp = Temp::new("orientado-png");
+        let foto = guardar(&tmp.0, "a.png", 40, 20, false);
+
+        let plana = decode_image(&foto).unwrap();
+        let orientada = decode_image_oriented(&foto).unwrap();
+
+        assert_eq!(
+            (orientada.width(), orientada.height()),
+            (plana.width(), plana.height())
+        );
+        assert_eq!(orientada.to_rgb8().as_raw(), plana.to_rgb8().as_raw());
+    }
+
+    #[test]
+    fn decodificar_orientado_aplica_la_orientacion_exif_de_un_jpeg() {
+        let tmp = Temp::new("orientado-jpeg");
+        let base = guardar(&tmp.0, "base.png", 40, 20, false);
+        let jpg = tmp.0.join("o.jpg");
+        DynamicImage::ImageRgb8(image::open(&base).unwrap().to_rgb8())
+            .save(&jpg)
+            .unwrap();
+        let con_exif = jpeg_con_orientacion(&std::fs::read(&jpg).unwrap(), 6);
+        std::fs::write(&jpg, con_exif).unwrap();
+
+        let plana = decode_image(&jpg).unwrap();
+        let orientada = decode_image_oriented(&jpg).unwrap();
+
+        assert_eq!((plana.width(), plana.height()), (40, 20));
+        assert_eq!((orientada.width(), orientada.height()), (20, 40));
     }
 }

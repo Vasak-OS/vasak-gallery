@@ -189,8 +189,13 @@ pub fn write(
                 .save(thumbs_dir.join(&thumb_name))
                 .map_err(|e| format!("No se pudo guardar la miniatura editada: {e}"))?;
 
-            let original =
-                crate::indexer::thumbnail::decode_image(Path::new(&entry.item.original_path))?;
+            // El original se decodifica con su orientación EXIF aplicada: al
+            // re-rasterizarlo editado se pierde la metadata, así que si no se
+            // orientara acá una foto con `Orientation≠1` saldría de costado (antes,
+            // al copiarse sin editar, el visor la orientaba por la metadata).
+            let original = crate::indexer::thumbnail::decode_image_oriented(Path::new(
+                &entry.item.original_path,
+            ))?;
             entry
                 .apply_edits(original)
                 .save(originals_dir.join(&original_name))

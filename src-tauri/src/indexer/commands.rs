@@ -374,7 +374,7 @@ fn render_edited_preview_impl(path: &str, max_edge: Option<u32>) -> Result<Strin
     let settings = xmp::read_sidecar(Path::new(path))
         .and_then(|meta| meta.develop)
         .unwrap_or_default();
-    let decoded = crate::indexer::thumbnail::decode_image(Path::new(path))?;
+    let decoded = crate::indexer::thumbnail::decode_image_oriented(Path::new(path))?;
     let mut edited = settings.apply(&decoded);
 
     if let Some(max) = max_edge {

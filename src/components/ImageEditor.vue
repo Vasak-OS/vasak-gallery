@@ -47,8 +47,9 @@ const { t } = useI18n();
 const editor = useImageEditor();
 const {
 	current,
+	hasEdits,
 	isDirty,
-	isSaving,
+	busy,
 	undoable,
 	redoable,
 	turnLeft,
@@ -64,7 +65,9 @@ const {
 } = editor;
 
 onMounted(() => {
-	editor.load(props.path);
+	// `load` atrapa sus propios errores (nunca rechaza); se descarta la promesa a
+	// propósito. Hasta que termina, `busy` deshabilita los controles.
+	void editor.load(props.path);
 });
 
 // ─── Medición del escenario y de la imagen ──────────────────────────────────────
@@ -187,6 +190,8 @@ function fractionFromEvent(event: PointerEvent): { fx: number; fy: number } {
 }
 
 function onHandleDown(event: PointerEvent, handle: CropHandle) {
+	// Mientras carga o guarda no se acepta recortar: el cambio se descartaría.
+	if (busy.value) return;
 	event.preventDefault();
 	event.stopPropagation();
 	dragHandle = handle;
@@ -269,21 +274,21 @@ async function onSave() {
         icon="edit-undo"
         label=""
         :icon-alt="t('components.editor.undo')"
-        :disabled="!undoable"
+        :disabled="!undoable || busy"
         @click="undo"
       />
       <ActionButton
         icon="edit-redo"
         label=""
         :icon-alt="t('components.editor.redo')"
-        :disabled="!redoable"
+        :disabled="!redoable || busy"
         @click="redo"
       />
       <ActionButton
         icon="edit-clear-all"
         label=""
         :icon-alt="t('components.editor.reset')"
-        :disabled="!isDirty && !current.crop && current.rotation === 0"
+        :disabled="!hasEdits || busy"
         @click="reset"
       />
 
@@ -299,7 +304,7 @@ async function onSave() {
         variant="primary"
         icon="document-save"
         :label="t('components.editor.save')"
-        :disabled="isSaving || !isDirty"
+        :disabled="busy || !isDirty"
         @click="onSave"
       />
     </div>
@@ -312,7 +317,7 @@ async function onSave() {
           :src="props.imageSrc"
           alt=""
           draggable="false"
-          class="absolute left-1/2 top-1/2 select-none"
+          class="absolute left-1/2 top-1/2 max-w-none select-none"
           :style="imageStyle"
           @load="onImageLoad"
         />
@@ -353,12 +358,14 @@ async function onSave() {
             icon="image-rotate-left"
             label=""
             :icon-alt="t('components.editor.rotateLeft')"
+            :disabled="busy"
             @click="turnLeft"
           />
           <ActionButton
             icon="image-rotate-right"
             label=""
             :icon-alt="t('components.editor.rotateRight')"
+            :disabled="busy"
             @click="turnRight"
           />
         </div>
@@ -372,6 +379,7 @@ async function onSave() {
             :step="0.5"
             :label="t('components.editor.straighten')"
             :value-text="`${current.straighten}°`"
+            :disabled="busy"
             @update:model-value="setStraighten"
           />
           <span class="w-12 shrink-0 text-right tabular-nums text-tx-main">{{ current.straighten }}°</span>
@@ -385,6 +393,7 @@ async function onSave() {
           :model-value="aspect"
           :options="aspectOptions"
           :label="t('components.editor.crop')"
+          :disabled="busy"
           @update:model-value="onAspect"
         />
       </div>
@@ -401,6 +410,7 @@ async function onSave() {
             :step="1"
             :label="t('components.editor.brightness')"
             :value-text="String(brightnessSlider)"
+            :disabled="busy"
             @update:model-value="setBrightnessSlider"
           />
         </label>
@@ -414,6 +424,7 @@ async function onSave() {
             :step="1"
             :label="t('components.editor.contrast')"
             :value-text="String(contrastSlider)"
+            :disabled="busy"
             @update:model-value="setContrastSlider"
           />
         </label>
@@ -427,6 +438,7 @@ async function onSave() {
             :step="1"
             :label="t('components.editor.saturation')"
             :value-text="String(saturationSlider)"
+            :disabled="busy"
             @update:model-value="setSaturationSlider"
           />
         </label>
