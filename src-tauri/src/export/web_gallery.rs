@@ -179,27 +179,30 @@ pub fn write(
         };
 
         if edit {
-            // La miniatura (siempre JPEG) y el original se decodifican, se les
-            // aplican las ediciones y se guardan editados. El archivo de origen
-            // nunca se toca: la edición es no destructiva.
-            let thumb = image::open(&entry.thumbnail)
-                .map_err(|e| format!("No se pudo abrir la miniatura: {e}"))?;
-            entry
-                .apply_edits(thumb)
-                .save(thumbs_dir.join(&thumb_name))
-                .map_err(|e| format!("No se pudo guardar la miniatura editada: {e}"))?;
-
-            // El original se decodifica con su orientación EXIF aplicada: al
-            // re-rasterizarlo editado se pierde la metadata, así que si no se
-            // orientara acá una foto con `Orientation≠1` saldría de costado (antes,
-            // al copiarse sin editar, el visor la orientaba por la metadata).
+            // El original se decodifica con su orientación EXIF aplicada y se le
+            // aplican las ediciones **una sola vez**: de esa imagen editada salen
+            // tanto el original como la miniatura, así ambas comparten el mismo
+            // recorte y la misma orientación. La miniatura cacheada está en la
+            // orientación del sensor (no se la orienta al generarla), así que
+            // editarla por separado la desincronizaría con el original para una foto
+            // con `Orientation≠1`. Al re-rasterizar se pierde la metadata EXIF, por
+            // eso hay que orientar acá (antes, al copiarse sin editar, el visor la
+            // orientaba por la metadata). El archivo de origen nunca se toca: la
+            // edición es no destructiva.
             let original = crate::indexer::thumbnail::decode_image_oriented(Path::new(
                 &entry.item.original_path,
             ))?;
-            entry
-                .apply_edits(original)
+            let edited = entry.apply_edits(original);
+            edited
                 .save(originals_dir.join(&original_name))
                 .map_err(|e| format!("No se pudo guardar el original editado: {e}"))?;
+            // La miniatura (siempre JPEG) es la misma imagen editada reducida al
+            // tamaño de miniatura de la galería.
+            let size = crate::indexer::thumbnail::THUMBNAIL_SIZE;
+            edited
+                .thumbnail(size, size)
+                .save(thumbs_dir.join(&thumb_name))
+                .map_err(|e| format!("No se pudo guardar la miniatura editada: {e}"))?;
         } else {
             std::fs::copy(&entry.thumbnail, thumbs_dir.join(&thumb_name))
                 .map_err(|e| format!("No se pudo copiar la miniatura: {e}"))?;
@@ -435,5 +438,52 @@ mod tests {
         )];
         let err = write(destino.path(), None, &resueltas).unwrap_err();
         assert!(err.contains("original"), "mensaje inesperado: {err}");
+    }
+
+    #[test]
+    fn la_galeria_web_orienta_igual_la_miniatura_y_el_original_editados() {
+        use crate::indexer::edits::CropRect;
+        let fotos = Temp::new("web-orient-fotos");
+        let destino = Temp::new("web-orient-destino");
+
+        // Original JPEG de 40×20 en el sensor con Orientation=6: al orientarlo es
+        // un retrato de 20×40.
+        let jpg = fotos.path().join("sensor.jpg");
+        solida(40, 20, [10, 120, 200]).save(&jpg).unwrap();
+        std::fs::write(&jpg, jpeg_con_orientacion(&std::fs::read(&jpg).unwrap(), 6)).unwrap();
+        // Miniatura cacheada: en la orientación del sensor (apaisada), sin EXIF.
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 40, 20, [10, 120, 200]);
+
+        let mut r = resuelta(&jpg, &thumb, "2024-05-01", None);
+        r.edits.crop = Some(CropRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 0.75,
+        });
+        assert!(r.has_edits());
+
+        let raiz = write(destino.path(), None, &[r]).unwrap();
+        let original = std::fs::read_dir(raiz.join("originals"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original = image::open(original).unwrap();
+        let miniatura = image::open(raiz.join("thumbs/0001.jpg")).unwrap();
+
+        // Los dos salen en retrato: la miniatura no se recorta en otra orientación.
+        assert!(original.height() > original.width(), "original no retrato");
+        assert!(
+            miniatura.height() > miniatura.width(),
+            "miniatura apaisada: {}x{}",
+            miniatura.width(),
+            miniatura.height()
+        );
+        // Y con la misma relación de aspecto (20×30 → 2:3), salvo redondeo.
+        let a = original.width() as f32 / original.height() as f32;
+        let b = miniatura.width() as f32 / miniatura.height() as f32;
+        assert!((a - b).abs() < 0.05, "aspectos distintos: {a} vs {b}");
     }
 }

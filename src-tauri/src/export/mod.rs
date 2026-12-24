@@ -319,6 +319,27 @@ pub(crate) mod test_support {
         path
     }
 
+    /// Inserta un segmento APP1/EXIF con `Orientation = orientacion` justo
+    /// después del SOI de un JPEG (TIFF little-endian, un solo tag).
+    pub fn jpeg_con_orientacion(jpeg: &[u8], orientacion: u16) -> Vec<u8> {
+        let mut tiff: Vec<u8> = vec![b'I', b'I', 0x2A, 0, 8, 0, 0, 0];
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // una entrada
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // cuenta
+        tiff.extend_from_slice(&orientacion.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]); // relleno del valor
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // sin IFD siguiente
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        let len = (payload.len() + 2) as u16;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
     /// Una fila del índice mínima para `path`.
     pub fn item(path: &Path, media_type: &str, created_at: &str, rating: Option<u8>) -> MediaItem {
         MediaItem {

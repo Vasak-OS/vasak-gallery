@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const THUMBNAIL_SIZE: u32 = 200;
+pub(crate) const THUMBNAIL_SIZE: u32 = 200;
 
 /// Contador para que el temporal del guardado atómico sea único por invocación.
 /// Si la misma ruta cae dos veces en un escaneo —por ejemplo, Imágenes dentro
@@ -164,6 +164,17 @@ pub(crate) fn decode_image_oriented(path: &Path) -> Result<DynamicImage, String>
 /// Los formatos sin esa metadata (PNG, GIF, BMP) usan la implementación neutra por
 /// omisión del decodificador, así que para ellos es la decodificación directa.
 fn decode_standard_oriented(path: &Path) -> Result<DynamicImage, String> {
+    // El mismo tope que usa `ImageReader` por omisión (512 MiB).
+    let max_alloc = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
+    decode_standard_oriented_capped(path, max_alloc)
+}
+
+/// Igual que [`decode_standard_oriented`], con el tope de asignación explícito para
+/// poder probarlo. `into_decoder` **no** reserva el buffer de salida contra el
+/// límite de asignación como sí hace `ImageReader::decode`: sin esta cota, una
+/// imagen que declara dimensiones enormes haría que `DynamicImage::from_decoder`
+/// intente asignar el buffer entero (hasta `isize::MAX`) antes de decodificar.
+fn decode_standard_oriented_capped(path: &Path, max_alloc: u64) -> Result<DynamicImage, String> {
     let mut decoder = image::ImageReader::open(path)
         .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?
         .with_guessed_format()
@@ -173,6 +184,14 @@ fn decode_standard_oriented(path: &Path) -> Result<DynamicImage, String> {
     let orientation = decoder
         .orientation()
         .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    if decoder.total_bytes() > max_alloc {
+        return Err(format!(
+            "Error reading image '{}': el buffer decodificado ({} bytes) supera el límite de {} bytes",
+            path.display(),
+            decoder.total_bytes(),
+            max_alloc
+        ));
+    }
     let mut img = DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
     img.apply_orientation(orientation);
@@ -409,6 +428,7 @@ pub fn is_video(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::test_support::jpeg_con_orientacion;
     use image::{DynamicImage, ImageBuffer, Rgb};
 
     /// Carpeta temporal única por prueba; se borra al soltarla.
@@ -770,27 +790,6 @@ mod tests {
         assert_eq!(std::fs::read(&previa.thumbnail_path).unwrap(), bytes);
     }
 
-    /// Inserta un segmento APP1/EXIF con `Orientation = orientacion` justo
-    /// después del SOI de un JPEG (TIFF little-endian, un solo tag).
-    fn jpeg_con_orientacion(jpeg: &[u8], orientacion: u16) -> Vec<u8> {
-        let mut tiff: Vec<u8> = vec![b'I', b'I', 0x2A, 0, 8, 0, 0, 0];
-        tiff.extend_from_slice(&1u16.to_le_bytes()); // una entrada
-        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
-        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
-        tiff.extend_from_slice(&1u32.to_le_bytes()); // cuenta
-        tiff.extend_from_slice(&orientacion.to_le_bytes());
-        tiff.extend_from_slice(&[0, 0]); // relleno del valor
-        tiff.extend_from_slice(&0u32.to_le_bytes()); // sin IFD siguiente
-        let mut payload = b"Exif\0\0".to_vec();
-        payload.extend_from_slice(&tiff);
-        let len = (payload.len() + 2) as u16;
-        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(&payload);
-        out.extend_from_slice(&jpeg[2..]);
-        out
-    }
-
     #[test]
     fn decodificar_orientado_sin_exif_da_la_misma_imagen_que_decodificar() {
         let tmp = Temp::new("orientado-png");
@@ -822,5 +821,22 @@ mod tests {
 
         assert_eq!((plana.width(), plana.height()), (40, 20));
         assert_eq!((orientada.width(), orientada.height()), (20, 40));
+    }
+
+    #[test]
+    fn el_tope_de_asignacion_rechaza_una_imagen_cuyo_buffer_lo_supera() {
+        let tmp = Temp::new("tope-asignacion");
+        let foto = guardar(&tmp.0, "chica.png", 4, 4, false);
+
+        // El buffer decodificado de 4×4 RGB ocupa 48 bytes: un tope de 10 lo rechaza.
+        let err = decode_standard_oriented_capped(&foto, 10).unwrap_err();
+        assert!(
+            err.contains("supera el límite"),
+            "mensaje inesperado: {err}"
+        );
+
+        // Con un tope generoso, la misma imagen se decodifica bien.
+        let img = decode_standard_oriented_capped(&foto, 512 * 1024 * 1024).unwrap();
+        assert_eq!((img.width(), img.height()), (4, 4));
     }
 }
