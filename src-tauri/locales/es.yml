@@ -215,6 +215,12 @@ components:
     picked: Elegida
     rejected: Rechazada
     rating: Puntaje
+  openWith:
+    label: Viendo {0}
+    close: Cerrar
+    loadError: No se pudo mostrar la imagen
+    loadErrorNote: El formato no se puede ver acá, pero podés abrirla con otra aplicación.
+    openWithSystem: Abrir con el sistema
   lightbox:
     label: Viendo {0}
     close: Cerrar
