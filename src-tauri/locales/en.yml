@@ -215,6 +215,12 @@ components:
     picked: Picked
     rejected: Rejected
     rating: Rating
+  openWith:
+    label: Viewing {0}
+    close: Close
+    loadError: The image could not be shown
+    loadErrorNote: The format cannot be viewed here, but you can open it with another app.
+    openWithSystem: Open with the system
   lightbox:
     label: Viewing {0}
     close: Close
