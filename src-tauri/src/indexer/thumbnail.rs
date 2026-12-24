@@ -192,6 +192,18 @@ fn decode_standard_oriented_capped(path: &Path, max_alloc: u64) -> Result<Dynami
             max_alloc
         ));
     }
+    // Como `ImageReader::decode`: además de cortar por el buffer de salida, se le
+    // pasa al decodificador el presupuesto restante (tope menos ese buffer) para
+    // acotar también sus asignaciones internas (p.ej. las del decodificador TIFF).
+    // `into_decoder` por sí solo no reserva ese presupuesto.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(max_alloc);
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    decoder
+        .set_limits(limits)
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
     let mut img = DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
     img.apply_orientation(orientation);

@@ -342,6 +342,13 @@ export function useImageEditor() {
 	/** `true` mientras se cargan los parámetros guardados (antes, no hay con qué editar). */
 	const isLoading = ref(false);
 	/**
+	 * `true` si la última carga falló (p.ej. el sidecar existe pero no se pudo
+	 * leer). En ese caso no hay una baseline confiable: se bloquea toda edición y
+	 * el guardado, para no pisar con lo neutro las ediciones que el sidecar sí
+	 * tenía. Se limpia al reintentar la carga.
+	 */
+	const loadError = ref(false);
+	/**
 	 * Un sello que crece en cada `load`. La carga es asíncrona; si se pide otra
 	 * (o se cambia de foto) antes de que vuelva la primera, la primera ya no
 	 * corresponde y no se aplica: así un resultado viejo no pisa una sesión nueva.
@@ -357,11 +364,13 @@ export function useImageEditor() {
 	const undoable = computed(() => canUndo(history.value));
 	const redoable = computed(() => canRedo(history.value));
 	/**
-	 * El editor está ocupado (cargando o guardando): no se aceptan cambios. Evita
-	 * que una edición hecha durante la carga la pise el resultado que llega después,
-	 * y que un cambio durante el guardado se descarte al volver lo guardado.
+	 * El editor está bloqueado: cargando, guardando, o con la carga fallida. No se
+	 * aceptan cambios. Evita que una edición hecha durante la carga la pise el
+	 * resultado que llega después, que un cambio durante el guardado se descarte al
+	 * volver lo guardado, y que —si la carga falló— se guarde lo neutro sobre las
+	 * ediciones reales.
 	 */
-	const busy = computed(() => isLoading.value || isSaving.value);
+	const busy = computed(() => isLoading.value || isSaving.value || loadError.value);
 
 	/** Aplica un cambio como paso nuevo del historial. Se ignora si está ocupado. */
 	function commit(next: EditSettings) {
@@ -378,6 +387,8 @@ export function useImageEditor() {
 	async function load(path: string): Promise<void> {
 		const token = ++loadToken;
 		isLoading.value = true;
+		// Un intento nuevo limpia el error del anterior.
+		loadError.value = false;
 		try {
 			const edits = await invoke<EditSettings>('get_edits', { path });
 			// Una carga más nueva ya empezó: este resultado quedó viejo, no se aplica.
@@ -387,6 +398,9 @@ export function useImageEditor() {
 			saved.value = normalized;
 		} catch (error) {
 			if (token !== loadToken) return;
+			// Sin una baseline confiable se bloquea el editor (ver `loadError`): no se
+			// adopta lo neutro como guardado, para no pisar las ediciones reales.
+			loadError.value = true;
 			history.value = historyInit({ ...DEFAULT_EDITS });
 			saved.value = { ...DEFAULT_EDITS };
 			notify(t('notifications.editsLoadError').replace('{0}', String(error)), 'error');
@@ -466,6 +480,7 @@ export function useImageEditor() {
 		isDirty,
 		isSaving,
 		isLoading,
+		loadError,
 		busy,
 		undoable,
 		redoable,

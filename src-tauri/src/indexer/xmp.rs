@@ -133,6 +133,15 @@ fn classify_element(resolver: &NamespaceResolver, name: QName) -> Prop {
 /// atributos se leen por su nombre local sin volver a resolver su namespace. Un
 /// valor que no parsea deja su campo en el neutro. Devuelve `None` si, una vez
 /// normalizado, el resultado no cambia nada (equivale a no tener ediciones).
+/// Fija un borde del recorte si el valor parsea, y marca que el documento traía un
+/// recorte. Un valor ilegible deja el borde como estaba y no cuenta como recorte.
+fn set_crop_edge(edge: &mut f32, saw_crop: &mut bool, value: &str) {
+    if let Ok(v) = value.parse::<f32>() {
+        *edge = v;
+        *saw_crop = true;
+    }
+}
+
 fn read_develop_attrs(resolver: &NamespaceResolver, start: &BytesStart) -> Option<EditSettings> {
     let mut settings = EditSettings::default();
     let mut crop = CropRect::FULL;
@@ -145,56 +154,20 @@ fn read_develop_attrs(resolver: &NamespaceResolver, start: &BytesStart) -> Optio
             Err(_) => attr.value.clone().into_owned(),
         };
         let value = value.trim();
+        // Un valor que no parsea deja el campo como está (en su neutro). Los
+        // escalares usan `unwrap_or(actual)`; los bordes del recorte van por un
+        // ayudante que, además, marca que vimos un recorte. Así cada brazo queda
+        // plano (sin `if let` anidado) y la complejidad del parseo baja.
         match local.as_ref() {
-            "rotation" => {
-                if let Ok(v) = value.parse::<u16>() {
-                    settings.rotation = v;
-                }
-            }
-            "straighten" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    settings.straighten = v;
-                }
-            }
-            "brightness" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    settings.brightness = v;
-                }
-            }
-            "contrast" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    settings.contrast = v;
-                }
-            }
-            "saturation" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    settings.saturation = v;
-                }
-            }
-            "cropLeft" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    crop.left = v;
-                    saw_crop = true;
-                }
-            }
-            "cropTop" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    crop.top = v;
-                    saw_crop = true;
-                }
-            }
-            "cropRight" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    crop.right = v;
-                    saw_crop = true;
-                }
-            }
-            "cropBottom" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    crop.bottom = v;
-                    saw_crop = true;
-                }
-            }
+            "rotation" => settings.rotation = value.parse().unwrap_or(settings.rotation),
+            "straighten" => settings.straighten = value.parse().unwrap_or(settings.straighten),
+            "brightness" => settings.brightness = value.parse().unwrap_or(settings.brightness),
+            "contrast" => settings.contrast = value.parse().unwrap_or(settings.contrast),
+            "saturation" => settings.saturation = value.parse().unwrap_or(settings.saturation),
+            "cropLeft" => set_crop_edge(&mut crop.left, &mut saw_crop, value),
+            "cropTop" => set_crop_edge(&mut crop.top, &mut saw_crop, value),
+            "cropRight" => set_crop_edge(&mut crop.right, &mut saw_crop, value),
+            "cropBottom" => set_crop_edge(&mut crop.bottom, &mut saw_crop, value),
             _ => {}
         }
     }

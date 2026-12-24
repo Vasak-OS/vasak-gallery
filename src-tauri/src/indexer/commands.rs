@@ -316,7 +316,13 @@ fn set_description_impl(
 /// ediciones (no rompe la apertura de la foto).
 #[tauri::command]
 pub fn get_edits(path: String) -> Result<EditSettings, String> {
-    Ok(xmp::read_sidecar(Path::new(&path))
+    // Un error de LECTURA del sidecar no es «sin ediciones». Si se tratara como
+    // neutro, el editor tomaría ese neutro como su baseline guardada y, al
+    // guardar, pisaría las ediciones reales que el sidecar sí tenía. Por eso se
+    // propaga el error; un sidecar ausente (`Ok(None)`) sí es neutro.
+    let meta = xmp::read_sidecar_result(Path::new(&path))
+        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?;
+    Ok(meta
         .and_then(|meta| meta.develop)
         .unwrap_or_default()
         .normalize())
@@ -361,9 +367,31 @@ pub fn set_edits(path: String, settings: EditSettings) -> Result<EditSettings, S
 /// coinciden.
 #[tauri::command]
 pub async fn render_edited_preview(path: String, max_edge: Option<u32>) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || render_edited_preview_impl(&path, max_edge))
-        .await
-        .map_err(|e| format!("No se pudo renderizar la vista previa: {e}"))?
+    let db = get_db();
+    tauri::async_runtime::spawn_blocking(move || {
+        render_edited_preview_checked_impl(db, &path, max_edge)
+    })
+    .await
+    .map_err(|e| format!("No se pudo renderizar la vista previa: {e}"))?
+}
+
+/// Verifica que la foto esté en el índice antes de decodificarla y devolver sus
+/// píxeles. El comando llega del frontend y, como [`delete_to_trash`], no debe
+/// poder leer cualquier archivo que el proceso pueda abrir: sólo fotos indexadas.
+/// Separado del render puro para probar la verificación con una base en memoria.
+fn render_edited_preview_checked_impl(
+    db: &Database,
+    path: &str,
+    max_edge: Option<u32>,
+) -> Result<String, String> {
+    if db
+        .get_by_path(path)
+        .map_err(|e| format!("Database error: {e}"))?
+        .is_none()
+    {
+        return Err(format!("La ruta no está en el índice: {path}"));
+    }
+    render_edited_preview_impl(path, max_edge)
 }
 
 /// El cuerpo de [`render_edited_preview`], sincrónico, para poder probarlo sin el
@@ -371,7 +399,11 @@ pub async fn render_edited_preview(path: String, max_edge: Option<u32>) -> Resul
 fn render_edited_preview_impl(path: &str, max_edge: Option<u32>) -> Result<String, String> {
     use base64::Engine;
 
-    let settings = xmp::read_sidecar(Path::new(path))
+    // Un error de lectura del sidecar se propaga (no se trata como «sin
+    // ediciones»): mejor que falle la vista previa a mostrar el original como si
+    // no tuviera ediciones.
+    let settings = xmp::read_sidecar_result(Path::new(path))
+        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
         .and_then(|meta| meta.develop)
         .unwrap_or_default();
     let decoded = crate::indexer::thumbnail::decode_image_oriented(Path::new(path))?;
@@ -2355,6 +2387,46 @@ mod tests {
     }
 
     #[test]
+    fn get_edits_con_un_sidecar_ilegible_da_error_y_no_lo_neutro() {
+        let dir = CarpetaDeEdicion::nueva("sidecar-ilegible");
+        let ruta = dir.ruta("foto.jpg");
+        // Un directorio en la ruta del sidecar: leerlo falla con un error que no
+        // es «no existe».
+        std::fs::create_dir(xmp::sidecar_path(Path::new(&ruta))).unwrap();
+
+        let res = get_edits(ruta);
+
+        assert!(
+            res.is_err(),
+            "un sidecar ilegible no es «sin ediciones»: {res:?}"
+        );
+    }
+
+    #[test]
+    fn la_vista_previa_de_una_ruta_no_indexada_se_rechaza_aunque_el_archivo_exista() {
+        let dir = CarpetaDeEdicion::nueva("preview-no-indexada");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        let db = Database::in_memory().unwrap();
+
+        let res = render_edited_preview_checked_impl(&db, &ruta, None);
+
+        let err = res.expect_err("una ruta fuera del índice no se decodifica");
+        assert!(err.contains("no está en el índice"), "{err}");
+    }
+
+    #[test]
+    fn la_vista_previa_de_una_foto_indexada_devuelve_un_data_uri() {
+        let dir = CarpetaDeEdicion::nueva("preview-indexada");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
+
+        let res = render_edited_preview_checked_impl(&db, &ruta, None);
+
+        assert!(res.unwrap().starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[test]
     fn set_edits_persiste_y_devuelve_lo_normalizado() {
         let dir = CarpetaDeEdicion::nueva("persiste");
         let ruta = dir.ruta("foto.jpg");
@@ -2515,14 +2587,18 @@ mod tests {
     }
 
     #[test]
-    fn el_comando_render_edited_preview_devuelve_lo_mismo_que_su_cuerpo() {
+    fn la_vista_previa_verificada_devuelve_lo_mismo_que_su_cuerpo() {
+        // El comando usa la base global (la del usuario), que una prueba no debe
+        // tocar; se prueba la capa verificada con una base en memoria.
         let dir = CarpetaDeEdicion::nueva("preview-async");
         let ruta = dir.png("foto.png", 12, 12, [50, 60, 70]);
         set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
 
         let esperado = render_edited_preview_impl(&ruta, Some(8)).unwrap();
-        let via_comando = tauri::async_runtime::block_on(render_edited_preview(ruta, Some(8)));
+        let verificado = render_edited_preview_checked_impl(&db, &ruta, Some(8));
 
-        assert_eq!(via_comando, Ok(esperado));
+        assert_eq!(verificado, Ok(esperado));
     }
 }

@@ -394,6 +394,42 @@ describe('useImageEditor', () => {
 		expect(ed.isDirty.value).toBe(false);
 	});
 
+	test('si load falla el editor queda bloqueado y no guarda ni edita', async () => {
+		responderInvoke('get_edits', new Error('boom'));
+		const ed = useImageEditor();
+
+		await ed.load('/fotos/a.jpg');
+
+		expect(ed.loadError.value).toBe(true);
+		expect(ed.busy.value).toBe(true);
+		expect(await ed.save('/fotos/a.jpg')).toBe(false);
+		expect(argumentosDe('set_edits')).toEqual([]);
+
+		ed.turnRight();
+		ed.setBrightnessSlider(30);
+		ed.undo();
+		ed.redo();
+		ed.reset();
+		expect(ed.current.value).toEqual(DEFAULT_EDITS);
+		expect(ed.isDirty.value).toBe(false);
+		expect(ed.undoable.value).toBe(false);
+	});
+
+	test('una carga posterior que sale bien limpia el error y vuelve a habilitar', async () => {
+		responderInvoke('get_edits', new Error('boom'));
+		const ed = useImageEditor();
+		await ed.load('/fotos/a.jpg');
+		expect(ed.loadError.value).toBe(true);
+
+		responderInvoke('get_edits', edits({ rotation: 90 }));
+		await ed.load('/fotos/a.jpg');
+
+		expect(ed.loadError.value).toBe(false);
+		expect(ed.busy.value).toBe(false);
+		ed.turnRight();
+		expect(ed.current.value.rotation).toBe(180);
+	});
+
 	test('editar marca cambios pendientes y permite deshacer y rehacer', async () => {
 		responderInvoke('get_edits', DEFAULT_EDITS);
 		const ed = useImageEditor();

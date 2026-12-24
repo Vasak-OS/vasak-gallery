@@ -246,7 +246,7 @@ function onAspect(value: string | null) {
 	if (!value) return;
 	aspect.value = value;
 	const option = aspectOptions.value.find((o) => o.value === value);
-	if (!option || option.ratio === null) return;
+	if (option?.ratio == null) return;
 	setCrop(centeredCropForAspect(option.ratio, rotatedAspect.value));
 }
 
@@ -369,7 +369,7 @@ async function onSave() {
             @click="turnRight"
           />
         </div>
-        <label class="flex min-w-48 flex-1 items-center gap-2 text-sm text-tx-muted">
+        <div class="flex min-w-48 flex-1 items-center gap-2 text-sm text-tx-muted">
           <span class="shrink-0">{{ t('components.editor.straighten') }}</span>
           <Slider
             class="flex-1"
@@ -383,7 +383,7 @@ async function onSave() {
             @update:model-value="setStraighten"
           />
           <span class="w-12 shrink-0 text-right tabular-nums text-tx-main">{{ current.straighten }}°</span>
-        </label>
+        </div>
       </div>
 
       <!-- Proporción del recorte -->
@@ -400,7 +400,7 @@ async function onSave() {
 
       <!-- Ajustes de color -->
       <div class="flex flex-col gap-3">
-        <label class="flex items-center gap-2 text-sm text-tx-muted">
+        <div class="flex items-center gap-2 text-sm text-tx-muted">
           <span class="w-20 shrink-0">{{ t('components.editor.brightness') }}</span>
           <Slider
             class="flex-1"
@@ -413,8 +413,8 @@ async function onSave() {
             :disabled="busy"
             @update:model-value="setBrightnessSlider"
           />
-        </label>
-        <label class="flex items-center gap-2 text-sm text-tx-muted">
+        </div>
+        <div class="flex items-center gap-2 text-sm text-tx-muted">
           <span class="w-20 shrink-0">{{ t('components.editor.contrast') }}</span>
           <Slider
             class="flex-1"
@@ -427,8 +427,8 @@ async function onSave() {
             :disabled="busy"
             @update:model-value="setContrastSlider"
           />
-        </label>
-        <label class="flex items-center gap-2 text-sm text-tx-muted">
+        </div>
+        <div class="flex items-center gap-2 text-sm text-tx-muted">
           <span class="w-20 shrink-0">{{ t('components.editor.saturation') }}</span>
           <Slider
             class="flex-1"
@@ -441,7 +441,7 @@ async function onSave() {
             :disabled="busy"
             @update:model-value="setSaturationSlider"
           />
-        </label>
+        </div>
       </div>
     </div>
   </div>

@@ -147,8 +147,11 @@ fn resolve_entry(db: &Database, path: &str, thumbnails_dir: &Path) -> Result<Res
     };
 
     // Las ediciones no destructivas viven en el sidecar; se leen acá para
-    // aplicarlas a la salida. Un sidecar ausente o ilegible → sin ediciones.
-    let edits = xmp::read_sidecar(Path::new(path))
+    // aplicarlas a la salida. Un sidecar AUSENTE es «sin ediciones»; un error de
+    // LECTURA se propaga, y la foto se saltea con su motivo (en vez de exportarse
+    // sin las ediciones que sí tenía y darse por exportada bien).
+    let edits = xmp::read_sidecar_result(Path::new(path))
+        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
         .and_then(|meta| meta.develop)
         .unwrap_or_default();
 
@@ -746,6 +749,22 @@ mod tests {
         let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
 
         assert_eq!(r.edits, EditSettings::default());
+    }
+
+    #[test]
+    fn resolve_entry_con_un_sidecar_ilegible_da_error_y_no_exporta_sin_ediciones() {
+        let fotos = Temp::new("resolve-sidecar-ilegible");
+        let cache = Temp::new("resolve-sidecar-ilegible-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        // Un directorio en la ruta del sidecar: leerlo falla con un error que no
+        // es «no existe».
+        std::fs::create_dir(xmp::sidecar_path(&foto)).unwrap();
+        thumbnail::generate_image_thumbnail_in(&foto, cache.path()).unwrap();
+
+        let res = resolve_entry(&db, &ruta, cache.path());
+
+        let err = res.err().expect("un sidecar ilegible saltea la foto");
+        assert!(err.contains("No se pudo leer el sidecar"), "{err}");
     }
 
     #[test]
