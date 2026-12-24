@@ -222,6 +222,19 @@ mod tests {
         assert_eq!(short_date("   "), "");
     }
 
+    #[test]
+    fn short_date_con_texto_no_ascii_no_entra_en_panico() {
+        // El byte 10 cae dentro de una "é" (bytes 9..11): cortar por byte paniquea.
+        assert_eq!(short_date("aééééééééé"), "aééééééééé");
+        assert_eq!(short_date("  ñandú ñandú ñandú  "), "ñandú ñandú ñandú");
+    }
+
+    #[test]
+    fn short_date_con_fecha_real_y_sufijo_multibyte_recorta_la_fecha() {
+        assert_eq!(short_date("2024-05-01 ñandú"), "2024-05-01");
+        assert_eq!(short_date("2024-05-01é"), "2024-05-01");
+    }
+
     // --- meta_lines ---
 
     #[test]
@@ -247,6 +260,14 @@ mod tests {
     fn meta_lines_acota_las_estrellas_a_cinco() {
         let lines = meta_lines("2024-05-01", Some(9));
         assert_eq!(lines[1], "★★★★★");
+    }
+
+    #[test]
+    fn meta_lines_con_fecha_no_ascii_no_entra_en_panico() {
+        assert_eq!(
+            meta_lines("aééééééééé", Some(2)),
+            vec!["aééééééééé".to_string(), "★★".to_string()]
+        );
     }
 
     #[test]
