@@ -1,5 +1,5 @@
 use crate::indexer::phash;
-use image::DynamicImage;
+use image::{DynamicImage, ImageDecoder};
 use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
 use rawler::decoders::{RawDecodeParams, RawLoader};
 use rawler::rawsource::RawSource;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const THUMBNAIL_SIZE: u32 = 200;
+pub(crate) const THUMBNAIL_SIZE: u32 = 200;
 
 /// Contador para que el temporal del guardado atómico sea único por invocación.
 /// Si la misma ruta cae dos veces en un escaneo —por ejemplo, Imágenes dentro
@@ -134,13 +134,80 @@ fn ext_lower(path: &Path) -> Option<String> {
 /// celular (HEIF/HEIC/AVIF) y de cámara (RAW) terminan en la misma tubería que
 /// un JPEG. Los formatos que `image` abre nativo (jpg, png, gif, webp, bmp,
 /// tiff) siguen por `image::open`.
-fn decode_image(path: &Path) -> Result<DynamicImage, String> {
+pub(crate) fn decode_image(path: &Path) -> Result<DynamicImage, String> {
     match ext_lower(path).as_deref() {
         Some(ext) if HEIF_EXTENSIONS.contains(&ext) => decode_heif(path),
         Some(ext) if RAW_EXTENSIONS.contains(&ext) => decode_raw_preview(path),
         _ => image::open(path)
             .map_err(|e| format!("Error reading image '{}': {}", path.display(), e)),
     }
+}
+
+/// Como [`decode_image`], pero **aplicando la orientación EXIF** al decodificar un
+/// formato estándar (JPEG, TIFF, WebP…): deja los píxeles en la orientación en la
+/// que se ven, no en la del sensor. Es la que hay que usar antes de aplicar una
+/// edición y re-rasterizar (vista previa editada, original editado de la galería
+/// web): el navegador respeta la orientación EXIF al mostrar el original, así que
+/// si el render la ignorara una foto con `Orientation=6` saldría de costado con
+/// sólo tocarle el brillo, y el recorte elegiría otra región que la del editor.
+/// HEIF y RAW ya vienen orientados de su decodificador, así que caen a
+/// [`decode_image`] sin cambio.
+pub(crate) fn decode_image_oriented(path: &Path) -> Result<DynamicImage, String> {
+    match ext_lower(path).as_deref() {
+        Some(ext) if HEIF_EXTENSIONS.contains(&ext) => decode_heif(path),
+        Some(ext) if RAW_EXTENSIONS.contains(&ext) => decode_raw_preview(path),
+        _ => decode_standard_oriented(path),
+    }
+}
+
+/// Decodifica un formato que `image` abre nativo y le aplica la orientación EXIF.
+/// Los formatos sin esa metadata (PNG, GIF, BMP) usan la implementación neutra por
+/// omisión del decodificador, así que para ellos es la decodificación directa.
+fn decode_standard_oriented(path: &Path) -> Result<DynamicImage, String> {
+    // El mismo tope que usa `ImageReader` por omisión (512 MiB).
+    let max_alloc = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
+    decode_standard_oriented_capped(path, max_alloc)
+}
+
+/// Igual que [`decode_standard_oriented`], con el tope de asignación explícito para
+/// poder probarlo. `into_decoder` **no** reserva el buffer de salida contra el
+/// límite de asignación como sí hace `ImageReader::decode`: sin esta cota, una
+/// imagen que declara dimensiones enormes haría que `DynamicImage::from_decoder`
+/// intente asignar el buffer entero (hasta `isize::MAX`) antes de decodificar.
+fn decode_standard_oriented_capped(path: &Path, max_alloc: u64) -> Result<DynamicImage, String> {
+    let mut decoder = image::ImageReader::open(path)
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?
+        .with_guessed_format()
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?
+        .into_decoder()
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    if decoder.total_bytes() > max_alloc {
+        return Err(format!(
+            "Error reading image '{}': el buffer decodificado ({} bytes) supera el límite de {} bytes",
+            path.display(),
+            decoder.total_bytes(),
+            max_alloc
+        ));
+    }
+    // Como `ImageReader::decode`: además de cortar por el buffer de salida, se le
+    // pasa al decodificador el presupuesto restante (tope menos ese buffer) para
+    // acotar también sus asignaciones internas (p.ej. las del decodificador TIFF).
+    // `into_decoder` por sí solo no reserva ese presupuesto.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(max_alloc);
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    decoder
+        .set_limits(limits)
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Error reading image '{}': {}", path.display(), e))?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// Decodifica un HEIF/HEIC/AVIF con libheif a RGB de 8 bits. libheif decodifica
@@ -373,6 +440,7 @@ pub fn is_video(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::test_support::jpeg_con_orientacion;
     use image::{DynamicImage, ImageBuffer, Rgb};
 
     /// Carpeta temporal única por prueba; se borra al soltarla.
@@ -732,5 +800,55 @@ mod tests {
 
         assert!(regenerate_image_thumbnail_in(&foto, &thumbs).is_err());
         assert_eq!(std::fs::read(&previa.thumbnail_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn decodificar_orientado_sin_exif_da_la_misma_imagen_que_decodificar() {
+        let tmp = Temp::new("orientado-png");
+        let foto = guardar(&tmp.0, "a.png", 40, 20, false);
+
+        let plana = decode_image(&foto).unwrap();
+        let orientada = decode_image_oriented(&foto).unwrap();
+
+        assert_eq!(
+            (orientada.width(), orientada.height()),
+            (plana.width(), plana.height())
+        );
+        assert_eq!(orientada.to_rgb8().as_raw(), plana.to_rgb8().as_raw());
+    }
+
+    #[test]
+    fn decodificar_orientado_aplica_la_orientacion_exif_de_un_jpeg() {
+        let tmp = Temp::new("orientado-jpeg");
+        let base = guardar(&tmp.0, "base.png", 40, 20, false);
+        let jpg = tmp.0.join("o.jpg");
+        DynamicImage::ImageRgb8(image::open(&base).unwrap().to_rgb8())
+            .save(&jpg)
+            .unwrap();
+        let con_exif = jpeg_con_orientacion(&std::fs::read(&jpg).unwrap(), 6);
+        std::fs::write(&jpg, con_exif).unwrap();
+
+        let plana = decode_image(&jpg).unwrap();
+        let orientada = decode_image_oriented(&jpg).unwrap();
+
+        assert_eq!((plana.width(), plana.height()), (40, 20));
+        assert_eq!((orientada.width(), orientada.height()), (20, 40));
+    }
+
+    #[test]
+    fn el_tope_de_asignacion_rechaza_una_imagen_cuyo_buffer_lo_supera() {
+        let tmp = Temp::new("tope-asignacion");
+        let foto = guardar(&tmp.0, "chica.png", 4, 4, false);
+
+        // El buffer decodificado de 4×4 RGB ocupa 48 bytes: un tope de 10 lo rechaza.
+        let err = decode_standard_oriented_capped(&foto, 10).unwrap_err();
+        assert!(
+            err.contains("supera el límite"),
+            "mensaje inesperado: {err}"
+        );
+
+        // Con un tope generoso, la misma imagen se decodifica bien.
+        let img = decode_standard_oriented_capped(&foto, 512 * 1024 * 1024).unwrap();
+        assert_eq!((img.width(), img.height()), (4, 4));
     }
 }

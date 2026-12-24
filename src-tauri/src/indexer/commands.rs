@@ -1,6 +1,7 @@
 use crate::indexer::albums;
 use crate::indexer::capture_date;
 use crate::indexer::database::{Album, Database, GeolocatedItem, MediaFilter, MediaItem};
+use crate::indexer::edits::EditSettings;
 use crate::indexer::import;
 use crate::indexer::path_locks::with_path_lock;
 use crate::indexer::phash;
@@ -306,6 +307,123 @@ fn set_description_impl(
     )?;
 
     Ok(description)
+}
+
+/// Lee los parámetros de edición no destructiva de una imagen desde su sidecar
+/// XMP. Si no tiene ediciones (o las que tenía equivalen a no editar) devuelve los
+/// parámetros neutros, que el front interpreta como «sin editar»: muestra el
+/// original. Es una lectura tolerante: un sidecar ilegible se trata como sin
+/// ediciones (no rompe la apertura de la foto).
+#[tauri::command]
+pub fn get_edits(path: String) -> Result<EditSettings, String> {
+    // Un error de LECTURA del sidecar no es «sin ediciones». Si se tratara como
+    // neutro, el editor tomaría ese neutro como su baseline guardada y, al
+    // guardar, pisaría las ediciones reales que el sidecar sí tenía. Por eso se
+    // propaga el error; un sidecar ausente (`Ok(None)`) sí es neutro.
+    let meta = xmp::read_sidecar_result(Path::new(&path))
+        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?;
+    Ok(meta
+        .and_then(|meta| meta.develop)
+        .unwrap_or_default()
+        .normalize())
+}
+
+/// Fija los parámetros de edición no destructiva de una imagen. Normaliza antes de
+/// guardar; unos parámetros que equivalen a no editar **limpian** el campo (no
+/// dejan un `vsk:Develop` inútil en el sidecar) y el original vuelve a mostrarse
+/// tal cual. Escribe `vsk:Develop` en el sidecar XMP preservando el resto del
+/// documento —puntaje, etiquetas, descripción, fecha y lo ajeno—, de forma
+/// transaccional ([`commit_sidecar_edit`]).
+///
+/// Devuelve los parámetros **tal como quedaron guardados** (ya normalizados), para
+/// que el front muestre y propague ese valor canónico y no el crudo que mandó.
+///
+/// Las ediciones no se guardan en la cache del índice: se leen del sidecar cuando
+/// se las necesita (al abrir el visor o al exportar), así que la actualización de
+/// cache es un no-op. El original del archivo nunca se toca.
+#[tauri::command]
+pub fn set_edits(path: String, settings: EditSettings) -> Result<EditSettings, String> {
+    let normalized = settings.normalize();
+    let stored = if normalized.is_identity() {
+        None
+    } else {
+        Some(normalized)
+    };
+
+    commit_sidecar_edit(Path::new(&path), SidecarEdit::Develop(stored), || Ok(()))?;
+
+    Ok(normalized)
+}
+
+/// Renderiza la vista previa de una imagen **con sus ediciones aplicadas** y la
+/// devuelve como data URI JPEG, para mostrarla en el visor sin tocar el original.
+/// El visor sólo lo llama cuando la foto tiene ediciones; una foto sin editar se
+/// muestra directo desde su archivo. `max_edge`, si viene, limita el lado largo
+/// (la vista no necesita toda la resolución del original).
+///
+/// Corre en un hilo aparte (`spawn_blocking`): decodificar y re-encodear una foto
+/// grande no debe trabar la interfaz. El resultado se calcula con el mismo
+/// `apply` puro que usa la exportación, así que lo que se ve y lo que se exporta
+/// coinciden.
+#[tauri::command]
+pub async fn render_edited_preview(path: String, max_edge: Option<u32>) -> Result<String, String> {
+    let db = get_db();
+    tauri::async_runtime::spawn_blocking(move || {
+        render_edited_preview_checked_impl(db, &path, max_edge)
+    })
+    .await
+    .map_err(|e| format!("No se pudo renderizar la vista previa: {e}"))?
+}
+
+/// Verifica que la foto esté en el índice antes de decodificarla y devolver sus
+/// píxeles. El comando llega del frontend y, como [`delete_to_trash`], no debe
+/// poder leer cualquier archivo que el proceso pueda abrir: sólo fotos indexadas.
+/// Separado del render puro para probar la verificación con una base en memoria.
+fn render_edited_preview_checked_impl(
+    db: &Database,
+    path: &str,
+    max_edge: Option<u32>,
+) -> Result<String, String> {
+    if db
+        .get_by_path(path)
+        .map_err(|e| format!("Database error: {e}"))?
+        .is_none()
+    {
+        return Err(format!("La ruta no está en el índice: {path}"));
+    }
+    render_edited_preview_impl(path, max_edge)
+}
+
+/// El cuerpo de [`render_edited_preview`], sincrónico, para poder probarlo sin el
+/// runtime de Tauri.
+fn render_edited_preview_impl(path: &str, max_edge: Option<u32>) -> Result<String, String> {
+    use base64::Engine;
+
+    // Un error de lectura del sidecar se propaga (no se trata como «sin
+    // ediciones»): mejor que falle la vista previa a mostrar el original como si
+    // no tuviera ediciones.
+    let settings = xmp::read_sidecar_result(Path::new(path))
+        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
+        .and_then(|meta| meta.develop)
+        .unwrap_or_default();
+    let decoded = crate::indexer::thumbnail::decode_image_oriented(Path::new(path))?;
+    let mut edited = settings.apply(&decoded);
+
+    if let Some(max) = max_edge {
+        if max > 0 && (edited.width() > max || edited.height() > max) {
+            edited = edited.resize(max, max, image::imageops::FilterType::Lanczos3);
+        }
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    edited
+        .write_to(
+            &mut std::io::Cursor::new(&mut buf),
+            image::ImageFormat::Jpeg,
+        )
+        .map_err(|e| format!("No se pudo encodear la vista previa: {e}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&buf);
+    Ok(format!("data:image/jpeg;base64,{encoded}"))
 }
 
 /// El árbol de etiquetas de toda la biblioteca, para el gestor. Cada nodo trae su
@@ -2212,5 +2330,275 @@ mod tests {
 
         assert_eq!(nota_en_base(&db, &img), None);
         assert_eq!(xmp::read_sidecar(&img).unwrap().description, None);
+    }
+
+    // ── Edición no destructiva: get_edits / set_edits / render_edited_preview ──
+
+    /// Carpeta temporal única que se borra al soltarse, pase lo que pase.
+    struct CarpetaDeEdicion(PathBuf);
+
+    impl CarpetaDeEdicion {
+        fn nueva(nombre: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "vasak-gallery-edits-{nombre}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            CarpetaDeEdicion(dir)
+        }
+
+        fn ruta(&self, nombre: &str) -> String {
+            self.0.join(nombre).to_string_lossy().to_string()
+        }
+
+        /// Un PNG `w`×`h` de un solo color, escrito de verdad en disco.
+        fn png(&self, nombre: &str, w: u32, h: u32, rgb: [u8; 3]) -> String {
+            let ruta = self.ruta(nombre);
+            image::RgbImage::from_pixel(w, h, image::Rgb(rgb))
+                .save(&ruta)
+                .unwrap();
+            ruta
+        }
+    }
+
+    impl Drop for CarpetaDeEdicion {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn edicion_de_prueba() -> EditSettings {
+        EditSettings {
+            rotation: 90,
+            brightness: 1.5,
+            ..EditSettings::default()
+        }
+    }
+
+    #[test]
+    fn get_edits_sin_sidecar_devuelve_lo_neutro() {
+        let dir = CarpetaDeEdicion::nueva("sin-sidecar");
+        let ruta = dir.ruta("foto.jpg");
+        assert_eq!(get_edits(ruta), Ok(EditSettings::default()));
+    }
+
+    #[test]
+    fn get_edits_con_un_sidecar_ilegible_da_error_y_no_lo_neutro() {
+        let dir = CarpetaDeEdicion::nueva("sidecar-ilegible");
+        let ruta = dir.ruta("foto.jpg");
+        // Un directorio en la ruta del sidecar: leerlo falla con un error que no
+        // es «no existe».
+        std::fs::create_dir(xmp::sidecar_path(Path::new(&ruta))).unwrap();
+
+        let res = get_edits(ruta);
+
+        assert!(
+            res.is_err(),
+            "un sidecar ilegible no es «sin ediciones»: {res:?}"
+        );
+    }
+
+    #[test]
+    fn la_vista_previa_de_una_ruta_no_indexada_se_rechaza_aunque_el_archivo_exista() {
+        let dir = CarpetaDeEdicion::nueva("preview-no-indexada");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        let db = Database::in_memory().unwrap();
+
+        let res = render_edited_preview_checked_impl(&db, &ruta, None);
+
+        let err = res.expect_err("una ruta fuera del índice no se decodifica");
+        assert!(err.contains("no está en el índice"), "{err}");
+    }
+
+    #[test]
+    fn la_vista_previa_de_una_foto_indexada_devuelve_un_data_uri() {
+        let dir = CarpetaDeEdicion::nueva("preview-indexada");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
+
+        let res = render_edited_preview_checked_impl(&db, &ruta, None);
+
+        assert!(res.unwrap().starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[test]
+    fn set_edits_persiste_y_devuelve_lo_normalizado() {
+        let dir = CarpetaDeEdicion::nueva("persiste");
+        let ruta = dir.ruta("foto.jpg");
+        let cruda = EditSettings {
+            rotation: 450,
+            brightness: 9.0,
+            ..EditSettings::default()
+        };
+
+        let devuelto = set_edits(ruta.clone(), cruda).unwrap();
+
+        assert_eq!(devuelto, cruda.normalize());
+        assert_eq!(devuelto.rotation, 90);
+        assert_eq!(devuelto.brightness, 2.0);
+        // Lo que quedó en el sidecar es lo normalizado, y get_edits lo lee igual.
+        assert_eq!(get_edits(ruta), Ok(devuelto));
+    }
+
+    #[test]
+    fn set_edits_con_identidad_no_deja_develop_en_el_sidecar() {
+        let dir = CarpetaDeEdicion::nueva("identidad");
+        let ruta = dir.ruta("foto.jpg");
+        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        assert!(xmp::read_sidecar(Path::new(&ruta))
+            .unwrap()
+            .develop
+            .is_some());
+
+        let devuelto = set_edits(ruta.clone(), EditSettings::default()).unwrap();
+
+        assert_eq!(devuelto, EditSettings::default());
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.develop, None);
+        let crudo = xmp::read_sidecar_raw(Path::new(&ruta)).unwrap().unwrap();
+        assert!(!crudo.contains("<vsk:Develop"), "{crudo}");
+        assert_eq!(get_edits(ruta), Ok(EditSettings::default()));
+    }
+
+    #[test]
+    fn set_edits_con_algo_que_normaliza_a_neutro_tambien_limpia() {
+        let dir = CarpetaDeEdicion::nueva("neutro-normalizado");
+        let ruta = dir.ruta("foto.jpg");
+        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+
+        // 360° y un recorte de cuadro entero equivalen a no editar.
+        let casi = EditSettings {
+            rotation: 360,
+            crop: Some(crate::indexer::edits::CropRect::FULL),
+            ..EditSettings::default()
+        };
+        set_edits(ruta.clone(), casi).unwrap();
+
+        assert_eq!(xmp::read_sidecar(Path::new(&ruta)).unwrap().develop, None);
+    }
+
+    #[test]
+    fn set_edits_conserva_el_resto_del_sidecar() {
+        let dir = CarpetaDeEdicion::nueva("conserva");
+        let ruta = dir.ruta("foto.jpg");
+        let previo = xmp::XmpMetadata {
+            rating: Some(4),
+            tags: vec!["Playa".to_string()],
+            description: Some("Una nota".to_string()),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(Path::new(&ruta), &previo).unwrap();
+
+        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.rating, Some(4));
+        assert_eq!(meta.tags, vec!["Playa".to_string()]);
+        assert_eq!(meta.description.as_deref(), Some("Una nota"));
+        assert_eq!(meta.develop, Some(edicion_de_prueba()));
+    }
+
+    #[test]
+    fn set_edits_no_toca_el_archivo_original() {
+        let dir = CarpetaDeEdicion::nueva("original");
+        let ruta = dir.png("foto.png", 4, 4, [10, 20, 30]);
+        let antes = std::fs::read(&ruta).unwrap();
+
+        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+
+        assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+    }
+
+    #[test]
+    fn set_edits_en_un_directorio_inexistente_da_error() {
+        let dir = CarpetaDeEdicion::nueva("inexistente");
+        let ruta = dir.ruta("no-existe/foto.jpg");
+        assert!(set_edits(ruta, edicion_de_prueba()).is_err());
+    }
+
+    /// Decodifica un data URI JPEG y devuelve su imagen.
+    fn imagen_del_data_uri(uri: &str) -> image::DynamicImage {
+        use base64::Engine;
+        let b64 = uri
+            .strip_prefix("data:image/jpeg;base64,")
+            .unwrap_or_else(|| panic!("no es un data URI JPEG: {}", &uri[..40.min(uri.len())]));
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap()
+    }
+
+    #[test]
+    fn la_vista_previa_editada_es_un_data_uri_jpeg_con_la_edicion_aplicada() {
+        let dir = CarpetaDeEdicion::nueva("preview");
+        let ruta = dir.png("foto.png", 40, 20, [200, 200, 200]);
+        set_edits(
+            ruta.clone(),
+            EditSettings {
+                rotation: 90,
+                brightness: 0.5,
+                ..EditSettings::default()
+            },
+        )
+        .unwrap();
+
+        let uri = render_edited_preview_impl(&ruta, None).unwrap();
+        let img = imagen_del_data_uri(&uri);
+
+        // Rotada 90°: 40×20 pasa a 20×40; brillo 0.5: 200 → ~100 (JPEG tolera ±3).
+        assert_eq!((img.width(), img.height()), (20, 40));
+        let p = image::GenericImageView::get_pixel(&img, 10, 20).0;
+        assert!((p[0] as i32 - 100).abs() <= 3, "{p:?}");
+    }
+
+    #[test]
+    fn la_vista_previa_limita_el_lado_largo_a_max_edge() {
+        let dir = CarpetaDeEdicion::nueva("preview-max");
+        let ruta = dir.png("foto.png", 80, 40, [90, 90, 90]);
+        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(20)).unwrap());
+
+        assert_eq!(img.width().max(img.height()), 20);
+        // Conserva la proporción: rotada 40×80 → 10×20.
+        assert_eq!((img.width(), img.height()), (10, 20));
+    }
+
+    #[test]
+    fn la_vista_previa_no_agranda_si_cabe_en_max_edge() {
+        let dir = CarpetaDeEdicion::nueva("preview-chica");
+        let ruta = dir.png("foto.png", 16, 8, [90, 90, 90]);
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(500)).unwrap());
+        assert_eq!((img.width(), img.height()), (16, 8));
+        // max_edge 0 se ignora.
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(0)).unwrap());
+        assert_eq!((img.width(), img.height()), (16, 8));
+    }
+
+    #[test]
+    fn la_vista_previa_de_un_archivo_inexistente_da_error() {
+        let dir = CarpetaDeEdicion::nueva("preview-falta");
+        assert!(render_edited_preview_impl(&dir.ruta("falta.png"), None).is_err());
+    }
+
+    #[test]
+    fn la_vista_previa_verificada_devuelve_lo_mismo_que_su_cuerpo() {
+        // El comando usa la base global (la del usuario), que una prueba no debe
+        // tocar; se prueba la capa verificada con una base en memoria.
+        let dir = CarpetaDeEdicion::nueva("preview-async");
+        let ruta = dir.png("foto.png", 12, 12, [50, 60, 70]);
+        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        let db = Database::in_memory().unwrap();
+        sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
+
+        let esperado = render_edited_preview_impl(&ruta, Some(8)).unwrap();
+        let verificado = render_edited_preview_checked_impl(&db, &ruta, Some(8));
+
+        assert_eq!(verificado, Ok(esperado));
     }
 }

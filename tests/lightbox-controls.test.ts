@@ -84,12 +84,22 @@ describe('los botones del visor', () => {
 		// Los dos botones de culling (elegir y rechazar) también viven en el panel,
 		// como `ghost`: se afirman aparte y no entran en el grupo de superposición.
 		const isCull = (icon: string) => icon === 'object-select' || icon === 'edit-delete';
+		// El botón para abrir el editor sí va sobre la imagen (`overlay`), pero es
+		// una acción aparte de cerrar y navegar: se afirma abajo, no en el grupo base.
+		const isEditor = (icon: string) => icon === 'tool-crop';
 		const overlay = navigation.filter(
-			(b) => !isEditDate(b.props('icon')) && !isInfoToggle(b.props('icon')) && !isCull(b.props('icon'))
+			(b) =>
+				!isEditDate(b.props('icon')) &&
+				!isInfoToggle(b.props('icon')) &&
+				!isCull(b.props('icon')) &&
+				!isEditor(b.props('icon'))
 		);
 		expect(overlay.map((b) => b.props('icon'))).toEqual(['window-close', 'go-previous', 'go-next']);
 		expect(overlay.every((b) => b.props('variant') === 'overlay')).toBe(true);
 		expect(navigation.filter((b) => isEditDate(b.props('icon')))).toHaveLength(1);
+		const editor = navigation.filter((b) => isEditor(b.props('icon')));
+		expect(editor).toHaveLength(1);
+		expect(editor[0]?.props('variant')).toBe('overlay');
 		const infoToggle = navigation.filter((b) => isInfoToggle(b.props('icon')));
 		expect(infoToggle).toHaveLength(1);
 		expect(infoToggle[0]?.props('variant')).toBe('ghost');
@@ -117,6 +127,22 @@ describe('los botones del visor', () => {
 			'components.lightbox.prev',
 			'components.lightbox.next',
 		]);
+	});
+
+	test('el botón del editor está sobre la imagen, con nombre, y sólo en las fotos', async () => {
+		const items = [makeItem(1), makeItem(2, 'video')];
+		const wrapper = await openViewer(items[0] as MediaItem, items);
+
+		const editorButton = () => wrapper.findAllComponents(ActionButton).filter((b) => b.props('icon') === 'tool-crop');
+		expect(editorButton()).toHaveLength(1);
+		expect(editorButton()[0]?.props('variant')).toBe('overlay');
+		const el = editorButton()[0]?.element as HTMLElement;
+		const name = el.getAttribute('aria-label')?.trim() || el.getAttribute('title')?.trim() || el.textContent?.trim() || '';
+		expect(name).not.toBe('');
+
+		await wrapper.setProps({ currentItem: items[1] as MediaItem });
+		await nextTick();
+		expect(editorButton()).toHaveLength(0);
 	});
 
 	test('cerrar avisa a quien lo abrió', async () => {

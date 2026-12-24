@@ -148,8 +148,25 @@ pub fn write(
 ) -> Result<PathBuf, String> {
     let mut entries: Vec<SheetEntry> = Vec::with_capacity(resolved.len());
     for entry in resolved {
-        let bytes = std::fs::read(&entry.thumbnail)
+        let raw = std::fs::read(&entry.thumbnail)
             .map_err(|e| format!("No se pudo leer la miniatura: {e}"))?;
+        // Con ediciones, se decodifica la miniatura, se le aplican y se re-encodea
+        // a JPEG; sin ediciones se embebe tal cual (más rápido, sin re-encodear).
+        let bytes = if entry.has_edits() {
+            let decoded = image::load_from_memory(&raw)
+                .map_err(|e| format!("No se pudo decodificar la miniatura: {e}"))?;
+            let edited = entry.apply_edits(decoded);
+            let mut buf: Vec<u8> = Vec::new();
+            edited
+                .write_to(
+                    &mut std::io::Cursor::new(&mut buf),
+                    image::ImageFormat::Jpeg,
+                )
+                .map_err(|e| format!("No se pudo re-encodear la miniatura editada: {e}"))?;
+            buf
+        } else {
+            raw
+        };
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         entries.push(SheetEntry {
             img_src: format!("data:image/jpeg;base64,{encoded}"),

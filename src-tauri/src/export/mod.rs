@@ -28,7 +28,9 @@ pub mod contact_sheet;
 pub mod web_gallery;
 
 use crate::indexer::database::{Database, MediaItem};
-use crate::indexer::thumbnail;
+use crate::indexer::edits::EditSettings;
+use crate::indexer::{thumbnail, xmp};
+use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -85,6 +87,10 @@ pub struct ExportReport {
 pub struct Resolved {
     pub item: MediaItem,
     pub thumbnail: PathBuf,
+    /// Los parámetros de edición no destructiva de la foto, leídos de su sidecar.
+    /// Neutros (`EditSettings::default`) cuando no tiene ediciones. La exportación
+    /// los aplica a los píxeles que produce; el archivo original nunca se toca.
+    pub edits: EditSettings,
 }
 
 impl Resolved {
@@ -99,6 +105,22 @@ impl Resolved {
 
     pub fn is_video(&self) -> bool {
         self.item.media_type == "video"
+    }
+
+    /// ¿La foto tiene ediciones que cambian algo? Si no, la exportación copia o usa
+    /// la imagen tal cual, sin el costo de decodificar y aplicar.
+    pub fn has_edits(&self) -> bool {
+        !self.edits.is_identity()
+    }
+
+    /// Aplica las ediciones a una imagen ya decodificada, o la devuelve igual si no
+    /// hay ediciones (evita convertir a RGB una imagen que no cambia).
+    pub fn apply_edits(&self, image: DynamicImage) -> DynamicImage {
+        if self.has_edits() {
+            self.edits.apply(&image)
+        } else {
+            image
+        }
     }
 }
 
@@ -124,7 +146,20 @@ fn resolve_entry(db: &Database, path: &str, thumbnails_dir: &Path) -> Result<Res
             .map_err(|e| format!("No se pudo generar la miniatura: {e}"))?
     };
 
-    Ok(Resolved { item, thumbnail })
+    // Las ediciones no destructivas viven en el sidecar; se leen acá para
+    // aplicarlas a la salida. Un sidecar AUSENTE es «sin ediciones»; un error de
+    // LECTURA se propaga, y la foto se saltea con su motivo (en vez de exportarse
+    // sin las ediciones que sí tenía y darse por exportada bien).
+    let edits = xmp::read_sidecar_result(Path::new(path))
+        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
+        .and_then(|meta| meta.develop)
+        .unwrap_or_default();
+
+    Ok(Resolved {
+        item,
+        thumbnail,
+        edits,
+    })
 }
 
 /// Exporta la selección. Resuelve cada ruta contra el índice (las que no están o
@@ -240,7 +275,7 @@ pub fn extension_or_default(path: &str) -> String {
 /// imágenes en memoria y filas del índice armadas a mano.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{MediaItem, Resolved};
+    use super::{EditSettings, MediaItem, Resolved};
     use image::{DynamicImage, ImageBuffer, Rgb};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -287,6 +322,27 @@ pub(crate) mod test_support {
         path
     }
 
+    /// Inserta un segmento APP1/EXIF con `Orientation = orientacion` justo
+    /// después del SOI de un JPEG (TIFF little-endian, un solo tag).
+    pub fn jpeg_con_orientacion(jpeg: &[u8], orientacion: u16) -> Vec<u8> {
+        let mut tiff: Vec<u8> = vec![b'I', b'I', 0x2A, 0, 8, 0, 0, 0];
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // una entrada
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // cuenta
+        tiff.extend_from_slice(&orientacion.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]); // relleno del valor
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // sin IFD siguiente
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        let len = (payload.len() + 2) as u16;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
     /// Una fila del índice mínima para `path`.
     pub fn item(path: &Path, media_type: &str, created_at: &str, rating: Option<u8>) -> MediaItem {
         MediaItem {
@@ -313,6 +369,7 @@ pub(crate) mod test_support {
         Resolved {
             item: item(original, "image", created_at, rating),
             thumbnail: thumbnail.to_path_buf(),
+            edits: EditSettings::default(),
         }
     }
 }
@@ -399,6 +456,7 @@ mod tests {
         let r = Resolved {
             item: item(Path::new("/a/b/clip.mp4"), "video", "2024-01-01", None),
             thumbnail: PathBuf::from("/t.jpg"),
+            edits: EditSettings::default(),
         };
         assert_eq!(r.file_name(), "clip.mp4");
         assert!(r.is_video());
@@ -406,6 +464,7 @@ mod tests {
         let foto = Resolved {
             item: item(Path::new("/a/b/foto.jpg"), "image", "2024-01-01", None),
             thumbnail: PathBuf::from("/t.jpg"),
+            edits: EditSettings::default(),
         };
         assert!(!foto.is_video());
     }
@@ -599,5 +658,207 @@ mod tests {
                 .unwrap();
         assert_eq!(web.mode, ExportMode::Web);
         assert_eq!(web.columns, Some(3));
+    }
+
+    // --- edición no destructiva en la exportación ---
+
+    fn girada_90() -> EditSettings {
+        EditSettings {
+            rotation: 90,
+            ..EditSettings::default()
+        }
+    }
+
+    fn con_edits(edits: EditSettings) -> Resolved {
+        Resolved {
+            item: item(Path::new("/a/foto.jpg"), "image", "2024-01-01", None),
+            thumbnail: PathBuf::from("/t.jpg"),
+            edits,
+        }
+    }
+
+    #[test]
+    fn una_foto_sin_ediciones_no_las_tiene_y_apply_edits_devuelve_la_misma_imagen() {
+        let r = con_edits(EditSettings::default());
+        assert!(!r.has_edits());
+        let img = solida(6, 4, [1, 2, 3]);
+        let out = r.apply_edits(img.clone());
+        assert_eq!(out.to_rgb8(), img.to_rgb8());
+    }
+
+    #[test]
+    fn una_foto_con_ediciones_las_aplica() {
+        let r = con_edits(girada_90());
+        assert!(r.has_edits());
+        let out = r.apply_edits(solida(6, 4, [1, 2, 3]));
+        assert_eq!((out.width(), out.height()), (4, 6));
+    }
+
+    #[test]
+    fn unas_ediciones_que_normalizan_a_neutro_no_cuentan_como_ediciones() {
+        let r = con_edits(EditSettings {
+            rotation: 360,
+            ..EditSettings::default()
+        });
+        assert!(!r.has_edits());
+    }
+
+    /// Prepara una foto 40×30 indexada, con la edición dada en su sidecar.
+    fn foto_indexada(fotos: &Temp, edits: Option<EditSettings>) -> (Database, String, PathBuf) {
+        let foto = guardar_solida(fotos.path(), "roja.png", 40, 30, [255, 0, 0]);
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item(&foto, "image", "2024-05-01 10:00:00", None))
+            .unwrap();
+        if let Some(e) = edits {
+            let meta = xmp::XmpMetadata {
+                develop: Some(e),
+                ..xmp::XmpMetadata::default()
+            };
+            xmp::write_sidecar(&foto, &meta).unwrap();
+        }
+        let ruta = foto.to_string_lossy().into_owned();
+        (db, ruta, foto)
+    }
+
+    /// Resuelve la foto con su miniatura ya generada en `cache`: así `resolve_entry`
+    /// no consulta `XDG_CACHE_HOME` (que otros módulos fijan sin compartir cerrojo
+    /// y que, tocada desde acá, hace flaquear las pruebas del escáner).
+    fn resolver_sin_entorno(db: &Database, ruta: &str, foto: &Path, cache: &Path) -> Resolved {
+        thumbnail::generate_image_thumbnail_in(foto, cache).unwrap();
+        resolve_entry(db, ruta, cache).unwrap()
+    }
+
+    #[test]
+    fn resolve_entry_lee_las_ediciones_del_sidecar() {
+        let fotos = Temp::new("resolve-edits");
+        let cache = Temp::new("resolve-edits-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, Some(girada_90()));
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        assert_eq!(r.edits, girada_90());
+        assert!(r.has_edits());
+    }
+
+    #[test]
+    fn resolve_entry_sin_sidecar_no_tiene_ediciones() {
+        let fotos = Temp::new("resolve-sin-edits");
+        let cache = Temp::new("resolve-sin-edits-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        assert_eq!(r.edits, EditSettings::default());
+    }
+
+    #[test]
+    fn resolve_entry_con_un_sidecar_ilegible_da_error_y_no_exporta_sin_ediciones() {
+        let fotos = Temp::new("resolve-sidecar-ilegible");
+        let cache = Temp::new("resolve-sidecar-ilegible-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        // Un directorio en la ruta del sidecar: leerlo falla con un error que no
+        // es «no existe».
+        std::fs::create_dir(xmp::sidecar_path(&foto)).unwrap();
+        thumbnail::generate_image_thumbnail_in(&foto, cache.path()).unwrap();
+
+        let res = resolve_entry(&db, &ruta, cache.path());
+
+        let err = res.err().expect("un sidecar ilegible saltea la foto");
+        assert!(err.contains("No se pudo leer el sidecar"), "{err}");
+    }
+
+    #[test]
+    fn la_galeria_web_exporta_el_original_editado_y_no_toca_el_archivo() {
+        let fotos = Temp::new("web-edit-fotos");
+        let destino = Temp::new("web-edit-destino");
+        let cache = Temp::new("web-edit-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, Some(girada_90()));
+        let antes = std::fs::read(&foto).unwrap();
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        let raiz = web_gallery::write(destino.path(), None, &[r]).unwrap();
+
+        let exportado = std::fs::read_dir(raiz.join("originals"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let img = image::open(&exportado).unwrap();
+        // El original 40×30 salió rotado 90°.
+        assert_eq!((img.width(), img.height()), (30, 40));
+        // La miniatura también viene editada: la original es apaisada.
+        let miniatura = image::open(raiz.join("thumbs/0001.jpg")).unwrap();
+        assert!(miniatura.height() > miniatura.width());
+        // El archivo de origen quedó intacto.
+        assert_eq!(std::fs::read(&foto).unwrap(), antes);
+    }
+
+    #[test]
+    fn la_galeria_web_sin_ediciones_copia_el_original_tal_cual() {
+        let fotos = Temp::new("web-noedit-fotos");
+        let destino = Temp::new("web-noedit-destino");
+        let cache = Temp::new("web-noedit-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        let raiz = web_gallery::write(destino.path(), None, &[r]).unwrap();
+        let exportado = std::fs::read_dir(raiz.join("originals"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read(exportado).unwrap(),
+            std::fs::read(foto).unwrap()
+        );
+    }
+
+    #[test]
+    fn el_collage_muestra_la_foto_editada() {
+        let fotos = Temp::new("collage-edit-fotos");
+        let destino = Temp::new("collage-edit-destino");
+        let cache = Temp::new("collage-edit-cache");
+        let negra = EditSettings {
+            brightness: 0.0,
+            ..EditSettings::default()
+        };
+        let (db, ruta, foto) = foto_indexada(&fotos, Some(negra));
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        let salida = collage::write(destino.path(), None, &[r]).unwrap();
+
+        let img = image::open(&salida).unwrap().to_rgb8();
+        let centro = img.get_pixel(img.width() / 2, img.height() / 2).0;
+        // La foto es roja; con brillo 0 el centro de la celda queda (casi) negro.
+        assert!(
+            centro[0] < 20,
+            "el collage no aplicó la edición: {centro:?}"
+        );
+    }
+
+    #[test]
+    fn la_hoja_de_contactos_embebe_la_miniatura_editada() {
+        use base64::Engine;
+        let fotos = Temp::new("hoja-edit-fotos");
+        let destino = Temp::new("hoja-edit-destino");
+        let cache = Temp::new("hoja-edit-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, Some(girada_90()));
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        let salida = contact_sheet::write(destino.path(), None, None, &[r]).unwrap();
+
+        let html = std::fs::read_to_string(&salida).unwrap();
+        let b64 = html
+            .split("data:image/jpeg;base64,")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("hay un data URI");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let img = image::load_from_memory(&bytes).unwrap();
+        assert!(img.height() > img.width(), "la miniatura no salió girada");
     }
 }

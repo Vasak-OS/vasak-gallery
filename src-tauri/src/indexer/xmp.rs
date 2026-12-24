@@ -8,6 +8,7 @@
 //! prueban sin sembrar archivos, y el I/O (`read_sidecar`, `write_sidecar`) sólo
 //! orquesta leer/escribir y delega el formato en ellas.
 
+use crate::indexer::edits::{CropRect, EditSettings};
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
@@ -23,11 +24,16 @@ const NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const NS_DC: &str = "http://purl.org/dc/elements/1.1/";
 const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
 const NS_EXIF: &str = "http://ns.adobe.com/exif/1.0/";
+/// El namespace propio de VasakOS para la edición no destructiva: no es de otra
+/// aplicación, así que nadie más lo interpreta. Guarda los parámetros de edición
+/// (recorte, rotación, ajustes) en el mismo sidecar, sin tocar las propiedades
+/// que sí son interoperables (puntaje, etiquetas, descripción, fecha).
+const NS_VSK: &str = "https://vasak-os.github.io/ns/edit/1.0/";
 
 /// El puntaje y las etiquetas de una imagen, tal como viven en el sidecar.
 /// `rating` es `None` cuando la imagen no tiene puntaje asignado; `Some(0)` es
 /// un puntaje explícito de cero estrellas, distinto de «sin puntaje».
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct XmpMetadata {
     pub rating: Option<u8>,
     pub tags: Vec<String>,
@@ -45,6 +51,12 @@ pub struct XmpMetadata {
     /// así la nota viaja con la foto. `None` cuando no hay descripción; una nota
     /// en blanco se normaliza a `None` (se limpia el campo, no se guarda vacío).
     pub description: Option<String>,
+    /// Los parámetros de edición no destructiva (recorte, rotación, enderezado,
+    /// ajustes de color), guardados en un elemento propio `vsk:Develop`. `None`
+    /// cuando la imagen no tiene ediciones (o cuando las que tenía equivalen a no
+    /// editar): el original se muestra tal cual. No es interoperable con otras
+    /// aplicaciones; es específico de VasakOS.
+    pub develop: Option<EditSettings>,
 }
 
 /// Las propiedades XMP que el parser y el editor reconocen, identificadas por
@@ -68,6 +80,8 @@ enum Prop {
     ExifDate,
     /// `xmp:CreateDate`: la otra forma habitual de la fecha de captura.
     CreateDate,
+    /// `vsk:Develop`: los parámetros de edición no destructiva de VasakOS.
+    Develop,
     Other,
 }
 
@@ -107,9 +121,100 @@ fn classify_element(resolver: &NamespaceResolver, name: QName) -> Prop {
         Prop::ExifDate
     } else if prop_matches(&res, local, NS_XMP, "CreateDate") {
         Prop::CreateDate
+    } else if prop_matches(&res, local, NS_VSK, "Develop") {
+        Prop::Develop
     } else {
         Prop::Other
     }
+}
+
+/// Lee los parámetros de edición no destructiva de los atributos de un
+/// `vsk:Develop`. El elemento ya se identificó como propio (por URI), así que los
+/// atributos se leen por su nombre local sin volver a resolver su namespace. Un
+/// valor que no parsea deja su campo en el neutro. Devuelve `None` si, una vez
+/// normalizado, el resultado no cambia nada (equivale a no tener ediciones).
+/// Fija un borde del recorte si el valor parsea, y marca que el documento traía un
+/// recorte. Un valor ilegible deja el borde como estaba y no cuenta como recorte.
+fn set_crop_edge(edge: &mut f32, saw_crop: &mut bool, value: &str) {
+    if let Ok(v) = value.parse::<f32>() {
+        *edge = v;
+        *saw_crop = true;
+    }
+}
+
+fn read_develop_attrs(resolver: &NamespaceResolver, start: &BytesStart) -> Option<EditSettings> {
+    let mut settings = EditSettings::default();
+    let mut crop = CropRect::FULL;
+    let mut saw_crop = false;
+
+    for attr in start.attributes().flatten() {
+        let (_res, local) = resolver.resolve_attribute(attr.key);
+        let value = match attr.normalized_value(XmlVersion::Implicit1_0) {
+            Ok(v) => v.into_owned(),
+            Err(_) => attr.value.clone().into_owned(),
+        };
+        let value = value.trim();
+        // Un valor que no parsea deja el campo como está (en su neutro). Los
+        // escalares usan `unwrap_or(actual)`; los bordes del recorte van por un
+        // ayudante que, además, marca que vimos un recorte. Así cada brazo queda
+        // plano (sin `if let` anidado) y la complejidad del parseo baja.
+        match local.as_ref() {
+            "rotation" => settings.rotation = value.parse().unwrap_or(settings.rotation),
+            "straighten" => settings.straighten = value.parse().unwrap_or(settings.straighten),
+            "brightness" => settings.brightness = value.parse().unwrap_or(settings.brightness),
+            "contrast" => settings.contrast = value.parse().unwrap_or(settings.contrast),
+            "saturation" => settings.saturation = value.parse().unwrap_or(settings.saturation),
+            "cropLeft" => set_crop_edge(&mut crop.left, &mut saw_crop, value),
+            "cropTop" => set_crop_edge(&mut crop.top, &mut saw_crop, value),
+            "cropRight" => set_crop_edge(&mut crop.right, &mut saw_crop, value),
+            "cropBottom" => set_crop_edge(&mut crop.bottom, &mut saw_crop, value),
+            _ => {}
+        }
+    }
+
+    if saw_crop {
+        settings.crop = Some(crop);
+    }
+    let normalized = settings.normalize();
+    if normalized.is_identity() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// El fragmento `<vsk:Develop .../>` con los parámetros de edición como atributos.
+/// Sólo se escriben los que se apartan del neutro, más el recorte si lo hay.
+/// `ns_attrs` declara `xmlns:vsk` cuando el elemento se inyecta suelto (el editor
+/// que preserva el árbol); en el documento regenerado lo declara el
+/// `rdf:Description`, y va vacío.
+fn develop_block(ns_attrs: &str, dev: &EditSettings) -> String {
+    let dev = dev.normalize();
+    let mut attrs = String::new();
+    if !ns_attrs.is_empty() {
+        attrs.push_str(ns_attrs);
+        attrs.push(' ');
+    }
+    attrs.push_str(&format!("vsk:rotation=\"{}\"", dev.rotation));
+    if dev.straighten != 0.0 {
+        attrs.push_str(&format!(" vsk:straighten=\"{}\"", dev.straighten));
+    }
+    if dev.brightness != 1.0 {
+        attrs.push_str(&format!(" vsk:brightness=\"{}\"", dev.brightness));
+    }
+    if dev.contrast != 1.0 {
+        attrs.push_str(&format!(" vsk:contrast=\"{}\"", dev.contrast));
+    }
+    if dev.saturation != 1.0 {
+        attrs.push_str(&format!(" vsk:saturation=\"{}\"", dev.saturation));
+    }
+    if let Some(c) = dev.crop {
+        attrs.push_str(&format!(
+            " vsk:cropLeft=\"{}\" vsk:cropTop=\"{}\" vsk:cropRight=\"{}\" vsk:cropBottom=\"{}\"",
+            c.left, c.top, c.right, c.bottom
+        ));
+    }
+    format!("   <vsk:Develop {attrs}/>\n")
 }
 
 /// El contenido de texto de un nodo, decodificado a `String`. Sólo se
@@ -267,6 +372,12 @@ pub fn build_xmp(meta: &XmpMetadata) -> String {
     if let Some(text) = normalize_description(meta.description.as_deref()) {
         body.push_str(&description_block("", &text));
     }
+    // Los parámetros de edición no destructiva, sólo si cambian algo.
+    if let Some(dev) = &meta.develop {
+        if !dev.is_identity() {
+            body.push_str(&develop_block("", dev));
+        }
+    }
 
     format!(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
@@ -276,7 +387,8 @@ pub fn build_xmp(meta: &XmpMetadata) -> String {
     xmlns:xmp=\"{NS_XMP}\"\n\
     xmlns:dc=\"{NS_DC}\"\n\
     xmlns:exif=\"{NS_EXIF}\"\n\
-    xmlns:lr=\"{NS_LR}\">\n\
+    xmlns:lr=\"{NS_LR}\"\n\
+    xmlns:vsk=\"{NS_VSK}\">\n\
 {body}  </rdf:Description>\n\
  </rdf:RDF>\n\
 </x:xmpmeta>\n\
@@ -379,6 +491,8 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     // ya se tomó la variante `x-default` (que gana sobre cualquier otra lengua).
     let mut description: Option<String> = None;
     let mut desc_has_default = false;
+    // Los parámetros de edición no destructiva, de `vsk:Develop` (el primero gana).
+    let mut develop: Option<EditSettings> = None;
 
     // En qué contenedor de tags y en qué texto estamos parados.
     let mut in_subject = false;
@@ -433,16 +547,25 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     li_text.clear();
                     li_is_default = in_dc_description && li_lang_is_default(&e);
                 }
+                Prop::Develop => {
+                    if develop.is_none() {
+                        develop = read_develop_attrs(reader.resolver(), &e);
+                    }
+                }
                 Prop::Other => {}
             },
             Ok(Event::Empty(e)) => {
                 // Un `rdf:Description` autocontenido puede llevar el puntaje y la
                 // fecha como atributos y no tener hijos.
-                if classify_element(reader.resolver(), e.name()) == Prop::Description {
+                let kind = classify_element(reader.resolver(), e.name());
+                if kind == Prop::Description {
                     if rating.is_none() {
                         rating = rating_from_attrs(reader.resolver(), &e);
                     }
                     read_date_attrs(reader.resolver(), &e, &mut exif_date, &mut create_date);
+                } else if kind == Prop::Develop && develop.is_none() {
+                    // La edición se escribe como elemento vacío (`<vsk:Develop .../>`).
+                    develop = read_develop_attrs(reader.resolver(), &e);
                 }
             }
             Ok(Event::Text(e)) => {
@@ -540,7 +663,7 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     li_text.clear();
                     li_is_default = false;
                 }
-                Prop::Description | Prop::Other => {}
+                Prop::Description | Prop::Develop | Prop::Other => {}
             },
             Ok(Event::Eof) => break,
             // Comentarios, PIs, declaración y demás: se ignoran.
@@ -559,6 +682,7 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
         tags,
         capture_date: exif_date.or(create_date),
         description,
+        develop,
     }
 }
 
@@ -668,12 +792,15 @@ pub fn write_sidecar_atomic(image_path: &Path, xml: &str) -> io::Result<()> {
 /// que se normaliza a vacío— quita la descripción. El valor de `CaptureDate` es la
 /// fecha ya formateada para XMP (ISO 8601, posiblemente truncada: `YYYY`,
 /// `YYYY-MM` o `YYYY-MM-DDTHH:MM:SS`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SidecarEdit {
     Rating(Option<u8>),
     Tags(Vec<String>),
     CaptureDate(Option<String>),
     Description(Option<String>),
+    /// Fija (o quita, con `None` o con unos parámetros que equivalen a no editar)
+    /// los parámetros de edición no destructiva en `vsk:Develop`.
+    Develop(Option<EditSettings>),
 }
 
 /// Aplica una edición al documento XMP **preservando el resto del árbol**: toca
@@ -699,6 +826,9 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
         SidecarEdit::Tags(tags) => meta.tags = tags.clone(),
         SidecarEdit::CaptureDate(date) => meta.capture_date = date.clone(),
         SidecarEdit::Description(text) => meta.description = text.clone(),
+        SidecarEdit::Develop(settings) => {
+            meta.develop = settings.as_ref().copied().filter(|s| !s.is_identity());
+        }
     }
     build_xmp(&meta)
 }
@@ -708,12 +838,14 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
 /// nuevo dentro del primer `rdf:Description`. Devuelve `None` cuando no puede
 /// (XML mal formado o sin `rdf:Description`), para que [`update_xmp`] regenere.
 fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
-    let (replace_rating, replace_tags, replace_date, replace_description) = match edit {
-        SidecarEdit::Rating(_) => (true, false, false, false),
-        SidecarEdit::Tags(_) => (false, true, false, false),
-        SidecarEdit::CaptureDate(_) => (false, false, true, false),
-        SidecarEdit::Description(_) => (false, false, false, true),
-    };
+    let (replace_rating, replace_tags, replace_date, replace_description, replace_develop) =
+        match edit {
+            SidecarEdit::Rating(_) => (true, false, false, false, false),
+            SidecarEdit::Tags(_) => (false, true, false, false, false),
+            SidecarEdit::CaptureDate(_) => (false, false, true, false, false),
+            SidecarEdit::Description(_) => (false, false, false, true, false),
+            SidecarEdit::Develop(_) => (false, false, false, false, true),
+        };
 
     let mut reader = NsReader::from_str(existing);
     let mut writer = Writer::new(Vec::new());
@@ -745,6 +877,7 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     replace_tags,
                     replace_date,
                     replace_description,
+                    replace_develop,
                 ) {
                     skip_depth = 1;
                     continue;
@@ -782,6 +915,7 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     replace_tags,
                     replace_date,
                     replace_description,
+                    replace_develop,
                 ) {
                     continue;
                 }
@@ -838,11 +972,13 @@ fn is_replaced(
     replace_tags: bool,
     replace_date: bool,
     replace_description: bool,
+    replace_develop: bool,
 ) -> bool {
     (replace_rating && kind == Prop::Rating)
         || (replace_tags && matches!(kind, Prop::Subject | Prop::Hierarchical))
         || (replace_date && matches!(kind, Prop::ExifDate | Prop::CreateDate))
         || (replace_description && kind == Prop::DcDescription)
+        || (replace_develop && kind == Prop::Develop)
 }
 
 /// Reescribe el `<rdf:Description ...>` de apertura: saca el atributo canónico de
@@ -941,6 +1077,14 @@ fn write_injected(writer: &mut Writer<Vec<u8>>, edit: &SidecarEdit) {
                 out.extend_from_slice(description_block(&ns, &text).as_bytes());
             }
         }
+        // Los parámetros de edición, con su namespace canónico. Unos parámetros que
+        // equivalen a no editar (o `None`) no inyectan nada: el viejo ya se descartó.
+        SidecarEdit::Develop(settings) => {
+            if let Some(dev) = settings.as_ref().filter(|s| !s.is_identity()) {
+                let ns = format!("xmlns:vsk=\"{NS_VSK}\"");
+                out.extend_from_slice(develop_block(&ns, dev).as_bytes());
+            }
+        }
     }
 }
 
@@ -960,6 +1104,7 @@ mod tests {
             tags: tags(t),
             capture_date: None,
             description: None,
+            develop: None,
         }
     }
 
@@ -1423,6 +1568,7 @@ mod tests {
             tags: limpio,
             capture_date: None,
             description: None,
+            develop: None,
         });
         assert_eq!(parse_xmp(&xml).tags, tags(&["ab"]));
     }
@@ -1932,6 +2078,7 @@ mod tests {
             tags: tags(t),
             capture_date: Some(fecha.to_string()),
             description: None,
+            develop: None,
         }
     }
 
@@ -2095,6 +2242,7 @@ mod tests {
             tags: Vec::new(),
             capture_date: None,
             description: Some(texto.to_string()),
+            develop: None,
         }
     }
 
@@ -2321,6 +2469,7 @@ mod tests {
             tags: tags(&["a", "b"]),
             capture_date: None,
             description: Some("nota".into()),
+            develop: None,
         };
         assert_eq!(parse_xmp(&build_xmp(&m)), m);
     }
@@ -2554,5 +2703,223 @@ mod tests {
     fn sin_sidecar_previo_la_descripcion_crea_uno_nuevo() {
         let xml = update_xmp("", &SidecarEdit::Description(Some("Primera".into())));
         assert_eq!(parse_xmp(&xml), con_descripcion("Primera"));
+    }
+
+    // ── vsk:Develop: la edición no destructiva en el sidecar ──────────────────
+
+    fn edicion() -> EditSettings {
+        EditSettings {
+            rotation: 90,
+            straighten: 3.5,
+            crop: Some(CropRect {
+                left: 0.1,
+                top: 0.2,
+                right: 0.9,
+                bottom: 0.8,
+            }),
+            brightness: 1.25,
+            contrast: 0.75,
+            saturation: 1.5,
+        }
+    }
+
+    fn con_edicion(dev: Option<EditSettings>) -> XmpMetadata {
+        XmpMetadata {
+            develop: dev,
+            ..XmpMetadata::default()
+        }
+    }
+
+    #[test]
+    fn el_xmp_con_edicion_escribe_el_bloque_con_el_namespace_vsk() {
+        let xml = build_xmp(&con_edicion(Some(edicion())));
+        assert!(xml.contains(&format!(r#"xmlns:vsk="{NS_VSK}""#)), "{xml}");
+        assert!(xml.contains("<vsk:Develop "), "{xml}");
+        assert!(xml.contains(r#"vsk:rotation="90""#), "{xml}");
+        assert!(xml.contains(r#"vsk:straighten="3.5""#), "{xml}");
+        assert!(xml.contains(r#"vsk:brightness="1.25""#), "{xml}");
+        assert!(xml.contains(r#"vsk:contrast="0.75""#), "{xml}");
+        assert!(xml.contains(r#"vsk:saturation="1.5""#), "{xml}");
+        assert!(xml.contains(r#"vsk:cropLeft="0.1""#), "{xml}");
+        assert!(xml.contains(r#"vsk:cropBottom="0.8""#), "{xml}");
+    }
+
+    #[test]
+    fn la_edicion_hace_ida_y_vuelta_por_build_y_parse() {
+        let m = con_edicion(Some(edicion()));
+        assert_eq!(parse_xmp(&build_xmp(&m)).develop, Some(edicion()));
+    }
+
+    #[test]
+    fn el_bloque_omite_lo_que_esta_en_su_valor_neutro() {
+        let dev = EditSettings {
+            rotation: 180,
+            ..EditSettings::default()
+        };
+        let xml = build_xmp(&con_edicion(Some(dev)));
+        assert!(xml.contains(r#"vsk:rotation="180""#), "{xml}");
+        for ausente in ["straighten", "brightness", "contrast", "saturation", "crop"] {
+            assert!(
+                !xml.contains(&format!("vsk:{ausente}")),
+                "{ausente}:\n{xml}"
+            );
+        }
+        assert_eq!(parse_xmp(&xml).develop, Some(dev));
+    }
+
+    #[test]
+    fn una_edicion_identidad_no_escribe_nada_y_se_lee_como_none() {
+        let xml = build_xmp(&con_edicion(Some(EditSettings::default())));
+        assert!(!xml.contains("<vsk:Develop"), "{xml}");
+        assert_eq!(parse_xmp(&xml).develop, None);
+        assert_eq!(parse_xmp(&build_xmp(&con_edicion(None))).develop, None);
+    }
+
+    #[test]
+    fn un_sidecar_sin_edicion_se_lee_con_develop_none() {
+        assert_eq!(parse_xmp(DIGIKAM).develop, None);
+        assert_eq!(parse_xmp("").develop, None);
+    }
+
+    #[test]
+    fn parse_normaliza_valores_fuera_de_rango_de_la_edicion() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}" xmlns:vsk="{NS_VSK}"><rdf:Description><vsk:Develop vsk:rotation="450" vsk:straighten="99" vsk:brightness="9"/></rdf:Description></rdf:RDF>"#
+        );
+        let dev = parse_xmp(&xml).develop.expect("hay edición");
+        assert_eq!(dev.rotation, 90);
+        assert_eq!(dev.straighten, 45.0);
+        assert_eq!(dev.brightness, 2.0);
+    }
+
+    #[test]
+    fn un_valor_ilegible_de_la_edicion_deja_su_campo_en_el_neutro() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}" xmlns:vsk="{NS_VSK}"><rdf:Description><vsk:Develop vsk:rotation="girado" vsk:straighten="x" vsk:brightness="y" vsk:contrast="z" vsk:saturation="w" vsk:cropLeft="q" vsk:cropTop="t" vsk:cropRight="r" vsk:cropBottom="b"/></rdf:Description></rdf:RDF>"#
+        );
+        // Todo ilegible: equivale a no tener edición.
+        assert_eq!(parse_xmp(&xml).develop, None);
+    }
+
+    #[test]
+    fn el_elemento_con_cuerpo_tambien_se_lee() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}" xmlns:vsk="{NS_VSK}"><rdf:Description><vsk:Develop vsk:rotation="270"></vsk:Develop></rdf:Description></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&xml).develop.map(|d| d.rotation), Some(270));
+    }
+
+    #[test]
+    fn el_primer_develop_gana() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}" xmlns:vsk="{NS_VSK}"><rdf:Description><vsk:Develop vsk:rotation="90"/><vsk:Develop vsk:rotation="180"/></rdf:Description></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&xml).develop.map(|d| d.rotation), Some(90));
+    }
+
+    #[test]
+    fn un_develop_en_otro_namespace_se_ignora() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}" xmlns:vsk="https://otro.example/ns/"><rdf:Description><vsk:Develop vsk:rotation="90"/></rdf:Description></rdf:RDF>"#
+        );
+        assert_eq!(parse_xmp(&xml).develop, None);
+    }
+
+    #[test]
+    fn editar_develop_conserva_lo_ajeno_las_etiquetas_y_el_puntaje() {
+        let xml = update_xmp(REGIONES, &SidecarEdit::Develop(Some(edicion())));
+        assert_conserva_lo_ajeno(&xml);
+        let m = parse_xmp(&xml);
+        assert_eq!(m.develop, Some(edicion()));
+        assert_eq!(m.rating, Some(2));
+        assert_eq!(m.tags, tags(&["Fiesta"]));
+        assert_eq!(m.description.as_deref(), Some("Foto de la fiesta"));
+    }
+
+    #[test]
+    fn editar_develop_en_digikam_conserva_la_jerarquia_y_la_fecha() {
+        let antes = parse_xmp(DIGIKAM);
+        let xml = update_xmp(DIGIKAM, &SidecarEdit::Develop(Some(edicion())));
+        assert!(xml.contains("Lugares|Playa"), "{xml}");
+        assert!(xml.contains("digiKam"), "{xml}");
+        let m = parse_xmp(&xml);
+        assert_eq!(m.develop, Some(edicion()));
+        assert_eq!(XmpMetadata { develop: None, ..m }, antes);
+    }
+
+    #[test]
+    fn cambiar_el_puntaje_no_toca_la_edicion() {
+        let con = update_xmp(REGIONES, &SidecarEdit::Develop(Some(edicion())));
+        let xml = update_xmp(&con, &SidecarEdit::Rating(Some(5)));
+        let m = parse_xmp(&xml);
+        assert_eq!(m.rating, Some(5));
+        assert_eq!(m.develop, Some(edicion()));
+    }
+
+    #[test]
+    fn editar_develop_dos_veces_reemplaza_y_no_duplica() {
+        let uno = update_xmp(REGIONES, &SidecarEdit::Develop(Some(edicion())));
+        let otra = EditSettings {
+            rotation: 270,
+            ..EditSettings::default()
+        };
+        let dos = update_xmp(&uno, &SidecarEdit::Develop(Some(otra)));
+        assert_eq!(dos.matches("<vsk:Develop").count(), 1, "{dos}");
+        assert_eq!(parse_xmp(&dos).develop, Some(otra));
+        assert_conserva_lo_ajeno(&dos);
+    }
+
+    #[test]
+    fn develop_none_o_identidad_quita_la_edicion_y_conserva_el_resto() {
+        let con = update_xmp(REGIONES, &SidecarEdit::Develop(Some(edicion())));
+        for quitar in [
+            SidecarEdit::Develop(None),
+            SidecarEdit::Develop(Some(EditSettings::default())),
+        ] {
+            let xml = update_xmp(&con, &quitar);
+            assert!(!xml.contains("<vsk:Develop"), "{xml}");
+            assert_eq!(parse_xmp(&xml).develop, None);
+            assert_conserva_lo_ajeno(&xml);
+            assert_eq!(parse_xmp(&xml).rating, Some(2));
+        }
+    }
+
+    #[test]
+    fn develop_sobre_un_sidecar_nuevo_lo_crea() {
+        let xml = update_xmp("", &SidecarEdit::Develop(Some(edicion())));
+        assert_eq!(parse_xmp(&xml).develop, Some(edicion()));
+    }
+
+    #[test]
+    fn regenerar_con_develop_rescata_el_resto_de_un_xml_roto() {
+        let roto = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF_URI}" xmlns:dc="http://purl.org/dc/elements/1.1/"><rdf:Description><dc:description><rdf:Alt><rdf:li xml:lang="x-default">Rescatada</rdf:li></rdf:Alt></dc:description></rdf:Descript"#
+        );
+        let xml = update_xmp(&roto, &SidecarEdit::Develop(Some(edicion())));
+        let m = parse_xmp(&xml);
+        assert_eq!(m.develop, Some(edicion()));
+        assert_eq!(m.description.as_deref(), Some("Rescatada"));
+    }
+
+    #[test]
+    fn regenerar_develop_identidad_o_none_no_escribe_el_bloque() {
+        let con = build_xmp(&con_edicion(Some(edicion())));
+        // Rompe el XML para forzar el camino de regeneración.
+        let roto = format!("{con}<a><b></a></b>");
+        for quitar in [
+            SidecarEdit::Develop(None),
+            SidecarEdit::Develop(Some(EditSettings::default())),
+        ] {
+            let xml = update_xmp(&roto, &quitar);
+            assert!(!xml.contains("<vsk:Develop"), "{xml}");
+        }
+    }
+
+    #[test]
+    fn la_edicion_sobrevive_al_disco() {
+        let t = Temporal::nuevo("develop");
+        let img = t.imagen("foto.jpg");
+        write_sidecar(&img, &con_edicion(Some(edicion()))).unwrap();
+        assert_eq!(read_sidecar(&img).and_then(|m| m.develop), Some(edicion()));
     }
 }

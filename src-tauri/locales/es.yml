@@ -278,6 +278,21 @@ components:
       decode: Codec no soportado por el WebView
       format: Formato no soportado por el WebView
       unknown: Error desconocido al reproducir el video
+  editor:
+    title: Editar
+    undo: Deshacer
+    redo: Rehacer
+    reset: Volver al original
+    cancel: Cancelar
+    save: Guardar
+    rotateLeft: Girar a la izquierda
+    rotateRight: Girar a la derecha
+    straighten: Enderezar
+    crop: Recorte
+    aspectFree: Libre
+    brightness: Brillo
+    contrast: Contraste
+    saturation: Saturación
 
 months:
   long:
@@ -320,6 +335,8 @@ notifications:
   descriptionError: 'No se pudo guardar la descripción: {0}'
   captureDateError: 'No se pudo guardar la fecha: {0}'
   shiftDatesError: 'No se pudieron desplazar las fechas: {0}'
+  editsLoadError: 'No se pudieron cargar las ediciones: {0}'
+  editsSaveError: 'No se pudieron guardar las ediciones: {0}'
 windowControls:
   minimize: Minimizar
   maximize: Maximizar
