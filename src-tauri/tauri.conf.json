@@ -69,5 +69,10 @@
     "icon": [
       "icons/icon.png"
     ]
+  },
+  "plugins": {
+    "opener": {
+      "requireLiteralLeadingDot": false
+    }
   }
 }
