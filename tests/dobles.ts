@@ -135,14 +135,19 @@ export async function invoke(comando: string, args?: unknown) {
 /** Cada dirección o ruta que se pidió abrir con el sistema, en orden. */
 export const abiertos: string[] = [];
 
-/** Abrir con el programa del sistema: en una prueba no abre nada, sólo anota. */
-export async function open(ruta: string) {
-	abiertos.push(ruta);
-}
+/** Lo mismo, pero dice por cuál función del plugin opener se pidió. */
+export const abiertosConOpener: { via: 'openPath' | 'openUrl'; destino: string }[] = [];
 
-/** `openPath` del plugin opener: como `open`, anota la ruta y no abre nada. */
+/** `openPath` del plugin opener: anota la ruta y no abre nada. */
 export async function openPath(ruta: string) {
 	abiertos.push(ruta);
+	abiertosConOpener.push({ via: 'openPath', destino: ruta });
+}
+
+/** `openUrl` del plugin opener: anota la dirección y no abre nada. */
+export async function openUrl(url: string) {
+	abiertos.push(url);
+	abiertosConOpener.push({ via: 'openUrl', destino: url });
 }
 
 export async function writeConfig(_clave: string, _valor: unknown) {}
@@ -215,6 +220,7 @@ export async function getSymbolSource(nombre: string) {
 export function olvidarTodo() {
 	laVentanaRecibio.length = 0;
 	abiertos.length = 0;
+	abiertosConOpener.length = 0;
 	configuracion = {};
 	respuestas.clear();
 	invocaciones.length = 0;

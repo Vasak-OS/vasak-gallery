@@ -20,7 +20,7 @@
  * ahí la convierte en un fragmento y se pierde la raíz.
  */
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import { open as shellOpen } from '@tauri-apps/plugin-shell';
+import { openPath, openUrl } from '@tauri-apps/plugin-opener';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import {
 	ActionButton,
@@ -251,7 +251,7 @@ function onVideoError(e: Event) {
 async function openWithSystem() {
 	if (!props.currentItem) return;
 	try {
-		await shellOpen(props.currentItem.original_path);
+		await openPath(props.currentItem.original_path);
 	} catch (err) {
 		console.error('Failed to open with system player:', err);
 	}
@@ -721,7 +721,7 @@ async function openInMap() {
 	const c = photoMeta.value?.coordinates;
 	if (!c) return;
 	try {
-		await shellOpen(openStreetMapUrl(c.lat, c.lon));
+		await openUrl(openStreetMapUrl(c.lat, c.lon));
 	} catch (err) {
 		console.error('No se pudo abrir el mapa:', err);
 	}
