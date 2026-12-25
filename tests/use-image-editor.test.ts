@@ -513,8 +513,11 @@ describe('useImageEditor', () => {
 		expect(ed.isSaving.value).toBe(false);
 	});
 
-	test('save manda como base la baseline cargada para que el backend detecte conflictos', async () => {
-		responderInvoke('get_edits', edits({ rotation: 90 }));
+	test('save manda como base el valor crudo que devolvió get_edits, no el normalizado por JS', async () => {
+		// Un recorte más angosto que MIN_CROP: normalizeEdits lo ensancha.
+		const crudo = edits({ crop: { left: 0.5, top: 0.1, right: 0.503, bottom: 0.9 } });
+		expect(normalizeEdits(crudo)).not.toEqual(crudo);
+		responderInvoke('get_edits', crudo);
 		responderInvoke('set_edits', edits({ rotation: 180 }));
 		const ed = useImageEditor();
 		await ed.load('/fotos/a.jpg');
@@ -522,13 +525,25 @@ describe('useImageEditor', () => {
 
 		await ed.save('/fotos/a.jpg');
 
-		expect(argumentosDe('set_edits')).toEqual([
-			{
-				path: '/fotos/a.jpg',
-				settings: edits({ rotation: 180 }),
-				base: edits({ rotation: 90 }),
-			},
-		]);
+		const [args] = argumentosDe('set_edits') as { base: EditSettings }[];
+		expect(args.base).toEqual(crudo);
+		expect(args.base).not.toEqual(normalizeEdits(crudo));
+	});
+
+	test('tras guardar, la baseline del próximo guardado es el valor crudo que devolvió set_edits', async () => {
+		const crudo = edits({ rotation: 90, crop: { left: 0.5, top: 0.1, right: 0.503, bottom: 0.9 } });
+		expect(normalizeEdits(crudo)).not.toEqual(crudo);
+		responderInvoke('set_edits', crudo);
+		const ed = useImageEditor();
+		ed.setRotation(90);
+		await ed.save('/fotos/a.jpg');
+
+		ed.setRotation(180);
+		await ed.save('/fotos/a.jpg');
+
+		const llamadas = argumentosDe('set_edits') as { base: EditSettings }[];
+		expect(llamadas.length).toBe(2);
+		expect(llamadas[1].base).toEqual(crudo);
 	});
 
 	test('mientras guarda, isSaving está activo', async () => {

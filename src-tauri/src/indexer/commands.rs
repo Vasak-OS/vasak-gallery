@@ -335,6 +335,21 @@ pub(crate) const EDITS_CONFLICT_MSG: &str =
     "Las ediciones cambiaron en disco desde que se abrió el editor; recargá las \
      ediciones antes de guardar para no pisar un cambio reciente.";
 
+/// La forma canónica de una baseline para compararla en la concurrencia optimista.
+/// Una edición que no cambia nada (identidad, con la tolerancia de `is_identity`)
+/// se colapsa a lo neutro —igual que `set_edits`, que para ella **no** deja un
+/// `vsk:Develop` en el sidecar—; el resto se normaliza. Así los dos lados de la
+/// comparación viven en el mismo espacio: una edición casi-neutra que el editor
+/// cargó (p.ej. `brightness` 1.00005, que `is_identity` tolera) no finge un
+/// conflicto contra un sidecar que, por ser identidad, no guardó nada.
+fn canonical_baseline(settings: EditSettings) -> EditSettings {
+    if settings.is_identity() {
+        EditSettings::default()
+    } else {
+        settings.normalize()
+    }
+}
+
 /// Fija los parámetros de edición no destructiva de una imagen. Normaliza antes de
 /// guardar; unos parámetros que equivalen a no editar **limpian** el campo (no
 /// dejan un `vsk:Develop` inútil en el sidecar) y el original vuelve a mostrarse
@@ -372,19 +387,20 @@ pub fn set_edits(
     };
     // La baseline del editor, en forma canónica, para compararla contra lo que el
     // sidecar tiene ahora (leído bajo el candado, dentro del `plan`).
-    let base = base.normalize();
+    let base = canonical_baseline(base);
 
     commit_sidecar_change(
         Path::new(&path),
         move |previous| {
-            // El `vsk:Develop` que el sidecar tiene AHORA, en forma canónica. Un
-            // sidecar ausente o sin ediciones es lo neutro. (`previous` ya trae
-            // propagado cualquier error de lectura: un sidecar ilegible no llega
-            // hasta acá, falla antes.)
-            let current = xmp::parse_xmp(previous.unwrap_or(""))
-                .develop
-                .unwrap_or_default()
-                .normalize();
+            // El `vsk:Develop` que el sidecar tiene AHORA, en la misma forma
+            // canónica que `base`. Un sidecar ausente o sin ediciones es lo neutro.
+            // (`previous` ya trae propagado cualquier error de lectura: un sidecar
+            // ilegible no llega hasta acá, falla antes.)
+            let current = canonical_baseline(
+                xmp::parse_xmp(previous.unwrap_or(""))
+                    .develop
+                    .unwrap_or_default(),
+            );
             if current != base {
                 return Err(EDITS_CONFLICT_MSG.to_string());
             }
@@ -2609,6 +2625,25 @@ mod tests {
 
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
         assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+    }
+
+    #[test]
+    fn set_edits_con_una_edicion_casi_neutra_no_da_falso_conflicto_al_guardar_de_nuevo() {
+        let dir = CarpetaDeEdicion::nueva("casi-neutra");
+        let ruta = dir.ruta("foto.jpg");
+        // Dentro de la tolerancia de `is_identity` pero que `normalize` no colapsa.
+        let casi = EditSettings {
+            brightness: 1.00005,
+            ..EditSettings::default()
+        };
+        let base = set_edits(ruta.clone(), casi, EditSettings::default()).unwrap();
+        // No dejó `vsk:Develop`: en disco es lo neutro.
+        assert_eq!(xmp::read_sidecar(Path::new(&ruta)).unwrap().develop, None);
+
+        // El editor cargó lo que devolvió el guardado; guardar otra vez no choca.
+        let res = set_edits(ruta.clone(), edicion_de_prueba(), base);
+
+        assert_eq!(res, Ok(edicion_de_prueba().normalize()));
     }
 
     #[test]

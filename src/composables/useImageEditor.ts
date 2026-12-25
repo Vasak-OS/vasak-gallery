@@ -338,6 +338,15 @@ export function useImageEditor() {
 	const history = ref<History<EditSettings>>(historyInit({ ...DEFAULT_EDITS }));
 	/** Lo último que quedó guardado, para saber si hay cambios sin guardar. */
 	const saved = ref<EditSettings>({ ...DEFAULT_EDITS });
+	/**
+	 * El valor **crudo** que devolvió el backend (`get_edits` al cargar, `set_edits`
+	 * al guardar), sin la normalización de JS. Es lo que se manda como `base` del
+	 * guardado: el backend compara la baseline contra el sidecar en su propio espacio
+	 * de `f32`, así que una normalización distinta de JS (p.ej. el ancho mínimo de
+	 * recorte, que redondea un borde distinto que Rust) no debe mover la baseline y
+	 * fingir un conflicto. `saved` queda para `isDirty` y la vista.
+	 */
+	const baseline = ref<EditSettings>({ ...DEFAULT_EDITS });
 	const isSaving = ref(false);
 	/** `true` mientras se cargan los parámetros guardados (antes, no hay con qué editar). */
 	const isLoading = ref(false);
@@ -393,6 +402,8 @@ export function useImageEditor() {
 			const edits = await invoke<EditSettings>('get_edits', { path });
 			// Una carga más nueva ya empezó: este resultado quedó viejo, no se aplica.
 			if (token !== loadToken) return;
+			// La baseline que se mandará al guardar es el valor crudo del backend.
+			baseline.value = edits;
 			const normalized = normalizeEdits(edits);
 			history.value = historyInit(normalized);
 			saved.value = normalized;
@@ -403,6 +414,7 @@ export function useImageEditor() {
 			loadError.value = true;
 			history.value = historyInit({ ...DEFAULT_EDITS });
 			saved.value = { ...DEFAULT_EDITS };
+			baseline.value = { ...DEFAULT_EDITS };
 			notify(t('notifications.editsLoadError').replace('{0}', String(error)), 'error');
 		} finally {
 			// Sólo la carga vigente baja la bandera: una vieja que vuelve tarde no
@@ -418,14 +430,17 @@ export function useImageEditor() {
 		if (busy.value) return false;
 		isSaving.value = true;
 		try {
-			// `base` es la baseline cargada (lo que el editor cree que hay en disco):
-			// el backend rechaza el guardado si el sidecar cambió desde entonces, para
-			// no pisar un cambio de otra instancia (concurrencia optimista).
+			// `base` es la baseline cruda del backend (lo que el editor cree que hay en
+			// disco): el backend rechaza el guardado si el sidecar cambió desde
+			// entonces, para no pisar un cambio de otra instancia (concurrencia
+			// optimista).
 			const stored = await invoke<EditSettings>('set_edits', {
 				path,
 				settings: normalizeEdits(current.value),
-				base: saved.value,
+				base: baseline.value,
 			});
+			// El valor crudo guardado pasa a ser la baseline del próximo guardado.
+			baseline.value = stored;
 			const normalized = normalizeEdits(stored);
 			history.value = historyInit(normalized);
 			saved.value = normalized;
