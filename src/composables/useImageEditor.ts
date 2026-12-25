@@ -418,9 +418,13 @@ export function useImageEditor() {
 		if (busy.value) return false;
 		isSaving.value = true;
 		try {
+			// `base` es la baseline cargada (lo que el editor cree que hay en disco):
+			// el backend rechaza el guardado si el sidecar cambió desde entonces, para
+			// no pisar un cambio de otra instancia (concurrencia optimista).
 			const stored = await invoke<EditSettings>('set_edits', {
 				path,
 				settings: normalizeEdits(current.value),
+				base: saved.value,
 			});
 			const normalized = normalizeEdits(stored);
 			history.value = historyInit(normalized);

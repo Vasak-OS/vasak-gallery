@@ -502,11 +502,33 @@ describe('useImageEditor', () => {
 
 		expect(ok).toBe(true);
 		expect(argumentosDe('set_edits')).toEqual([
-			{ path: '/fotos/a.jpg', settings: edits({ rotation: 90 }) },
+			{
+				path: '/fotos/a.jpg',
+				settings: edits({ rotation: 90 }),
+				base: edits(),
+			},
 		]);
 		expect(ed.isDirty.value).toBe(false);
 		expect(ed.undoable.value).toBe(false);
 		expect(ed.isSaving.value).toBe(false);
+	});
+
+	test('save manda como base la baseline cargada para que el backend detecte conflictos', async () => {
+		responderInvoke('get_edits', edits({ rotation: 90 }));
+		responderInvoke('set_edits', edits({ rotation: 180 }));
+		const ed = useImageEditor();
+		await ed.load('/fotos/a.jpg');
+		ed.setRotation(180);
+
+		await ed.save('/fotos/a.jpg');
+
+		expect(argumentosDe('set_edits')).toEqual([
+			{
+				path: '/fotos/a.jpg',
+				settings: edits({ rotation: 180 }),
+				base: edits({ rotation: 90 }),
+			},
+		]);
 	});
 
 	test('mientras guarda, isSaving está activo', async () => {
