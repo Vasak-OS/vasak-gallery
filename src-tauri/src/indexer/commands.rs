@@ -328,12 +328,44 @@ pub fn get_edits(path: String) -> Result<EditSettings, String> {
         .normalize())
 }
 
+/// Mensaje de conflicto de concurrencia optimista al guardar ediciones: el
+/// `vsk:Develop` del sidecar cambió entre que el editor lo cargó y el guardado,
+/// así que guardar pisaría un cambio que el editor no vio.
+pub(crate) const EDITS_CONFLICT_MSG: &str =
+    "Las ediciones cambiaron en disco desde que se abrió el editor; recargá las \
+     ediciones antes de guardar para no pisar un cambio reciente.";
+
+/// La forma canónica de una baseline para compararla en la concurrencia optimista.
+/// Una edición que no cambia nada (identidad, con la tolerancia de `is_identity`)
+/// se colapsa a lo neutro —igual que `set_edits`, que para ella **no** deja un
+/// `vsk:Develop` en el sidecar—; el resto se normaliza. Así los dos lados de la
+/// comparación viven en el mismo espacio: una edición casi-neutra que el editor
+/// cargó (p.ej. `brightness` 1.00005, que `is_identity` tolera) no finge un
+/// conflicto contra un sidecar que, por ser identidad, no guardó nada.
+fn canonical_baseline(settings: EditSettings) -> EditSettings {
+    if settings.is_identity() {
+        EditSettings::default()
+    } else {
+        settings.normalize()
+    }
+}
+
 /// Fija los parámetros de edición no destructiva de una imagen. Normaliza antes de
 /// guardar; unos parámetros que equivalen a no editar **limpian** el campo (no
 /// dejan un `vsk:Develop` inútil en el sidecar) y el original vuelve a mostrarse
 /// tal cual. Escribe `vsk:Develop` en el sidecar XMP preservando el resto del
 /// documento —puntaje, etiquetas, descripción, fecha y lo ajeno—, de forma
-/// transaccional ([`commit_sidecar_edit`]).
+/// transaccional ([`commit_sidecar_change`]).
+///
+/// **Concurrencia optimista.** `base` es la edición que el editor cargó (su
+/// baseline, lo que cree que hay en disco). Bajo el candado por ruta, antes de
+/// reemplazar, se compara `base` contra el `vsk:Develop` que el sidecar tiene
+/// **ahora**; si difieren, otra escritura —otra instancia, o una lectura que falló
+/// y después se recuperó— dejó ediciones que este editor no vio, y el guardado se
+/// rechaza ([`EDITS_CONFLICT_MSG`]) en vez de pisarlas a ciegas. La comparación es
+/// en forma canónica (ambos lados `normalize()`): un sidecar sin ediciones y lo
+/// neutro cuentan como iguales. #111 cerró el camino de lectura (un error no se
+/// toma como «sin ediciones»); esto cierra el de escritura.
 ///
 /// Devuelve los parámetros **tal como quedaron guardados** (ya normalizados), para
 /// que el front muestre y propague ese valor canónico y no el crudo que mandó.
@@ -342,15 +374,40 @@ pub fn get_edits(path: String) -> Result<EditSettings, String> {
 /// se las necesita (al abrir el visor o al exportar), así que la actualización de
 /// cache es un no-op. El original del archivo nunca se toca.
 #[tauri::command]
-pub fn set_edits(path: String, settings: EditSettings) -> Result<EditSettings, String> {
+pub fn set_edits(
+    path: String,
+    settings: EditSettings,
+    base: EditSettings,
+) -> Result<EditSettings, String> {
     let normalized = settings.normalize();
     let stored = if normalized.is_identity() {
         None
     } else {
         Some(normalized)
     };
+    // La baseline del editor, en forma canónica, para compararla contra lo que el
+    // sidecar tiene ahora (leído bajo el candado, dentro del `plan`).
+    let base = canonical_baseline(base);
 
-    commit_sidecar_edit(Path::new(&path), SidecarEdit::Develop(stored), || Ok(()))?;
+    commit_sidecar_change(
+        Path::new(&path),
+        move |previous| {
+            // El `vsk:Develop` que el sidecar tiene AHORA, en la misma forma
+            // canónica que `base`. Un sidecar ausente o sin ediciones es lo neutro.
+            // (`previous` ya trae propagado cualquier error de lectura: un sidecar
+            // ilegible no llega hasta acá, falla antes.)
+            let current = canonical_baseline(
+                xmp::parse_xmp(previous.unwrap_or(""))
+                    .develop
+                    .unwrap_or_default(),
+            );
+            if current != base {
+                return Err(EDITS_CONFLICT_MSG.to_string());
+            }
+            Ok(Some((SidecarEdit::Develop(stored), ())))
+        },
+        |()| Ok(()),
+    )?;
 
     Ok(normalized)
 }
@@ -2436,7 +2493,7 @@ mod tests {
             ..EditSettings::default()
         };
 
-        let devuelto = set_edits(ruta.clone(), cruda).unwrap();
+        let devuelto = set_edits(ruta.clone(), cruda, EditSettings::default()).unwrap();
 
         assert_eq!(devuelto, cruda.normalize());
         assert_eq!(devuelto.rotation, 90);
@@ -2449,13 +2506,14 @@ mod tests {
     fn set_edits_con_identidad_no_deja_develop_en_el_sidecar() {
         let dir = CarpetaDeEdicion::nueva("identidad");
         let ruta = dir.ruta("foto.jpg");
-        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        let guardada =
+            set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
         assert!(xmp::read_sidecar(Path::new(&ruta))
             .unwrap()
             .develop
             .is_some());
 
-        let devuelto = set_edits(ruta.clone(), EditSettings::default()).unwrap();
+        let devuelto = set_edits(ruta.clone(), EditSettings::default(), guardada).unwrap();
 
         assert_eq!(devuelto, EditSettings::default());
         let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
@@ -2469,7 +2527,8 @@ mod tests {
     fn set_edits_con_algo_que_normaliza_a_neutro_tambien_limpia() {
         let dir = CarpetaDeEdicion::nueva("neutro-normalizado");
         let ruta = dir.ruta("foto.jpg");
-        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        let guardada =
+            set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
 
         // 360° y un recorte de cuadro entero equivalen a no editar.
         let casi = EditSettings {
@@ -2477,7 +2536,7 @@ mod tests {
             crop: Some(crate::indexer::edits::CropRect::FULL),
             ..EditSettings::default()
         };
-        set_edits(ruta.clone(), casi).unwrap();
+        set_edits(ruta.clone(), casi, guardada).unwrap();
 
         assert_eq!(xmp::read_sidecar(Path::new(&ruta)).unwrap().develop, None);
     }
@@ -2494,7 +2553,7 @@ mod tests {
         };
         xmp::write_sidecar(Path::new(&ruta), &previo).unwrap();
 
-        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
 
         let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
         assert_eq!(meta.rating, Some(4));
@@ -2509,7 +2568,7 @@ mod tests {
         let ruta = dir.png("foto.png", 4, 4, [10, 20, 30]);
         let antes = std::fs::read(&ruta).unwrap();
 
-        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
 
         assert_eq!(std::fs::read(&ruta).unwrap(), antes);
     }
@@ -2518,7 +2577,106 @@ mod tests {
     fn set_edits_en_un_directorio_inexistente_da_error() {
         let dir = CarpetaDeEdicion::nueva("inexistente");
         let ruta = dir.ruta("no-existe/foto.jpg");
-        assert!(set_edits(ruta, edicion_de_prueba()).is_err());
+        assert!(set_edits(ruta, edicion_de_prueba(), EditSettings::default()).is_err());
+    }
+
+    // ── Concurrencia optimista (#113): set_edits no pisa un cambio que no vio ──
+
+    fn edicion_ajena() -> EditSettings {
+        EditSettings {
+            rotation: 270,
+            brightness: 0.7,
+            ..EditSettings::default()
+        }
+    }
+
+    #[test]
+    fn set_edits_con_la_baseline_vieja_rechaza_y_no_pisa_el_cambio_ajeno() {
+        let dir = CarpetaDeEdicion::nueva("conflicto");
+        let ruta = dir.ruta("foto.jpg");
+        // El editor cargó una baseline neutra...
+        let base_vieja = EditSettings::default();
+        // ...y otra escritura dejó ediciones en el sidecar antes del guardado.
+        set_edits(ruta.clone(), edicion_ajena(), EditSettings::default()).unwrap();
+
+        let res = set_edits(ruta.clone(), edicion_de_prueba(), base_vieja);
+
+        assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
+        // El disco sigue con lo de la otra escritura, no con la edición nueva.
+        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+    }
+
+    #[test]
+    fn set_edits_con_una_baseline_con_ediciones_tambien_detecta_el_conflicto() {
+        let dir = CarpetaDeEdicion::nueva("conflicto-con-base");
+        let ruta = dir.ruta("foto.jpg");
+        let base = set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        // Otra escritura cambia las ediciones guardadas.
+        set_edits(ruta.clone(), edicion_ajena(), base).unwrap();
+
+        let res = set_edits(
+            ruta.clone(),
+            EditSettings {
+                rotation: 180,
+                ..EditSettings::default()
+            },
+            base,
+        );
+
+        assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
+        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+    }
+
+    #[test]
+    fn set_edits_con_una_edicion_casi_neutra_no_da_falso_conflicto_al_guardar_de_nuevo() {
+        let dir = CarpetaDeEdicion::nueva("casi-neutra");
+        let ruta = dir.ruta("foto.jpg");
+        // Dentro de la tolerancia de `is_identity` pero que `normalize` no colapsa.
+        let casi = EditSettings {
+            brightness: 1.00005,
+            ..EditSettings::default()
+        };
+        let base = set_edits(ruta.clone(), casi, EditSettings::default()).unwrap();
+        // No dejó `vsk:Develop`: en disco es lo neutro.
+        assert_eq!(xmp::read_sidecar(Path::new(&ruta)).unwrap().develop, None);
+
+        // El editor cargó lo que devolvió el guardado; guardar otra vez no choca.
+        let res = set_edits(ruta.clone(), edicion_de_prueba(), base);
+
+        assert_eq!(res, Ok(edicion_de_prueba().normalize()));
+    }
+
+    #[test]
+    fn set_edits_con_la_baseline_al_dia_guarda() {
+        let dir = CarpetaDeEdicion::nueva("base-al-dia");
+        let ruta = dir.ruta("foto.jpg");
+        let base = set_edits(ruta.clone(), edicion_ajena(), EditSettings::default()).unwrap();
+
+        let res = set_edits(ruta.clone(), edicion_de_prueba(), base);
+
+        assert_eq!(res, Ok(edicion_de_prueba().normalize()));
+        assert_eq!(get_edits(ruta), Ok(edicion_de_prueba().normalize()));
+    }
+
+    #[test]
+    fn set_edits_un_conflicto_conserva_el_resto_del_sidecar() {
+        let dir = CarpetaDeEdicion::nueva("conflicto-conserva");
+        let ruta = dir.ruta("foto.jpg");
+        let previo = xmp::XmpMetadata {
+            rating: Some(4),
+            tags: vec!["Playa".to_string()],
+            develop: Some(edicion_ajena()),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(Path::new(&ruta), &previo).unwrap();
+
+        let res = set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default());
+
+        assert!(res.is_err());
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.rating, Some(4));
+        assert_eq!(meta.tags, vec!["Playa".to_string()]);
+        assert_eq!(meta.develop, Some(edicion_ajena()));
     }
 
     /// Decodifica un data URI JPEG y devuelve su imagen.
@@ -2544,6 +2702,7 @@ mod tests {
                 brightness: 0.5,
                 ..EditSettings::default()
             },
+            EditSettings::default(),
         )
         .unwrap();
 
@@ -2560,7 +2719,7 @@ mod tests {
     fn la_vista_previa_limita_el_lado_largo_a_max_edge() {
         let dir = CarpetaDeEdicion::nueva("preview-max");
         let ruta = dir.png("foto.png", 80, 40, [90, 90, 90]);
-        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
 
         let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(20)).unwrap());
 
@@ -2592,7 +2751,7 @@ mod tests {
         // tocar; se prueba la capa verificada con una base en memoria.
         let dir = CarpetaDeEdicion::nueva("preview-async");
         let ruta = dir.png("foto.png", 12, 12, [50, 60, 70]);
-        set_edits(ruta.clone(), edicion_de_prueba()).unwrap();
+        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
         let db = Database::in_memory().unwrap();
         sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
 
