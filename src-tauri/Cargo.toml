@@ -1,6 +1,6 @@
 [package]
 name = "vasak-gallery"
-version = "0.26.0"
+version = "0.26.1"
 description = "A Vasak Application (template)"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -19,12 +19,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
-tauri-plugin-shell = "2"
-# Abrir una imagen con la aplicación del sistema desde el visor «abrir con»
-# cuando WebKit no la dibuja (decisión 2, nunca roto). Es el plugin que usa
-# vasak-file-manager para lo mismo: el `open` de shell está obsoleto y además
-# sólo valida URLs (http/mailto/tel), no rutas de archivo. No suma dependencia
-# de sistema: `xdg-utils` ya está declarado.
+# Abrir imágenes, videos y enlaces con la aplicación del sistema —desde el visor
+# «abrir con» cuando WebKit no dibuja un formato (decisión 2, nunca roto), el
+# reproductor del sistema para un video, el gestor de archivos y el navegador
+# para el enlace de OpenStreetMap—. Es el plugin que usa vasak-file-manager para
+# lo mismo: reemplaza al `open` de shell, que está obsoleto y además sólo valida
+# URLs (http/mailto/tel), no rutas de archivo. No suma dependencia de sistema:
+# `xdg-utils` ya está declarado.
 tauri-plugin-opener = "2"
 # Una sola ventana: reabrir la galería con la app ya corriendo trae al frente la
 # existente en vez de levantar un segundo backend + WebKit. Ver el callback en

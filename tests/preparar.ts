@@ -16,8 +16,8 @@ import {
 	getSymbolSource,
 	invoke,
 	listen,
-	open,
 	openPath,
+	openUrl,
 	readConfig,
 	useConfigStore,
 	useContextMenu,
@@ -35,7 +35,6 @@ const core = await import('@tauri-apps/api/core');
 const eventos = await import('@tauri-apps/api/event');
 const configuracion = await import('@vasakgroup/plugin-config-manager');
 const iconos = await import('@vasakgroup/plugin-vicons');
-const consola = await import('@tauri-apps/plugin-shell');
 const abridor = await import('@tauri-apps/plugin-opener');
 const menu = await import('@vasakgroup/plugin-vsk-contextual-menu');
 
@@ -50,7 +49,6 @@ mock.module('@vasakgroup/plugin-config-manager', () => ({
 	readConfig,
 	writeConfig,
 }));
-mock.module('@tauri-apps/plugin-shell', () => ({ ...consola, open }));
-mock.module('@tauri-apps/plugin-opener', () => ({ ...abridor, openPath }));
+mock.module('@tauri-apps/plugin-opener', () => ({ ...abridor, openPath, openUrl }));
 mock.module('@vasakgroup/plugin-vsk-contextual-menu', () => ({ ...menu, useContextMenu }));
 mock.module('leaflet', fabricaLeaflet);

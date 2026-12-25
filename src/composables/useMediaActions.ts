@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { open as shellOpen } from '@tauri-apps/plugin-shell';
+import { openPath } from '@tauri-apps/plugin-opener';
 import { readConfig, type VSKConfig, writeConfig } from '@vasakgroup/plugin-config-manager';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { useNotification } from '@/composables/useNotification';
@@ -24,7 +24,7 @@ export function useMediaActions() {
 
 	async function openWithSystem(item: MediaItem) {
 		try {
-			await shellOpen(item.original_path);
+			await openPath(item.original_path);
 		} catch (error) {
 			notify(t('notifications.openError').replace('{0}', String(error)), 'error');
 		}
@@ -32,7 +32,7 @@ export function useMediaActions() {
 
 	async function showInFileManager(item: MediaItem) {
 		try {
-			await shellOpen(parentDirectory(item.original_path));
+			await openPath(parentDirectory(item.original_path));
 		} catch (error) {
 			notify(t('notifications.openError').replace('{0}', String(error)), 'error');
 		}
