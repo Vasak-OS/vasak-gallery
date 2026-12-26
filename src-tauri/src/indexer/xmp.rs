@@ -57,6 +57,105 @@ pub struct XmpMetadata {
     /// editar): el original se muestra tal cual. No es interoperable con otras
     /// aplicaciones; es específico de VasakOS.
     pub develop: Option<EditSettings>,
+    /// La identidad del archivo al que pertenece este sidecar (`vsk:FileId`): el
+    /// par (mtime, tamaño) del original, el mismo que el escaneo usa como firma. Se
+    /// estampa en cada escritura y se comprueba al aplicar el sidecar: si otra foto
+    /// ocupa después la misma ruta, su identidad no coincide y el puntaje, las
+    /// etiquetas y las ediciones de la foto anterior no se le heredan. `None` en un
+    /// sidecar viejo que todavía no la tiene; eso se trata como que pertenece
+    /// (compatibilidad hacia atrás) y se rellena en la próxima escritura.
+    pub identity: Option<FileIdentity>,
+}
+
+/// La identidad del archivo de una foto: su fecha de modificación (en nanosegundos
+/// con signo desde el epoch) y su tamaño. Es el mismo par barato que el escaneo usa
+/// como firma para detectar una edición in situ —un solo `stat`, sin leer el
+/// contenido—. Se guarda en el sidecar (`vsk:FileId`) para saber a qué archivo
+/// pertenece: distingue «la misma foto, restaurada de la papelera» (identidad
+/// igual: conserva sus ediciones) de «otra foto que ocupó la misma ruta» (identidad
+/// distinta: no hereda nada). No sobrevive a una copia —copiar cambia el mtime—,
+/// que es el lado conservador: ante la duda, no se heredan ediciones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIdentity {
+    pub mtime: i64,
+    pub size: i64,
+}
+
+impl FileIdentity {
+    /// Calcula la identidad del archivo en `path` con un solo `stat`. `None` si no
+    /// se pueden leer sus metadatos (ausente o inaccesible). Comparte la lógica del
+    /// mtime con la firma del escaneo ([`crate::indexer::scanner`]): mtime con signo
+    /// relativo al epoch, para que dos marcas pre-epoch distintas no se confundan.
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let size = meta.len() as i64;
+        let modified = meta.modified().ok()?;
+        let mtime = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+            Err(e) => i64::try_from(e.duration().as_nanos())
+                .map(|n| -n)
+                .unwrap_or(i64::MIN),
+        };
+        Some(Self { mtime, size })
+    }
+}
+
+/// ¿El sidecar con identidad `recorded` pertenece al archivo cuya identidad actual
+/// es `current`? Un sidecar sin identidad (`recorded` None) se trata como que sí,
+/// por compatibilidad hacia atrás: los sidecars viejos no la tienen y no se
+/// invalidan sus ediciones. Si no se pudo leer la identidad actual (`current` None,
+/// un `stat` que falló) también se conserva: no se invalida por un error
+/// transitorio. Sólo una identidad presente que difiere de la actual marca el
+/// sidecar como ajeno —la foto de esa ruta cambió por otra distinta—.
+pub fn sidecar_belongs(recorded: Option<FileIdentity>, current: Option<FileIdentity>) -> bool {
+    match (recorded, current) {
+        (Some(r), Some(c)) => r == c,
+        _ => true,
+    }
+}
+
+/// El resultado de leer un sidecar comprobando que pertenezca al archivo que está
+/// ahora en su ruta.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SidecarRead {
+    /// No hay sidecar junto a la foto.
+    Absent,
+    /// Hay sidecar y pertenece a la foto (su identidad coincide, o es un sidecar
+    /// viejo sin identidad): su metadata se aplica.
+    Owned(XmpMetadata),
+    /// Hay sidecar pero su identidad no coincide con la de la foto actual: pertenece
+    /// a otra foto que ocupó antes esta ruta. No se aplica (no se hereda nada) y
+    /// conviene limpiarlo.
+    Foreign(XmpMetadata),
+}
+
+/// Lee el sidecar de `image_path` y comprueba que pertenezca al archivo que está
+/// ahora en esa ruta, comparando su identidad guardada contra `current` (la
+/// identidad actual del archivo, que el que llama ya calculó, para no repetir el
+/// `stat`). Distingue «no hay sidecar» ([`SidecarRead::Absent`]) de un error de
+/// lectura (`Err`), igual que [`read_sidecar_result`].
+pub fn read_sidecar_owned(
+    image_path: &Path,
+    current: Option<FileIdentity>,
+) -> io::Result<SidecarRead> {
+    match read_sidecar_result(image_path)? {
+        None => Ok(SidecarRead::Absent),
+        Some(meta) => {
+            if sidecar_belongs(meta.identity, current) {
+                Ok(SidecarRead::Owned(meta))
+            } else {
+                Ok(SidecarRead::Foreign(meta))
+            }
+        }
+    }
+}
+
+/// Como [`read_sidecar_owned`], pero calculando la identidad actual del archivo acá
+/// mismo (un `stat`). Para los lectores de a una foto (visor, exportación) que no la
+/// traen precalculada; el escaneo usa [`read_sidecar_owned`] con la firma que ya
+/// tiene.
+pub fn read_sidecar_owned_now(image_path: &Path) -> io::Result<SidecarRead> {
+    read_sidecar_owned(image_path, FileIdentity::of(image_path))
 }
 
 /// Las propiedades XMP que el parser y el editor reconocen, identificadas por
@@ -82,6 +181,8 @@ enum Prop {
     CreateDate,
     /// `vsk:Develop`: los parámetros de edición no destructiva de VasakOS.
     Develop,
+    /// `vsk:FileId`: la identidad del archivo al que pertenece el sidecar.
+    FileId,
     Other,
 }
 
@@ -123,6 +224,8 @@ fn classify_element(resolver: &NamespaceResolver, name: QName) -> Prop {
         Prop::CreateDate
     } else if prop_matches(&res, local, NS_VSK, "Develop") {
         Prop::Develop
+    } else if prop_matches(&res, local, NS_VSK, "FileId") {
+        Prop::FileId
     } else {
         Prop::Other
     }
@@ -215,6 +318,50 @@ fn develop_block(ns_attrs: &str, dev: &EditSettings) -> String {
         ));
     }
     format!("   <vsk:Develop {attrs}/>\n")
+}
+
+/// Lee la identidad del archivo de los atributos de un `vsk:FileId`. El elemento ya
+/// se identificó como propio (por URI), así que los atributos se leen por su nombre
+/// local. Exige las dos partes (`mtime` y `size`) legibles como enteros: un
+/// `vsk:FileId` incompleto o con basura devuelve `None`, que se trata como «sin
+/// identidad» (compatibilidad hacia atrás), nunca como una identidad falsa que
+/// invalidaría el sidecar por error.
+fn read_fileid_attrs(resolver: &NamespaceResolver, start: &BytesStart) -> Option<FileIdentity> {
+    let mut mtime: Option<i64> = None;
+    let mut size: Option<i64> = None;
+    for attr in start.attributes().flatten() {
+        let (_res, local) = resolver.resolve_attribute(attr.key);
+        let value = match attr.normalized_value(XmlVersion::Implicit1_0) {
+            Ok(v) => v.into_owned(),
+            Err(_) => attr.value.clone().into_owned(),
+        };
+        let value = value.trim();
+        match local.as_ref() {
+            "mtime" => mtime = value.parse().ok(),
+            "size" => size = value.parse().ok(),
+            _ => {}
+        }
+    }
+    match (mtime, size) {
+        (Some(mtime), Some(size)) => Some(FileIdentity { mtime, size }),
+        _ => None,
+    }
+}
+
+/// El fragmento `<vsk:FileId .../>` con la identidad del archivo como atributos.
+/// `ns_attrs` declara `xmlns:vsk` cuando el elemento se inyecta suelto (el editor
+/// que preserva el árbol); en el documento regenerado lo declara el
+/// `rdf:Description`, y va vacío.
+fn fileid_block(ns_attrs: &str, id: &FileIdentity) -> String {
+    let ns = if ns_attrs.is_empty() {
+        String::new()
+    } else {
+        format!("{ns_attrs} ")
+    };
+    format!(
+        "   <vsk:FileId {ns}vsk:mtime=\"{}\" vsk:size=\"{}\"/>\n",
+        id.mtime, id.size
+    )
 }
 
 /// El contenido de texto de un nodo, decodificado a `String`. Sólo se
@@ -378,6 +525,10 @@ pub fn build_xmp(meta: &XmpMetadata) -> String {
             body.push_str(&develop_block("", dev));
         }
     }
+    // La identidad del archivo, si la hay: a qué foto pertenece este sidecar.
+    if let Some(id) = &meta.identity {
+        body.push_str(&fileid_block("", id));
+    }
 
     format!(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
@@ -493,6 +644,8 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     let mut desc_has_default = false;
     // Los parámetros de edición no destructiva, de `vsk:Develop` (el primero gana).
     let mut develop: Option<EditSettings> = None;
+    // La identidad del archivo, de `vsk:FileId` (el primero gana).
+    let mut identity: Option<FileIdentity> = None;
 
     // En qué contenedor de tags y en qué texto estamos parados.
     let mut in_subject = false;
@@ -552,6 +705,11 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                         develop = read_develop_attrs(reader.resolver(), &e);
                     }
                 }
+                Prop::FileId => {
+                    if identity.is_none() {
+                        identity = read_fileid_attrs(reader.resolver(), &e);
+                    }
+                }
                 Prop::Other => {}
             },
             Ok(Event::Empty(e)) => {
@@ -566,6 +724,9 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                 } else if kind == Prop::Develop && develop.is_none() {
                     // La edición se escribe como elemento vacío (`<vsk:Develop .../>`).
                     develop = read_develop_attrs(reader.resolver(), &e);
+                } else if kind == Prop::FileId && identity.is_none() {
+                    // La identidad se escribe como elemento vacío (`<vsk:FileId .../>`).
+                    identity = read_fileid_attrs(reader.resolver(), &e);
                 }
             }
             Ok(Event::Text(e)) => {
@@ -663,7 +824,7 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                     li_text.clear();
                     li_is_default = false;
                 }
-                Prop::Description | Prop::Develop | Prop::Other => {}
+                Prop::Description | Prop::Develop | Prop::FileId | Prop::Other => {}
             },
             Ok(Event::Eof) => break,
             // Comentarios, PIs, declaración y demás: se ignoran.
@@ -683,6 +844,7 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
         capture_date: exif_date.or(create_date),
         description,
         develop,
+        identity,
     }
 }
 
@@ -814,12 +976,26 @@ pub enum SidecarEdit {
 /// [`build_xmp`] a partir de lo que [`parse_xmp`] alcance a rescatar: en ese caso
 /// no hay un árbol que preservar. Un `existing` vacío produce un sidecar nuevo.
 pub fn update_xmp(existing: &str, edit: &SidecarEdit) -> String {
-    rewrite_preserving(existing, edit).unwrap_or_else(|| regenerate(existing, edit))
+    rewrite_preserving(existing, edit, None).unwrap_or_else(|| regenerate(existing, edit, None))
+}
+
+/// Como [`update_xmp`], pero **estampa la identidad del archivo** (`vsk:FileId`) con
+/// `identity`: cada escritura del sidecar deja registrado a qué archivo pertenece,
+/// reemplazando cualquier identidad vieja que tuviera. Así un sidecar editado queda
+/// atado al archivo que está ahora en la ruta, y una foto distinta que la ocupe
+/// después no hereda sus datos. Lo usa el camino de escritura real
+/// ([`crate::indexer::commands`]); [`update_xmp`] (sin identidad) queda para los
+/// contextos sin un archivo detrás.
+pub fn update_xmp_stamped(existing: &str, edit: &SidecarEdit, identity: FileIdentity) -> String {
+    rewrite_preserving(existing, edit, Some(identity))
+        .unwrap_or_else(|| regenerate(existing, edit, Some(identity)))
 }
 
 /// Regenera el sidecar desde cero, aplicando la edición sobre lo que `parse_xmp`
-/// rescate del documento. Es el camino de reserva de [`update_xmp`].
-fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
+/// rescate del documento. Es el camino de reserva de [`update_xmp`]. Si `identity`
+/// es `Some`, la estampa (reemplazando la que hubiera); si es `None`, conserva la
+/// que `parse_xmp` rescató.
+fn regenerate(existing: &str, edit: &SidecarEdit, identity: Option<FileIdentity>) -> String {
     let mut meta = parse_xmp(existing);
     match edit {
         SidecarEdit::Rating(rating) => meta.rating = *rating,
@@ -830,6 +1006,9 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
             meta.develop = settings.as_ref().copied().filter(|s| !s.is_identity());
         }
     }
+    if let Some(id) = identity {
+        meta.identity = Some(id);
+    }
     build_xmp(&meta)
 }
 
@@ -837,7 +1016,11 @@ fn regenerate(existing: &str, edit: &SidecarEdit) -> String {
 /// que se edita: se descarta el subárbol viejo de esa propiedad y se inyecta el
 /// nuevo dentro del primer `rdf:Description`. Devuelve `None` cuando no puede
 /// (XML mal formado o sin `rdf:Description`), para que [`update_xmp`] regenere.
-fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
+fn rewrite_preserving(
+    existing: &str,
+    edit: &SidecarEdit,
+    identity: Option<FileIdentity>,
+) -> Option<String> {
     let (replace_rating, replace_tags, replace_date, replace_description, replace_develop) =
         match edit {
             SidecarEdit::Rating(_) => (true, false, false, false, false),
@@ -846,6 +1029,11 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
             SidecarEdit::Description(_) => (false, false, false, true, false),
             SidecarEdit::Develop(_) => (false, false, false, false, true),
         };
+    // Cuando se estampa una identidad nueva, el `vsk:FileId` viejo se descarta
+    // siempre (sea cual sea la edición) y se inyecta el actual: cada escritura
+    // reafirma a qué archivo pertenece el sidecar. Sin identidad que estampar, el
+    // `vsk:FileId` que hubiera se conserva como cualquier otra propiedad.
+    let replace_fileid = identity.is_some();
 
     let mut reader = NsReader::from_str(existing);
     let mut writer = Writer::new(Vec::new());
@@ -878,6 +1066,7 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     replace_date,
                     replace_description,
                     replace_develop,
+                    replace_fileid,
                 ) {
                     skip_depth = 1;
                     continue;
@@ -896,7 +1085,7 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     );
                     writer.write_event(Event::Start(start)).ok()?;
                     if !injected {
-                        write_injected(&mut writer, edit);
+                        write_injected(&mut writer, edit, identity);
                         injected = true;
                     }
                     continue;
@@ -916,6 +1105,7 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     replace_date,
                     replace_description,
                     replace_develop,
+                    replace_fileid,
                 ) {
                     continue;
                 }
@@ -929,7 +1119,7 @@ fn rewrite_preserving(existing: &str, edit: &SidecarEdit) -> Option<String> {
                     if !injected {
                         let end = start.to_end().into_owned();
                         writer.write_event(Event::Start(start)).ok()?;
-                        write_injected(&mut writer, edit);
+                        write_injected(&mut writer, edit, identity);
                         writer.write_event(Event::End(end)).ok()?;
                         injected = true;
                     } else {
@@ -973,12 +1163,14 @@ fn is_replaced(
     replace_date: bool,
     replace_description: bool,
     replace_develop: bool,
+    replace_fileid: bool,
 ) -> bool {
     (replace_rating && kind == Prop::Rating)
         || (replace_tags && matches!(kind, Prop::Subject | Prop::Hierarchical))
         || (replace_date && matches!(kind, Prop::ExifDate | Prop::CreateDate))
         || (replace_description && kind == Prop::DcDescription)
         || (replace_develop && kind == Prop::Develop)
+        || (replace_fileid && kind == Prop::FileId)
 }
 
 /// Reescribe el `<rdf:Description ...>` de apertura: saca el atributo canónico de
@@ -1032,9 +1224,20 @@ fn rewrite_description_start(
 /// resuelve a la canónica y un lector por URI la reconoce (si no, el puntaje o
 /// los tags se perderían en la próxima lectura). Son fragmentos ya bien formados
 /// (el texto va escapado por `escape`), así que se escriben crudos en el buffer.
-fn write_injected(writer: &mut Writer<Vec<u8>>, edit: &SidecarEdit) {
+fn write_injected(
+    writer: &mut Writer<Vec<u8>>,
+    edit: &SidecarEdit,
+    identity: Option<FileIdentity>,
+) {
     let out = writer.get_mut();
     out.push(b'\n');
+    // La identidad del archivo (si se está estampando una) va junto a la propiedad
+    // editada, en el primer `rdf:Description`, con su namespace canónico. La vieja ya
+    // se descartó (`is_replaced` la marca), así que acá se escribe sólo la actual.
+    if let Some(id) = identity {
+        let ns = format!("xmlns:vsk=\"{NS_VSK}\"");
+        out.extend_from_slice(fileid_block(&ns, &id).as_bytes());
+    }
     match edit {
         SidecarEdit::Rating(Some(rating)) => {
             let rating = (*rating).min(5);
@@ -1105,6 +1308,7 @@ mod tests {
             capture_date: None,
             description: None,
             develop: None,
+            identity: None,
         }
     }
 
@@ -1569,6 +1773,7 @@ mod tests {
             capture_date: None,
             description: None,
             develop: None,
+            identity: None,
         });
         assert_eq!(parse_xmp(&xml).tags, tags(&["ab"]));
     }
@@ -2079,6 +2284,7 @@ mod tests {
             capture_date: Some(fecha.to_string()),
             description: None,
             develop: None,
+            identity: None,
         }
     }
 
@@ -2243,6 +2449,7 @@ mod tests {
             capture_date: None,
             description: Some(texto.to_string()),
             develop: None,
+            identity: None,
         }
     }
 
@@ -2470,6 +2677,7 @@ mod tests {
             capture_date: None,
             description: Some("nota".into()),
             develop: None,
+            identity: None,
         };
         assert_eq!(parse_xmp(&build_xmp(&m)), m);
     }
@@ -2921,5 +3129,211 @@ mod tests {
         let img = t.imagen("foto.jpg");
         write_sidecar(&img, &con_edicion(Some(edicion()))).unwrap();
         assert_eq!(read_sidecar(&img).and_then(|m| m.develop), Some(edicion()));
+    }
+
+    // ── Identidad del archivo (#112): vsk:FileId, sidecar_belongs, lectura con dueño ──
+
+    fn id(mtime: i64, size: i64) -> FileIdentity {
+        FileIdentity { mtime, size }
+    }
+
+    #[test]
+    fn la_identidad_del_archivo_viaja_en_el_sidecar_y_se_recupera() {
+        let m = XmpMetadata {
+            rating: Some(4),
+            identity: Some(id(1_700_000_000_123_456_789, 2048)),
+            ..XmpMetadata::default()
+        };
+
+        let xml = build_xmp(&m);
+
+        assert!(xml.contains("vsk:FileId"), "{xml}");
+        assert_eq!(
+            parse_xmp(&xml).identity,
+            Some(id(1_700_000_000_123_456_789, 2048))
+        );
+        assert_eq!(parse_xmp(&xml).rating, Some(4));
+    }
+
+    #[test]
+    fn la_identidad_con_mtime_negativo_hace_ida_y_vuelta() {
+        let m = XmpMetadata {
+            identity: Some(id(-5_000_000_000, 7)),
+            ..XmpMetadata::default()
+        };
+        assert_eq!(
+            parse_xmp(&build_xmp(&m)).identity,
+            Some(id(-5_000_000_000, 7))
+        );
+    }
+
+    #[test]
+    fn un_sidecar_sin_identidad_no_la_inventa() {
+        let xml = build_xmp(&meta(Some(2), &["Mar"]));
+        assert!(!xml.contains("FileId"), "{xml}");
+        assert_eq!(parse_xmp(&xml).identity, None);
+        assert_eq!(parse_xmp(DIGIKAM).identity, None);
+    }
+
+    #[test]
+    fn una_identidad_incompleta_o_con_basura_se_trata_como_sin_identidad() {
+        let con = |attrs: &str| {
+            format!(
+                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:vsk="{NS_VSK}"><rdf:Description><vsk:FileId {attrs}/></rdf:Description></rdf:RDF>"#
+            )
+        };
+        // Sólo mtime (falta size): no es una identidad usable.
+        assert_eq!(parse_xmp(&con(r#"vsk:mtime="10""#)).identity, None);
+        // Sólo size.
+        assert_eq!(parse_xmp(&con(r#"vsk:size="10""#)).identity, None);
+        // Basura en un valor.
+        assert_eq!(
+            parse_xmp(&con(r#"vsk:mtime="x" vsk:size="10""#)).identity,
+            None
+        );
+        // Completa: sí.
+        assert_eq!(
+            parse_xmp(&con(r#"vsk:mtime="10" vsk:size="20""#)).identity,
+            Some(id(10, 20))
+        );
+    }
+
+    #[test]
+    fn sidecar_belongs_cubre_la_tabla_de_verdad() {
+        let a = Some(id(1, 1));
+        let b = Some(id(2, 1));
+        let c = Some(id(1, 2));
+        // Legacy (sin identidad grabada): pertenece, haya o no identidad actual.
+        assert!(sidecar_belongs(None, None));
+        assert!(sidecar_belongs(None, a));
+        // Sin identidad actual (el stat falló): se conserva.
+        assert!(sidecar_belongs(a, None));
+        // Iguales: pertenece.
+        assert!(sidecar_belongs(a, a));
+        // Distintas en mtime o en tamaño: ajeno.
+        assert!(!sidecar_belongs(a, b));
+        assert!(!sidecar_belongs(a, c));
+    }
+
+    #[test]
+    fn update_xmp_stamped_reemplaza_la_identidad_vieja_y_conserva_lo_ajeno() {
+        let con_vieja = update_xmp_stamped(DIGIKAM, &SidecarEdit::Rating(Some(1)), id(1, 1));
+        assert_eq!(parse_xmp(&con_vieja).identity, Some(id(1, 1)));
+
+        let xml = update_xmp_stamped(&con_vieja, &SidecarEdit::Rating(Some(2)), id(9, 9));
+
+        let m = parse_xmp(&xml);
+        assert_eq!(m.identity, Some(id(9, 9)));
+        assert_eq!(
+            xml.matches("vsk:FileId").count(),
+            1,
+            "quedó duplicada:\n{xml}"
+        );
+        assert_eq!(m.rating, Some(2));
+        assert_eq!(m.tags, tags(&["Playa", "Cumpleaños"]));
+        assert!(xml.contains("Lugares|Playa"), "se perdió lo ajeno:\n{xml}");
+        assert!(xml.contains("digiKam"), "se perdió el namespace ajeno");
+    }
+
+    #[test]
+    fn update_xmp_stamped_estampa_aunque_la_edicion_no_cambie_nada_mas() {
+        // Un documento vacío y un documento de digiKam sin identidad reciben la actual.
+        assert_eq!(
+            parse_xmp(&update_xmp_stamped(
+                "",
+                &SidecarEdit::Rating(Some(5)),
+                id(3, 4)
+            ))
+            .identity,
+            Some(id(3, 4))
+        );
+        assert_eq!(
+            parse_xmp(&update_xmp_stamped(
+                DIGIKAM,
+                &SidecarEdit::Tags(tags(&["X"])),
+                id(3, 4)
+            ))
+            .identity,
+            Some(id(3, 4))
+        );
+    }
+
+    #[test]
+    fn update_xmp_sin_identidad_no_toca_la_que_ya_tenia() {
+        let estampado = update_xmp_stamped("", &SidecarEdit::Rating(Some(1)), id(5, 6));
+        let xml = update_xmp(&estampado, &SidecarEdit::Rating(Some(2)));
+        assert_eq!(parse_xmp(&xml).identity, Some(id(5, 6)));
+    }
+
+    #[test]
+    fn la_identidad_de_un_archivo_cambia_al_reescribirlo_con_otro_tamano() {
+        let dir = Temporal::nuevo("identidad-de");
+        let img = dir.imagen("a.jpg");
+        assert_eq!(
+            FileIdentity::of(&img),
+            None,
+            "un archivo ausente no tiene identidad"
+        );
+
+        std::fs::write(&img, b"uno").unwrap();
+        let antes = FileIdentity::of(&img).unwrap();
+        assert_eq!(antes.size, 3);
+
+        std::fs::write(&img, b"dos mas largo").unwrap();
+        let despues = FileIdentity::of(&img).unwrap();
+        assert_ne!(antes, despues);
+    }
+
+    #[test]
+    fn read_sidecar_owned_distingue_ausente_propio_ajeno_y_viejo() {
+        let dir = Temporal::nuevo("owned");
+        let img = dir.imagen("a.jpg");
+        std::fs::write(&img, b"contenido").unwrap();
+        let actual = FileIdentity::of(&img);
+
+        // Sin sidecar.
+        assert_eq!(
+            read_sidecar_owned(&img, actual).unwrap(),
+            SidecarRead::Absent
+        );
+
+        // Identidad igual: propio.
+        let propio = XmpMetadata {
+            rating: Some(3),
+            identity: actual,
+            ..XmpMetadata::default()
+        };
+        write_sidecar(&img, &propio).unwrap();
+        assert!(matches!(
+            read_sidecar_owned(&img, actual).unwrap(),
+            SidecarRead::Owned(m) if m.rating == Some(3)
+        ));
+        assert!(matches!(
+            read_sidecar_owned_now(&img).unwrap(),
+            SidecarRead::Owned(_)
+        ));
+
+        // Identidad distinta: ajeno (y se devuelve su contenido, no se pierde).
+        let ajeno = XmpMetadata {
+            rating: Some(5),
+            identity: Some(id(1, 1)),
+            ..XmpMetadata::default()
+        };
+        write_sidecar(&img, &ajeno).unwrap();
+        assert!(matches!(
+            read_sidecar_owned(&img, actual).unwrap(),
+            SidecarRead::Foreign(m) if m.rating == Some(5)
+        ));
+        assert!(matches!(
+            read_sidecar_owned_now(&img).unwrap(),
+            SidecarRead::Foreign(_)
+        ));
+
+        // Viejo, sin identidad: propio (migración).
+        write_sidecar(&img, &meta(Some(2), &[])).unwrap();
+        assert!(matches!(
+            read_sidecar_owned(&img, actual).unwrap(),
+            SidecarRead::Owned(m) if m.rating == Some(2) && m.identity.is_none()
+        ));
     }
 }

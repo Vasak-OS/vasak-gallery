@@ -149,11 +149,15 @@ fn resolve_entry(db: &Database, path: &str, thumbnails_dir: &Path) -> Result<Res
     // Las ediciones no destructivas viven en el sidecar; se leen acá para
     // aplicarlas a la salida. Un sidecar AUSENTE es «sin ediciones»; un error de
     // LECTURA se propaga, y la foto se saltea con su motivo (en vez de exportarse
-    // sin las ediciones que sí tenía y darse por exportada bien).
-    let edits = xmp::read_sidecar_result(Path::new(path))
+    // sin las ediciones que sí tenía y darse por exportada bien). Un sidecar que
+    // pertenece a OTRA foto (ruta reusada: identidad distinta) se ignora, para no
+    // exportar con las ediciones de una foto anterior.
+    let edits = match xmp::read_sidecar_owned_now(Path::new(path))
         .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
-        .and_then(|meta| meta.develop)
-        .unwrap_or_default();
+    {
+        xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
+        xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
+    };
 
     Ok(Resolved {
         item,
@@ -860,5 +864,41 @@ mod tests {
             .unwrap();
         let img = image::load_from_memory(&bytes).unwrap();
         assert!(img.height() > img.width(), "la miniatura no salió girada");
+    }
+
+    #[test]
+    fn resolve_entry_ignora_las_ediciones_de_un_sidecar_de_otra_foto() {
+        let fotos = Temp::new("resolve-ajeno");
+        let cache = Temp::new("resolve-ajeno-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        // El `.xmp` de la foto anterior que ocupó esta ruta: identidad distinta.
+        let ajeno = xmp::XmpMetadata {
+            develop: Some(girada_90()),
+            identity: Some(xmp::FileIdentity { mtime: 1, size: 1 }),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(&foto, &ajeno).unwrap();
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        assert_eq!(r.edits, EditSettings::default());
+        assert!(!r.has_edits());
+    }
+
+    #[test]
+    fn resolve_entry_aplica_las_ediciones_de_un_sidecar_con_la_identidad_que_coincide() {
+        let fotos = Temp::new("resolve-propio");
+        let cache = Temp::new("resolve-propio-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        let propio = xmp::XmpMetadata {
+            develop: Some(girada_90()),
+            identity: xmp::FileIdentity::of(&foto),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(&foto, &propio).unwrap();
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        assert_eq!(r.edits, girada_90());
     }
 }
