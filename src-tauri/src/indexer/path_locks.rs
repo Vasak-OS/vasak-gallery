@@ -104,39 +104,6 @@ pub(crate) fn esperando(path: &Path) -> usize {
         .map_or(0, |lock| Arc::strong_count(lock).saturating_sub(2))
 }
 
-/// Sólo para pruebas: corre `lector` en otro hilo mientras ESTE hilo sostiene el candado
-/// de `path`, simulando un guardado concurrente a mitad de camino (el estado que deja
-/// ese guardado entre estampar el sidecar y actualizar la fila ya está preparado por
-/// quien llama). Si `lector` toma el candado, queda bloqueado y recién entonces se
-/// llama a `cerrar_guardado` (que completa el guardado: actualiza la fila) y se suelta
-/// el candado, así que el lector ve el estado final coherente. Si NO lo toma, termina
-/// de inmediato y ve el estado intermedio: es lo que hace rojo a un lector sin candado.
-/// Sin dormir: se espera a que el hilo esté bloqueado o haya terminado.
-#[cfg(test)]
-pub(crate) fn leer_durante_un_guardado<R: Send>(
-    path: &Path,
-    lector: impl FnOnce() -> R + Send,
-    cerrar_guardado: impl FnOnce(),
-) -> R {
-    std::thread::scope(|s| {
-        with_path_lock(path, || {
-            let hilo = s.spawn(lector);
-            let limite = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while esperando(path) == 0 && !hilo.is_finished() {
-                assert!(
-                    std::time::Instant::now() < limite,
-                    "el lector nunca llegó al candado ni terminó"
-                );
-                std::thread::yield_now();
-            }
-            cerrar_guardado();
-            hilo
-        })
-        .join()
-        .unwrap()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

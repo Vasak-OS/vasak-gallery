@@ -198,38 +198,59 @@ fn commit_sidecar_change<T>(
 ) -> Result<bool, String> {
     with_path_lock(image_path, || {
         let key = image_path.to_str().unwrap_or("");
-        // La identidad del archivo que está AHORA en esta ruta, para estamparla en
-        // el sidecar.
+        // La identidad del archivo que está AHORA en esta ruta, para estamparla en el
+        // sidecar. Cada escritura re-sella el `vsk:FileId` a esta identidad (modelo
+        // convergente, #112): tras guardar, el sidecar coincide con el archivo y todos
+        // los lectores lo reconocen como propio con la regla simple `id == id`.
         let current_id = xmp::FileIdentity::of(image_path);
 
-        // La identidad contra la que se decide la pertenencia (#112): la del sidecar que
-        // la fila reconoce como propio si la hay, o la del archivo si no. Una edición in
-        // situ cambia `current_id` pero no la pertenencia persistida, así que el sidecar
-        // sigue siendo propio y se preserva su árbol; una ruta reusada tiene fila sin
-        // pertenencia y cae al archivo, marcando el `.xmp` viejo como ajeno.
-        // Un error al leer la pertenencia NO es «sin pertenencia»: si se tratara como
-        // `None`, la comparación caería al archivo y, tras una edición in situ, el
-        // sidecar PROPIO quedaría ajeno y se descartaría su árbol. La incertidumbre
-        // sobre la pertenencia no puede autorizar un borrado destructivo: se propaga.
-        let owned = db
-            .owned_sidecar(key)
-            .map_err(|e| format!("No se pudo leer la pertenencia del sidecar: {e}"))?;
-        let comparison = owned.map(xmp::FileIdentity::from_pair).or(current_id);
+        // La identidad que la fila tiene REGISTRADA del archivo que indexó (el escaneo la
+        // mantiene al día). Es el discriminador de pertenencia del modelo convergente
+        // (#112): una edición externa in situ cambia el archivo pero NO re-indexa la fila,
+        // así que la fila sigue registrando la identidad vieja —la misma con la que quedó
+        // estampado el `vsk:FileId` del sidecar propio—, y ambas coinciden. Una ruta
+        // reusada tras la papelera (que limpió la fila) arranca con una fila nueva
+        // registrada con la identidad del archivo nuevo, que NO coincide con el `vsk:FileId`
+        // del `.xmp` de la otra foto. `mtime` NULL (fila vieja anterior a esa columna) =
+        // sin identidad registrada. Un error de índice no es «sin fila»: se propaga, para no
+        // descartar por una lectura fallida el árbol de una foto propia.
+        let row_identity = db
+            .entry_with_mtime(key)
+            .map_err(|e| format!("No se pudo leer el índice: {e}"))?
+            .and_then(|(item, stored_mtime)| {
+                stored_mtime.map(|m| xmp::FileIdentity {
+                    mtime: m,
+                    size: item.file_size,
+                })
+            });
 
         // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
         // lectura: un sidecar ilegible no se pisa, se propaga el error.
         let previous = xmp::read_sidecar_raw(image_path)
             .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
 
-        // Si el sidecar que hay pertenece a OTRA foto (identidad presente y distinta de
-        // la que la fila reconoce como propia), se descarta su árbol: la foto nueva que
-        // ocupó esta ruta no hereda su puntaje, sus etiquetas ni sus ediciones. La
-        // escritura parte de cero y estampa la identidad actual. Un sidecar sin identidad
-        // (viejo) o cuya identidad es la propia de la fila se conserva y se edita
-        // preservando el resto del árbol.
+        // ¿El sidecar que hay es de ESTA foto? Lo es si su `vsk:FileId` coincide con la
+        // identidad que la fila registró (edición in situ: el sidecar quedó con la identidad
+        // vieja, que es justo la que la fila todavía registra). Si coincide, se conserva su
+        // árbol y se edita preservando el resto. Si NO coincide —un `.xmp` ajeno en una ruta
+        // reusada— su árbol se descarta: la foto nueva no hereda puntaje, etiquetas ni
+        // ediciones, y la escritura parte de cero estampando la identidad actual (#112).
+        // Sin identidad registrada en la fila (sin fila, o fila vieja con `mtime` NULL) se
+        // cae a comparar el sidecar contra el archivo, el comportamiento previo a #112.
         let effective: Option<&str> = match &previous {
-            Some(xml) if !xmp::sidecar_belongs(xmp::parse_xmp(xml).identity, comparison) => None,
-            _ => previous.as_deref(),
+            Some(xml) => {
+                let sidecar_id = xmp::parse_xmp(xml).identity;
+                let own = match row_identity {
+                    Some(rid) => xmp::sidecar_belongs(sidecar_id, Some(rid)),
+                    None => xmp::sidecar_belongs(sidecar_id, current_id),
+                };
+                if own {
+                    previous.as_deref()
+                } else {
+                    None
+                }
+            }
+            None => None,
         };
 
         let Some((edit, data)) = plan(effective)? else {
@@ -244,22 +265,21 @@ fn commit_sidecar_change<T>(
         xmp::write_sidecar_atomic(image_path, &new_xml)
             .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
 
-        // Revierte el sidecar a su contenido previo (o lo borra si no había) cuando un
-        // paso posterior del commit falla, para no dejar el par sidecar/cache/fila
-        // desincronizado. El candado por ruta mantiene toda la ventana (escribir →
-        // cache → pertenencia → revertir) cerrada al escaneo, que toma el mismo candado
-        // antes de leer el sidecar; por eso nunca copia al índice un valor transitorio.
-        let restore_sidecar = || match &previous {
-            Some(xml) => xmp::write_sidecar_atomic(image_path, xml),
-            None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
-                // Que ya no esté es el resultado buscado.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            },
-        };
-
+        // Revierte el sidecar a su contenido previo (o lo borra si no había) cuando la
+        // actualización de la cache falla, para no dejar el par sidecar/cache
+        // desincronizado. El candado por ruta mantiene toda la ventana (escribir → cache
+        // → revertir) cerrada al escaneo, que toma el mismo candado antes de leer el
+        // sidecar; por eso nunca copia al índice un valor transitorio.
         if let Err(cache_err) = cache_update(&data) {
-            return match restore_sidecar() {
+            let restore = match &previous {
+                Some(xml) => xmp::write_sidecar_atomic(image_path, xml),
+                None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
+                    // Que ya no esté es el resultado buscado.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
+            };
+            return match restore {
                 Ok(()) => Err(cache_err),
                 // Falló la cache y además la reversión: el sidecar quedó con el
                 // valor nuevo y la cache con el viejo. Se reporta junto, para que
@@ -268,27 +288,6 @@ fn commit_sidecar_change<T>(
                     "{cache_err}; además no se pudo revertir el sidecar: {rollback_err}"
                 )),
             };
-        }
-
-        // La pertenencia es PARTE del commit: el sidecar ya quedó estampado con la
-        // identidad actual, y la fila tiene que reconocerla para que una relectura
-        // (visor/export) y el próximo guardado la vean como propia. Si grabarla falla, la
-        // fila seguiría reconociendo el sidecar viejo mientras el XML ya quedó estampado
-        // con la identidad nueva; el próximo guardado tomaría el sidecar propio como
-        // ajeno y descartaría su árbol. Para no dejar ese desacuerdo se revierte el
-        // sidecar y se reporta el error: la cache ya se actualizó, y el próximo escaneo
-        // la reconcilia desde el sidecar restaurado. Sin identidad actual (un `stat` que
-        // falló) no hay nada que grabar.
-        if let Some(id) = current_id {
-            if let Err(own_err) = db.set_owned_sidecar(key, Some((id.mtime, id.size))) {
-                let own_err = format!("No se pudo grabar la pertenencia del sidecar: {own_err}");
-                return match restore_sidecar() {
-                    Ok(()) => Err(own_err),
-                    Err(rollback_err) => Err(format!(
-                        "{own_err}; además no se pudo revertir el sidecar: {rollback_err}"
-                    )),
-                };
-            }
         }
         Ok(true)
     })
@@ -382,32 +381,33 @@ fn set_description_impl(
 /// parámetros neutros, que el front interpreta como «sin editar»: muestra el
 /// original. Es una lectura tolerante: un sidecar ilegible se trata como sin
 /// ediciones (no rompe la apertura de la foto).
-/// Lee el sidecar de `path` decidiendo la pertenencia contra la fila (#112): compara
-/// su `vsk:FileId` contra la identidad del sidecar que la fila reconoce como propio
-/// (`owned_sidecar`), o contra el archivo si la fila no tiene pertenencia conocida.
-/// Así una edición in situ (cambia la identidad del archivo, no la del sidecar) sigue
-/// siendo propia, y una ruta reusada por otra foto queda ajena. Lo usan los lectores
-/// de a una foto (visor y edición); el escaneo decide la pertenencia por su cuenta.
-fn read_sidecar_owned_for(db: &Database, path: &Path) -> std::io::Result<xmp::SidecarRead> {
-    // La pertenencia (fila) y el XML (disco) se leen bajo el MISMO candado por ruta que
-    // usa la escritura: un guardado concurrente estampa el sidecar con la identidad
-    // nueva y después actualiza la fila bajo ese candado, así que sin él un lector
-    // podría ver la pertenencia vieja junto al XML nuevo y tomar el sidecar propio como
-    // ajeno (visor/export sin ediciones). Con el candado cada lectura ve un estado
-    // coherente, de antes o de después del guardado.
-    with_path_lock(path, || {
-        // Un error al leer la pertenencia NO es «sin pertenencia» (ver
-        // `commit_sidecar_change`): se propaga en vez de caer al archivo, que marcaría
-        // el sidecar propio como ajeno y devolvería ediciones neutras.
-        let owned = db
-            .owned_sidecar(path.to_str().unwrap_or(""))
-            .map_err(|e| std::io::Error::other(format!("pertenencia del sidecar: {e}")))?;
-        xmp::read_sidecar_owned(path, xmp::comparison_identity(owned, path))
-    })
+/// Lee el sidecar de `path` con la regla de pertenencia del modelo convergente (#112):
+/// pertenece si su `vsk:FileId` coincide con la identidad del archivo que está ahora en
+/// la ruta. Para una foto rastreada el escaneo re-selló su sidecar a la identidad actual
+/// (y el guardado también), así que coincide; un `.xmp` de otra foto que reusó la ruta no
+/// coincide y queda ajeno. Lo usan los lectores de a una foto (visor y edición).
+///
+/// Lee bajo el MISMO candado por ruta que usa la escritura: un guardado concurrente
+/// escribe el sidecar y confirma la cache bajo ese candado, así que sin él un lector
+/// podría ver el estado transitorio entre medio (o el que una reversión deshace). Con el
+/// candado cada lectura ve un estado coherente, de antes o de después del guardado.
+fn read_sidecar_owned_for(path: &Path) -> std::io::Result<xmp::SidecarRead> {
+    with_path_lock(path, || xmp::read_sidecar_owned_now(path))
 }
 
+/// Lee las ediciones de una foto. Despacha la lectura fuera del hilo principal (como
+/// `render_edited_preview`): toma el candado por ruta, y si un escaneo está reprocesando
+/// esa misma foto tiene ese candado, así que esperarlo en el hilo principal trabaría la
+/// interfaz. Para el front es transparente (toda invocación de Tauri ya es asíncrona).
 #[tauri::command]
-pub fn get_edits(path: String) -> Result<EditSettings, String> {
+pub async fn get_edits(path: String) -> Result<EditSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || get_edits_impl(&path))
+        .await
+        .map_err(|e| format!("No se pudo leer las ediciones: {e}"))?
+}
+
+/// El cuerpo de [`get_edits`], sincrónico, para probarlo sin el runtime de Tauri.
+fn get_edits_impl(path: &str) -> Result<EditSettings, String> {
     // Un error de LECTURA del sidecar no es «sin ediciones». Si se tratara como
     // neutro, el editor tomaría ese neutro como su baseline guardada y, al
     // guardar, pisaría las ediciones reales que el sidecar sí tenía. Por eso se
@@ -415,7 +415,7 @@ pub fn get_edits(path: String) -> Result<EditSettings, String> {
     // Sólo se aplican las ediciones de un sidecar que PERTENECE a esta foto: si otra
     // foto ocupó esta ruta, su sidecar viejo no coincide en identidad y se ignora (se
     // muestra el original), para no heredar las ediciones de la foto anterior.
-    let develop = match read_sidecar_owned_for(get_db(), Path::new(&path))
+    let develop = match read_sidecar_owned_for(Path::new(path))
         .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
     {
         xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
@@ -566,18 +566,14 @@ fn render_edited_preview_checked_impl(
     {
         return Err(format!("La ruta no está en el índice: {path}"));
     }
-    render_edited_preview_impl(db, path, max_edge)
+    render_edited_preview_impl(path, max_edge)
 }
 
 /// El cuerpo de [`render_edited_preview`], sincrónico, para poder probarlo sin el
-/// runtime de Tauri. Recibe la base para decidir la pertenencia del sidecar contra la
-/// fila (#112), igual que la exportación: así lo que se ve y lo que se exporta siguen
-/// coincidiendo tras una edición in situ (el sidecar propio se aplica en los dos).
-fn render_edited_preview_impl(
-    db: &Database,
-    path: &str,
-    max_edge: Option<u32>,
-) -> Result<String, String> {
+/// runtime de Tauri. La pertenencia del sidecar es la regla simple del modelo
+/// convergente (#112), igual que la exportación: así lo que se ve y lo que se exporta
+/// siguen coincidiendo (el sidecar propio se aplica en los dos).
+fn render_edited_preview_impl(path: &str, max_edge: Option<u32>) -> Result<String, String> {
     use base64::Engine;
 
     // Un error de lectura del sidecar se propaga (no se trata como «sin
@@ -585,7 +581,7 @@ fn render_edited_preview_impl(
     // no tuviera ediciones.
     // Igual que `get_edits`: un sidecar que pertenece a otra foto (ruta reusada) se
     // ignora, así la vista previa muestra el original y no las ediciones ajenas.
-    let settings = match read_sidecar_owned_for(db, Path::new(path))
+    let settings = match read_sidecar_owned_for(Path::new(path))
         .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
     {
         xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
@@ -1782,9 +1778,7 @@ mod tests {
                 escaneo = Some(s.spawn(move || {
                     arranco_tx.send(()).unwrap();
                     let existente = db.get_by_path(ruta).unwrap().unwrap();
-                    crate::indexer::scanner::refresh_sidecar(
-                        db, img, "image", &existente, None, None,
-                    );
+                    crate::indexer::scanner::refresh_sidecar(db, img, "image", &existente);
                 }));
                 // Se espera a que el escaneo arranque y se le da margen para que,
                 // sin candado, alcance a leer el sidecar transitorio y escribir la
@@ -2612,7 +2606,7 @@ mod tests {
     fn get_edits_sin_sidecar_devuelve_lo_neutro() {
         let dir = CarpetaDeEdicion::nueva("sin-sidecar");
         let ruta = dir.ruta("foto.jpg");
-        assert_eq!(get_edits(ruta), Ok(EditSettings::default()));
+        assert_eq!(get_edits_impl(&ruta), Ok(EditSettings::default()));
     }
 
     #[test]
@@ -2623,7 +2617,7 @@ mod tests {
         // es «no existe».
         std::fs::create_dir(xmp::sidecar_path(Path::new(&ruta))).unwrap();
 
-        let res = get_edits(ruta);
+        let res = get_edits_impl(&ruta);
 
         assert!(
             res.is_err(),
@@ -2672,7 +2666,7 @@ mod tests {
         assert_eq!(devuelto.rotation, 90);
         assert_eq!(devuelto.brightness, 2.0);
         // Lo que quedó en el sidecar es lo normalizado, y get_edits lo lee igual.
-        assert_eq!(get_edits(ruta), Ok(devuelto));
+        assert_eq!(get_edits_impl(&ruta), Ok(devuelto));
     }
 
     #[test]
@@ -2699,7 +2693,7 @@ mod tests {
         assert_eq!(meta.develop, None);
         let crudo = xmp::read_sidecar_raw(Path::new(&ruta)).unwrap().unwrap();
         assert!(!crudo.contains("<vsk:Develop"), "{crudo}");
-        assert_eq!(get_edits(ruta), Ok(EditSettings::default()));
+        assert_eq!(get_edits_impl(&ruta), Ok(EditSettings::default()));
     }
 
     #[test]
@@ -2811,7 +2805,7 @@ mod tests {
 
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
         // El disco sigue con lo de la otra escritura, no con la edición nueva.
-        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+        assert_eq!(get_edits_impl(&ruta), Ok(edicion_ajena().normalize()));
     }
 
     #[test]
@@ -2839,7 +2833,7 @@ mod tests {
         );
 
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
-        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+        assert_eq!(get_edits_impl(&ruta), Ok(edicion_ajena().normalize()));
     }
 
     #[test]
@@ -2876,7 +2870,7 @@ mod tests {
         let res = set_edits_impl(&test_db(), ruta.clone(), edicion_de_prueba(), base);
 
         assert_eq!(res, Ok(edicion_de_prueba().normalize()));
-        assert_eq!(get_edits(ruta), Ok(edicion_de_prueba().normalize()));
+        assert_eq!(get_edits_impl(&ruta), Ok(edicion_de_prueba().normalize()));
     }
 
     #[test]
@@ -2933,7 +2927,7 @@ mod tests {
         )
         .unwrap();
 
-        let uri = render_edited_preview_impl(&test_db(), &ruta, None).unwrap();
+        let uri = render_edited_preview_impl(&ruta, None).unwrap();
         let img = imagen_del_data_uri(&uri);
 
         // Rotada 90°: 40×20 pasa a 20×40; brillo 0.5: 200 → ~100 (JPEG tolera ±3).
@@ -2954,8 +2948,7 @@ mod tests {
         )
         .unwrap();
 
-        let img =
-            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, Some(20)).unwrap());
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(20)).unwrap());
 
         assert_eq!(img.width().max(img.height()), 20);
         // Conserva la proporción: rotada 40×80 → 10×20.
@@ -2966,19 +2959,17 @@ mod tests {
     fn la_vista_previa_no_agranda_si_cabe_en_max_edge() {
         let dir = CarpetaDeEdicion::nueva("preview-chica");
         let ruta = dir.png("foto.png", 16, 8, [90, 90, 90]);
-        let img =
-            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, Some(500)).unwrap());
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(500)).unwrap());
         assert_eq!((img.width(), img.height()), (16, 8));
         // max_edge 0 se ignora.
-        let img =
-            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, Some(0)).unwrap());
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(0)).unwrap());
         assert_eq!((img.width(), img.height()), (16, 8));
     }
 
     #[test]
     fn la_vista_previa_de_un_archivo_inexistente_da_error() {
         let dir = CarpetaDeEdicion::nueva("preview-falta");
-        assert!(render_edited_preview_impl(&test_db(), &dir.ruta("falta.png"), None).is_err());
+        assert!(render_edited_preview_impl(&dir.ruta("falta.png"), None).is_err());
     }
 
     #[test]
@@ -2997,7 +2988,7 @@ mod tests {
         let db = Database::in_memory().unwrap();
         sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
 
-        let esperado = render_edited_preview_impl(&test_db(), &ruta, Some(8)).unwrap();
+        let esperado = render_edited_preview_impl(&ruta, Some(8)).unwrap();
         let verificado = render_edited_preview_checked_impl(&db, &ruta, Some(8));
 
         assert_eq!(verificado, Ok(esperado));
@@ -3030,7 +3021,7 @@ mod tests {
         let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
         sembrar_sidecar_ajeno(&ruta);
 
-        assert_eq!(get_edits(ruta), Ok(EditSettings::default()));
+        assert_eq!(get_edits_impl(&ruta), Ok(EditSettings::default()));
     }
 
     #[test]
@@ -3044,7 +3035,7 @@ mod tests {
         };
         xmp::write_sidecar(Path::new(&ruta), &propio).unwrap();
 
-        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+        assert_eq!(get_edits_impl(&ruta), Ok(edicion_ajena().normalize()));
     }
 
     #[test]
@@ -3058,7 +3049,7 @@ mod tests {
         };
         xmp::write_sidecar(Path::new(&ruta), &legacy).unwrap();
 
-        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+        assert_eq!(get_edits_impl(&ruta), Ok(edicion_ajena().normalize()));
     }
 
     #[test]
@@ -3075,8 +3066,7 @@ mod tests {
         };
         xmp::write_sidecar(Path::new(&ruta), &girada).unwrap();
 
-        let img =
-            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, None).unwrap());
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, None).unwrap());
 
         // Sin la rotación ajena, 40×20 queda 40×20 (rotada sería 20×40).
         assert_eq!((img.width(), img.height()), (40, 20));
@@ -3096,8 +3086,7 @@ mod tests {
         };
         xmp::write_sidecar(Path::new(&ruta), &girada).unwrap();
 
-        let img =
-            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, None).unwrap());
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, None).unwrap());
 
         assert_eq!((img.width(), img.height()), (20, 40));
     }
@@ -3344,17 +3333,12 @@ mod tests {
         );
         assert_eq!(fila.description.as_deref(), Some("Atardecer"));
         // Y el revelado quedó guardado y se lee como propio.
-        assert_eq!(get_edits_con(&db, &ruta), edicion_de_prueba().normalize());
+        assert_eq!(
+            get_edits_impl(&ruta).unwrap(),
+            edicion_de_prueba().normalize()
+        );
         let meta = xmp::read_sidecar(path).unwrap();
         assert_eq!(meta.rating, Some(5));
-    }
-
-    /// Lo que `get_edits` devuelve, pero con la base recibida.
-    fn get_edits_con(db: &Database, ruta: &str) -> EditSettings {
-        match read_sidecar_owned_for(db, Path::new(ruta)).unwrap() {
-            xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
-            _ => EditSettings::default(),
-        }
     }
 
     #[test]
@@ -3379,40 +3363,34 @@ mod tests {
         );
 
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
-        assert_eq!(get_edits_con(&db, &ruta), edicion_ajena().normalize());
+        // El sidecar del editor 2 sigue intacto en disco (aunque su `vsk:FileId` viejo lo
+        // haga ajeno al lector hasta que el escaneo lo re-selle: ventana documentada).
+        let en_disco = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(en_disco.develop, Some(edicion_ajena().normalize()));
     }
 
-    #[test]
-    fn el_commit_graba_la_pertenencia_del_sidecar_en_la_fila() {
-        let fotos = CarpetaDeEdicion::nueva("pertenencia-commit");
-        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
-        let db = test_db();
-        db.insert_or_update_media(&item(&ruta, "2024-03-15 10:00:00"))
-            .unwrap();
-        assert_eq!(db.owned_sidecar(&ruta).unwrap(), None);
+    // ── Modelo convergente (#112, ronda 4): re-sellado y pertenencia por la fila ──
 
-        commit_sidecar_edit(&db, Path::new(&ruta), SidecarEdit::Rating(Some(2)), || {
-            Ok(())
-        })
-        .unwrap();
-
-        let id = xmp::FileIdentity::of(Path::new(&ruta)).unwrap();
-        assert_eq!(db.owned_sidecar(&ruta).unwrap(), Some((id.mtime, id.size)));
-    }
-
-    // ── Ronda 3 (#112): la pertenencia es parte del commit y se lee bajo el candado ──
-
-    /// Prepara una foto indexada con un revelado propio guardado (sidecar estampado con
-    /// la identidad A y fila reconociéndolo). Devuelve las carpetas vivas, la ruta y el
-    /// texto del sidecar tal como quedó.
-    fn foto_con_revelado_propio(
+    /// Indexa una foto, le guarda puntaje, etiqueta, nota y revelado desde la galería
+    /// (sidecar estampado con la identidad de entonces) y devuelve las carpetas vivas.
+    fn foto_guardada_desde_la_galeria(
         nombre: &str,
-    ) -> (Database, CarpetaDeEdicion, CarpetaDeEdicion, String, String) {
+    ) -> (Database, CarpetaDeEdicion, CarpetaDeEdicion, String) {
         let fotos = CarpetaDeEdicion::nueva(&format!("{nombre}-fotos"));
         let miniaturas = CarpetaDeEdicion::nueva(&format!("{nombre}-minis"));
         let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
         let db = test_db();
         escanear(&db, &fotos, &miniaturas);
+        let path = Path::new(&ruta);
+        commit_sidecar_edit(&db, path, SidecarEdit::Rating(Some(5)), || {
+            db.set_rating(&ruta, Some(5)).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        commit_sidecar_edit(&db, path, SidecarEdit::Tags(vec!["Mar".into()]), || {
+            db.set_tags(&ruta, &["Mar".to_string()])
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
         set_edits_impl(
             &db,
             ruta.clone(),
@@ -3420,86 +3398,147 @@ mod tests {
             EditSettings::default(),
         )
         .unwrap();
-        let xml = std::fs::read_to_string(xmp::sidecar_path(Path::new(&ruta))).unwrap();
-        (db, fotos, miniaturas, ruta, xml)
+        (db, fotos, miniaturas, ruta)
     }
 
     #[test]
-    fn un_fallo_al_leer_la_pertenencia_no_descarta_el_arbol_del_sidecar() {
-        let (db, fotos, _minis, ruta, xml_previo) = foto_con_revelado_propio("pert-lectura");
-        editar_in_situ(&fotos, "foto.png");
-        // La lectura de la pertenencia falla (un valor que no es entero en la columna);
-        // grabar sigue andando, así que el único camino que puede fallar es el de leer.
-        db.execute_raw_for_test("UPDATE media_items SET owned_sidecar_mtime = 'basura'");
+    fn una_foto_nueva_en_una_ruta_reusada_no_hereda_el_arbol_ajeno_al_guardar() {
+        let fotos = CarpetaDeEdicion::nueva("reusada-guardar-fotos");
+        let miniaturas = CarpetaDeEdicion::nueva("reusada-guardar-minis");
+        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
+        // Quedó el `.xmp` de la foto borrada (puntaje, etiqueta y revelado de otra).
+        sembrar_sidecar_ajeno(&ruta);
+        let db = test_db();
+        escanear(&db, &fotos, &miniaturas);
+        assert_eq!(db.get_by_path(&ruta).unwrap().unwrap().rating, None);
 
-        // La baseline neutra es la que vería un editor que cree que el sidecar ya no
-        // es suyo: sin el fix, el guardado seguiría adelante y descartaría el árbol.
-        let res = set_edits_impl(&db, ruta.clone(), edicion_ajena(), EditSettings::default());
-
-        let err = res.expect_err("sin saber la pertenencia no se puede decidir: error");
-        assert!(err.contains("pertenencia"), "el error lo dice: {err}");
-        let en_disco = std::fs::read_to_string(xmp::sidecar_path(Path::new(&ruta))).unwrap();
-        assert_eq!(en_disco, xml_previo, "el sidecar propio no se reescribe");
-    }
-
-    #[test]
-    fn si_falla_grabar_la_pertenencia_se_revierte_el_sidecar_y_se_devuelve_error() {
-        let (db, fotos, _minis, ruta, xml_previo) = foto_con_revelado_propio("pert-escritura");
-        editar_in_situ(&fotos, "foto.png");
-        // Leer la pertenencia anda; grabarla falla.
-        db.execute_raw_for_test(
-            "CREATE TRIGGER pertenencia_rota BEFORE UPDATE OF owned_sidecar_mtime \
-             ON media_items BEGIN SELECT RAISE(ABORT, 'pertenencia rota'); END;",
-        );
-
-        let res = set_edits_impl(
-            &db,
-            ruta.clone(),
-            EditSettings::default(),
-            edicion_de_prueba(),
-        );
-
-        let err = res.expect_err("el guardado no puede darse por bueno");
-        assert!(err.contains("pertenencia"), "el error lo dice: {err}");
-        let en_disco = std::fs::read_to_string(xmp::sidecar_path(Path::new(&ruta))).unwrap();
-        assert_eq!(
-            en_disco, xml_previo,
-            "el sidecar quedó revertido: fila y XML siguen de acuerdo"
-        );
-        // Y el árbol sigue siendo propio: una relectura ve el revelado anterior.
-        assert_eq!(get_edits_con(&db, &ruta), edicion_de_prueba().normalize());
-    }
-
-    #[test]
-    fn un_lector_no_ve_ediciones_neutras_durante_un_guardado_concurrente() {
-        let (db, fotos, _minis, ruta, _xml) = foto_con_revelado_propio("pert-carrera");
-        let nueva = editar_in_situ(&fotos, "foto.png");
-        let path = Path::new(&ruta);
-        // Estado intermedio de un guardado en vuelo: el sidecar ya está estampado con la
-        // identidad nueva (B) pero la fila todavía reconoce la vieja (A).
-        xmp::write_sidecar(
-            path,
-            &xmp::XmpMetadata {
-                develop: Some(edicion_de_prueba().normalize()),
-                identity: Some(nueva),
-                ..xmp::XmpMetadata::default()
-            },
-        )
+        // Primer guardado de la foto nueva, ya con fila.
+        commit_sidecar_edit(&db, Path::new(&ruta), SidecarEdit::Rating(Some(2)), || {
+            db.set_rating(&ruta, Some(2)).map_err(|e| e.to_string())
+        })
         .unwrap();
 
-        let leido = crate::indexer::path_locks::leer_durante_un_guardado(
-            path,
-            || get_edits_con(&db, &ruta),
-            || {
-                db.set_owned_sidecar(&ruta, Some((nueva.mtime, nueva.size)))
-                    .unwrap()
-            },
-        );
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.rating, Some(2));
+        assert!(meta.tags.is_empty(), "no hereda las etiquetas ajenas");
+        assert_eq!(meta.develop, None, "no hereda el revelado ajeno");
+        assert_eq!(meta.identity, xmp::FileIdentity::of(Path::new(&ruta)));
+    }
 
+    #[test]
+    fn guardar_tras_una_edicion_in_situ_conserva_el_arbol_y_lo_resella() {
+        let (db, fotos, _minis, ruta) = foto_guardada_desde_la_galeria("insitu-guardar");
+        let nueva = editar_in_situ(&fotos, "foto.png");
+
+        // Sin escaneo de por medio: la fila todavía registra la identidad vieja.
+        commit_sidecar_edit(&db, Path::new(&ruta), SidecarEdit::Rating(Some(4)), || {
+            db.set_rating(&ruta, Some(4)).map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.rating, Some(4));
         assert_eq!(
-            leido,
-            edicion_de_prueba().normalize(),
-            "el lector espera al guardado y ve el revelado, no lo neutro"
+            meta.tags,
+            vec!["Mar".to_string()],
+            "las etiquetas sobreviven"
         );
+        assert_eq!(meta.develop, Some(edicion_de_prueba().normalize()));
+        assert_eq!(
+            meta.identity,
+            Some(nueva),
+            "el guardado re-sella al archivo"
+        );
+        assert_eq!(
+            get_edits_impl(&ruta).unwrap(),
+            edicion_de_prueba().normalize()
+        );
+    }
+
+    #[test]
+    fn la_papelera_y_restaurar_una_foto_editada_in_situ_conserva_sus_ediciones() {
+        let (db, fotos, miniaturas, ruta) = foto_guardada_desde_la_galeria("papelera");
+        editar_in_situ(&fotos, "foto.png");
+        // El escaneo reprocesa la foto rastreada y re-sella su sidecar.
+        escanear(&db, &fotos, &miniaturas);
+        // La papelera sólo saca la fila del índice (el `.xmp` se queda junto a la foto);
+        // al restaurar vuelve el mismo archivo, que el escaneo da de alta con fila nueva.
+        db.remove_by_path(&ruta).unwrap();
+        escanear(&db, &fotos, &miniaturas);
+
+        let fila = db.get_by_path(&ruta).unwrap().unwrap();
+        assert_eq!(fila.rating, Some(5), "el puntaje sobrevive a la papelera");
+        assert_eq!(fila.tags, vec!["Mar".to_string()]);
+        assert_eq!(
+            get_edits_impl(&ruta).unwrap(),
+            edicion_de_prueba().normalize()
+        );
+    }
+
+    #[test]
+    fn limpiar_la_cache_no_pierde_lo_reconstruible_de_una_foto_editada_in_situ() {
+        let (db, fotos, miniaturas, ruta) = foto_guardada_desde_la_galeria("limpiar-cache");
+        editar_in_situ(&fotos, "foto.png");
+        escanear(&db, &fotos, &miniaturas);
+
+        db.clear_unpinned().unwrap();
+        escanear(&db, &fotos, &miniaturas);
+
+        let fila = db.get_by_path(&ruta).unwrap().unwrap();
+        assert_eq!(
+            fila.rating,
+            Some(5),
+            "el reescaneo lo reconstruye del `.xmp`"
+        );
+        assert_eq!(fila.tags, vec!["Mar".to_string()]);
+        assert_eq!(
+            get_edits_impl(&ruta).unwrap(),
+            edicion_de_prueba().normalize()
+        );
+    }
+
+    #[test]
+    fn un_segundo_escaneo_no_adopta_el_xmp_ajeno_de_una_ruta_reusada() {
+        let fotos = CarpetaDeEdicion::nueva("reusada-escaneo-fotos");
+        let miniaturas = CarpetaDeEdicion::nueva("reusada-escaneo-minis");
+        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
+        sembrar_sidecar_ajeno(&ruta);
+        let antes = xmp::read_sidecar_raw(Path::new(&ruta)).unwrap();
+        let db = test_db();
+        escanear(&db, &fotos, &miniaturas);
+
+        // La foto nueva se edita in situ y el escaneo la reprocesa estando ya rastreada.
+        editar_in_situ(&fotos, "foto.png");
+        escanear(&db, &fotos, &miniaturas);
+
+        let fila = db.get_by_path(&ruta).unwrap().unwrap();
+        assert_eq!(fila.rating, None, "no adopta el puntaje ajeno");
+        assert!(fila.tags.is_empty());
+        assert_eq!(
+            xmp::read_sidecar_raw(Path::new(&ruta)).unwrap(),
+            antes,
+            "el escaneo no re-sella ni toca el `.xmp` de otra foto"
+        );
+    }
+
+    #[test]
+    fn una_fila_sin_firma_registrada_cae_al_comportamiento_previo_y_descarta_tras_un_cambio_in_situ(
+    ) {
+        // Limitación aceptada: sin identidad registrada (fila vieja, `mtime` NULL) no se
+        // puede saber si el sidecar es de esta foto, y se compara contra el archivo.
+        let fotos = CarpetaDeEdicion::nueva("sin-firma");
+        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
+        let db = test_db();
+        db.insert_or_update_media(&item(&ruta, "2024-03-15 10:00:00"))
+            .unwrap();
+        let path = Path::new(&ruta);
+        commit_sidecar_edit(&db, path, SidecarEdit::Rating(Some(5)), || Ok(())).unwrap();
+        editar_in_situ(&fotos, "foto.png");
+
+        commit_sidecar_edit(&db, path, SidecarEdit::Tags(vec!["Mar".into()]), || Ok(())).unwrap();
+
+        let meta = xmp::read_sidecar(path).unwrap();
+        assert_eq!(meta.rating, None, "el árbol previo se descartó");
+        assert_eq!(meta.tags, vec!["Mar".to_string()]);
     }
 }

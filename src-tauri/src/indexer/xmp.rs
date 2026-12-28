@@ -98,25 +98,6 @@ impl FileIdentity {
         };
         Some(Self { mtime, size })
     }
-
-    /// Reconstruye una identidad desde el par `(mtime, size)` que la base guarda en
-    /// las columnas `owned_sidecar_*`. El orden es el mismo que el de los campos.
-    pub fn from_pair((mtime, size): (i64, i64)) -> Self {
-        Self { mtime, size }
-    }
-}
-
-/// La identidad contra la que un lector debe comparar el `vsk:FileId` de un sidecar
-/// (#112): la del sidecar que la fila reconoce como propio (`owned`, de la base) si
-/// la hay, y si no, la del archivo que está ahora en la ruta. Así una edición in
-/// situ —que cambia la identidad del archivo pero no la del sidecar— sigue contando
-/// como propia (se compara contra la pertenencia persistida), mientras que una ruta
-/// reusada por otra foto, cuya fila es nueva y no tiene pertenencia (`owned` None),
-/// cae a comparar contra el archivo y marca el sidecar viejo como ajeno.
-pub fn comparison_identity(owned: Option<(i64, i64)>, path: &Path) -> Option<FileIdentity> {
-    owned
-        .map(FileIdentity::from_pair)
-        .or_else(|| FileIdentity::of(path))
 }
 
 /// ¿El sidecar con identidad `recorded` pertenece al archivo cuya identidad actual
@@ -995,7 +976,8 @@ pub enum SidecarEdit {
 /// [`build_xmp`] a partir de lo que [`parse_xmp`] alcance a rescatar: en ese caso
 /// no hay un árbol que preservar. Un `existing` vacío produce un sidecar nuevo.
 pub fn update_xmp(existing: &str, edit: &SidecarEdit) -> String {
-    rewrite_preserving(existing, edit, None).unwrap_or_else(|| regenerate(existing, edit, None))
+    rewrite_preserving(existing, Some(edit), None)
+        .unwrap_or_else(|| regenerate(existing, Some(edit), None))
 }
 
 /// Como [`update_xmp`], pero **estampa la identidad del archivo** (`vsk:FileId`) con
@@ -1006,23 +988,44 @@ pub fn update_xmp(existing: &str, edit: &SidecarEdit) -> String {
 /// ([`crate::indexer::commands`]); [`update_xmp`] (sin identidad) queda para los
 /// contextos sin un archivo detrás.
 pub fn update_xmp_stamped(existing: &str, edit: &SidecarEdit, identity: FileIdentity) -> String {
-    rewrite_preserving(existing, edit, Some(identity))
-        .unwrap_or_else(|| regenerate(existing, edit, Some(identity)))
+    rewrite_preserving(existing, Some(edit), Some(identity))
+        .unwrap_or_else(|| regenerate(existing, Some(edit), Some(identity)))
+}
+
+/// Re-sella SÓLO la identidad del archivo (`vsk:FileId`) del sidecar, preservando
+/// todo lo demás (puntaje, etiquetas, nota, ediciones y cualquier propiedad ajena).
+/// Es el núcleo del modelo convergente de #112: cuando el escaneo detecta que una
+/// foto YA rastreada cambió in situ —su archivo tiene una identidad nueva pero su
+/// sidecar sigue estampado con la vieja—, re-sella el `vsk:FileId` a la identidad
+/// actual, bajo el candado por ruta. Así el sidecar vuelve a coincidir con el archivo
+/// y todos los lectores (visor, exportación, próximo guardado, escaneo) lo reconocen
+/// como propio con la regla simple `sidecar.id == archivo.id`, sin que haga falta
+/// persistir ninguna divergencia. Idempotente: el que llama sólo re-sella cuando la
+/// identidad difiere, así que no reescribe el sidecar en cada escaneo.
+pub fn restamp_identity(existing: &str, identity: FileIdentity) -> String {
+    rewrite_preserving(existing, None, Some(identity))
+        .unwrap_or_else(|| regenerate(existing, None, Some(identity)))
 }
 
 /// Regenera el sidecar desde cero, aplicando la edición sobre lo que `parse_xmp`
 /// rescate del documento. Es el camino de reserva de [`update_xmp`]. Si `identity`
 /// es `Some`, la estampa (reemplazando la que hubiera); si es `None`, conserva la
 /// que `parse_xmp` rescató.
-fn regenerate(existing: &str, edit: &SidecarEdit, identity: Option<FileIdentity>) -> String {
+fn regenerate(
+    existing: &str,
+    edit: Option<&SidecarEdit>,
+    identity: Option<FileIdentity>,
+) -> String {
     let mut meta = parse_xmp(existing);
-    match edit {
-        SidecarEdit::Rating(rating) => meta.rating = *rating,
-        SidecarEdit::Tags(tags) => meta.tags = tags.clone(),
-        SidecarEdit::CaptureDate(date) => meta.capture_date = date.clone(),
-        SidecarEdit::Description(text) => meta.description = text.clone(),
-        SidecarEdit::Develop(settings) => {
-            meta.develop = settings.as_ref().copied().filter(|s| !s.is_identity());
+    if let Some(edit) = edit {
+        match edit {
+            SidecarEdit::Rating(rating) => meta.rating = *rating,
+            SidecarEdit::Tags(tags) => meta.tags = tags.clone(),
+            SidecarEdit::CaptureDate(date) => meta.capture_date = date.clone(),
+            SidecarEdit::Description(text) => meta.description = text.clone(),
+            SidecarEdit::Develop(settings) => {
+                meta.develop = settings.as_ref().copied().filter(|s| !s.is_identity());
+            }
         }
     }
     if let Some(id) = identity {
@@ -1037,16 +1040,19 @@ fn regenerate(existing: &str, edit: &SidecarEdit, identity: Option<FileIdentity>
 /// (XML mal formado o sin `rdf:Description`), para que [`update_xmp`] regenere.
 fn rewrite_preserving(
     existing: &str,
-    edit: &SidecarEdit,
+    edit: Option<&SidecarEdit>,
     identity: Option<FileIdentity>,
 ) -> Option<String> {
     let (replace_rating, replace_tags, replace_date, replace_description, replace_develop) =
         match edit {
-            SidecarEdit::Rating(_) => (true, false, false, false, false),
-            SidecarEdit::Tags(_) => (false, true, false, false, false),
-            SidecarEdit::CaptureDate(_) => (false, false, true, false, false),
-            SidecarEdit::Description(_) => (false, false, false, true, false),
-            SidecarEdit::Develop(_) => (false, false, false, false, true),
+            Some(SidecarEdit::Rating(_)) => (true, false, false, false, false),
+            Some(SidecarEdit::Tags(_)) => (false, true, false, false, false),
+            Some(SidecarEdit::CaptureDate(_)) => (false, false, true, false, false),
+            Some(SidecarEdit::Description(_)) => (false, false, false, true, false),
+            Some(SidecarEdit::Develop(_)) => (false, false, false, false, true),
+            // Re-sellado de sola identidad: no se reemplaza ninguna propiedad; el
+            // `vsk:FileId` se maneja aparte por `replace_fileid` (abajo).
+            None => (false, false, false, false, false),
         };
     // Cuando se estampa una identidad nueva, el `vsk:FileId` viejo se descarta
     // siempre (sea cual sea la edición) y se inyecta el actual: cada escritura
@@ -1245,7 +1251,7 @@ fn rewrite_description_start(
 /// (el texto va escapado por `escape`), así que se escriben crudos en el buffer.
 fn write_injected(
     writer: &mut Writer<Vec<u8>>,
-    edit: &SidecarEdit,
+    edit: Option<&SidecarEdit>,
     identity: Option<FileIdentity>,
 ) {
     let out = writer.get_mut();
@@ -1257,6 +1263,11 @@ fn write_injected(
         let ns = format!("xmlns:vsk=\"{NS_VSK}\"");
         out.extend_from_slice(fileid_block(&ns, &id).as_bytes());
     }
+    // Sin edición (re-sellado de sola identidad) no se inyecta ninguna propiedad: sólo
+    // el `vsk:FileId` de arriba, dejando el resto del árbol tal cual.
+    let Some(edit) = edit else {
+        return;
+    };
     match edit {
         SidecarEdit::Rating(Some(rating)) => {
             let rating = (*rating).min(5);
@@ -3354,23 +3365,5 @@ mod tests {
             read_sidecar_owned(&img, actual).unwrap(),
             SidecarRead::Owned(m) if m.rating == Some(2) && m.identity.is_none()
         ));
-    }
-
-    #[test]
-    fn la_identidad_de_comparacion_prefiere_la_pertenencia_de_la_fila_al_archivo() {
-        let dir = Temporal::nuevo("comparacion");
-        let img = dir.imagen("a.jpg");
-        std::fs::write(&img, b"contenido").unwrap();
-
-        // Con pertenencia en la fila, manda ella aunque el archivo diga otra cosa.
-        assert_eq!(
-            comparison_identity(Some((11, 22)), &img),
-            Some(FileIdentity::from_pair((11, 22)))
-        );
-        assert_eq!(FileIdentity::from_pair((11, 22)), id(11, 22));
-        // Sin pertenencia, cae al archivo.
-        assert_eq!(comparison_identity(None, &img), FileIdentity::of(&img));
-        // Sin pertenencia y sin archivo, no hay identidad (el sidecar se conserva).
-        assert_eq!(comparison_identity(None, &dir.imagen("falta.jpg")), None);
     }
 }

@@ -316,14 +316,6 @@ impl Database {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    /// Sólo para pruebas: ejecuta SQL crudo contra la base. Permite provocar un fallo
-    /// de SQLite en un punto exacto (un trigger que aborta, una columna renombrada)
-    /// desde otros módulos, que no ven la conexión privada.
-    #[cfg(test)]
-    pub(crate) fn execute_raw_for_test(&self, sql: &str) {
-        self.conn.lock().unwrap().execute_batch(sql).unwrap();
-    }
-
     fn from_connection(conn: Connection) -> SqliteResult<Self> {
         // `foreign_keys = ON` no persiste entre conexiones (SQLite lo arranca
         // apagado): se fija acá, al abrir, para que el `ON DELETE CASCADE` de la
@@ -467,27 +459,11 @@ impl Database {
         if !existing.contains("description") {
             conn.execute("ALTER TABLE media_items ADD COLUMN description TEXT", [])?;
         }
-        // Identidad (`mtime`, `size`) del sidecar que ESTA fila reconoce como propio
-        // (#112). Decide la pertenencia contra la fila y no contra el archivo: una
-        // edición in situ cambia la identidad del archivo pero el sidecar sigue siendo
-        // el mismo, así que comparar contra el archivo lo marcaría ajeno y se perdería
-        // su develop/puntaje/tags. Se graba cuando un sidecar con `vsk:FileId` coincide
-        // con el archivo (alta nueva propia, relleno de una fila vieja, o un guardado),
-        // y se conserva a través de las ediciones in situ. `NULL` en las filas sin
-        // pertenencia conocida —videos, fotos sin sidecar propio, y filas anteriores a
-        // estas columnas—: ahí la comparación cae al archivo, como antes de #112.
-        if !existing.contains("owned_sidecar_mtime") {
-            conn.execute(
-                "ALTER TABLE media_items ADD COLUMN owned_sidecar_mtime INTEGER",
-                [],
-            )?;
-        }
-        if !existing.contains("owned_sidecar_size") {
-            conn.execute(
-                "ALTER TABLE media_items ADD COLUMN owned_sidecar_size INTEGER",
-                [],
-            )?;
-        }
+        // El modelo convergente de #112 no persiste pertenencia de sidecar en la base: la
+        // identidad vive en el `vsk:FileId` del sidecar y el escaneo la re-sella al archivo.
+        // Las columnas `owned_sidecar_*` de la opción B anterior quedan huérfanas en una
+        // base ya migrada —no se usan y no se quitan: SQLite no elimina una columna sin
+        // recrear la tabla—; una base nueva directamente no las tiene.
         Ok(())
     }
 
@@ -684,53 +660,6 @@ impl Database {
         conn.execute(
             "UPDATE media_items SET mtime = ?1, file_size = ?2 WHERE original_path = ?3",
             params![mtime, file_size, path],
-        )?;
-        Ok(())
-    }
-
-    /// La identidad `(mtime, size)` del sidecar que esta fila reconoce como propio
-    /// (#112), o `None` si la fila no tiene pertenencia conocida (ambas columnas
-    /// `NULL`: foto sin sidecar propio, video, o fila anterior a estas columnas).
-    /// Quien lee un sidecar compara su `vsk:FileId` contra esta identidad —no contra
-    /// el archivo— para que una edición in situ (que cambia la identidad del archivo
-    /// pero no la del sidecar) siga contando como propia. `None` hace que la
-    /// comparación caiga al archivo, el comportamiento previo a #112.
-    pub fn owned_sidecar(&self, path: &str) -> SqliteResult<Option<(i64, i64)>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT owned_sidecar_mtime, owned_sidecar_size FROM media_items \
-             WHERE original_path = ?1",
-            params![path],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-        )
-        .optional()
-        .map(|pair| match pair {
-            Some((Some(mtime), Some(size))) => Some((mtime, size)),
-            _ => None,
-        })
-    }
-
-    /// Fija (o limpia, con `None`) la identidad del sidecar propio de una fila
-    /// indexada. `Some((mtime, size))` graba las dos columnas; `None` las deja en
-    /// `NULL`. No hace nada si la ruta no está en el índice.
-    pub fn set_owned_sidecar(&self, path: &str, identity: Option<(i64, i64)>) -> SqliteResult<()> {
-        let conn = self.conn.lock().unwrap();
-        Self::set_owned_sidecar_conn(&conn, path, identity)
-    }
-
-    fn set_owned_sidecar_conn(
-        conn: &Connection,
-        path: &str,
-        identity: Option<(i64, i64)>,
-    ) -> SqliteResult<()> {
-        let (mtime, size) = match identity {
-            Some((mtime, size)) => (Some(mtime), Some(size)),
-            None => (None, None),
-        };
-        conn.execute(
-            "UPDATE media_items SET owned_sidecar_mtime = ?1, owned_sidecar_size = ?2 \
-             WHERE original_path = ?3",
-            params![mtime, size, path],
         )?;
         Ok(())
     }
@@ -1331,39 +1260,29 @@ impl Database {
     /// pisar la fecha de las filas fijadas.
     pub fn clear_unpinned(&self) -> SqliteResult<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        // Se conservan, además de las de fecha corregida:
-        // - Las filas de algún álbum: con el cascade de `album_items`, borrarlas se
-        //   llevaría su membresía, y el reescaneo las re-indexa con un `id` nuevo que
-        //   ya no la recupera. Un álbum es una colección manual: limpiar la caché no
-        //   debe vaciarlo.
-        // - Las filas cuya pertenencia de sidecar (`owned_sidecar_*`) ya NO coincide
-        //   con la firma del archivo (`mtime`/`file_size`): son fotos editadas in situ
-        //   cuyo `.xmp` quedó estampado con una identidad vieja. El `owned_sidecar` es
-        //   el único vínculo que deja reconocer ese sidecar como propio; si se borra,
-        //   el reescaneo cae a la firma nueva, lo toma por ajeno y NO puede
-        //   reconstruirlo (el backfill exige que el sidecar coincida con el archivo).
-        //   Se perderían sus ediciones, puntaje, etiquetas y descripción. Las filas
-        //   cuya pertenencia coincide con la firma sí se borran: el reescaneo las
-        //   reconstruye tal cual.
-        const UNRECOVERABLE_OWNERSHIP: &str = "owned_sidecar_mtime IS NOT NULL \
-             AND (owned_sidecar_mtime IS NOT mtime OR owned_sidecar_size IS NOT file_size)";
+        // Se conservan, además de las de fecha corregida, las filas de algún álbum: con
+        // el cascade de `album_items`, borrarlas se llevaría su membresía, y el reescaneo
+        // las re-indexa con un `id` nuevo que ya no la recupera. Un álbum es una colección
+        // manual: limpiar la caché no debe vaciarlo. El resto es caché reconstruible por el
+        // reescaneo: las ediciones de una foto viven en su `.xmp` (que queda en disco), y
+        // el modelo convergente (#112) las re-aplica al reconstruir la fila porque el
+        // sidecar coincide con el archivo. (Limitación conocida: una foto editada EN SITU
+        // por fuera y todavía no reescaneada tiene su `.xmp` con la identidad vieja; si se
+        // limpia la caché justo en esa ventana, el reescaneo lo toma por ajeno y lo ignora
+        // —nunca lo borra—, y re-aplicar cualquier edición re-sella el sidecar.)
         let kept = {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare(
                 "SELECT original_path FROM media_items \
                  WHERE date_precision IS NOT NULL \
-                    OR id IN (SELECT media_id FROM album_items) \
-                    OR ({UNRECOVERABLE_OWNERSHIP})"
-            ))?;
+                    OR id IN (SELECT media_id FROM album_items)",
+            )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<SqliteResult<Vec<String>>>()?
         };
         conn.execute(
-            &format!(
-                "DELETE FROM media_items \
-                 WHERE date_precision IS NULL \
-                   AND id NOT IN (SELECT media_id FROM album_items) \
-                   AND NOT ({UNRECOVERABLE_OWNERSHIP})"
-            ),
+            "DELETE FROM media_items \
+             WHERE date_precision IS NULL \
+               AND id NOT IN (SELECT media_id FROM album_items)",
             [],
         )?;
         Ok(kept)
@@ -3442,28 +3361,6 @@ mod tests {
     }
 
     #[test]
-    fn limpiar_la_cache_conserva_la_foto_editada_in_situ_con_pertenencia_distinta_de_la_firma() {
-        let db = Database::in_memory().unwrap();
-        indexar(&db, "/insitu.jpg");
-        indexar(&db, "/normal.jpg");
-        // Editada in situ: la firma del archivo (B) ya no es la del sidecar propio (A).
-        db.set_signature("/insitu.jpg", 200, 20).unwrap();
-        db.set_owned_sidecar("/insitu.jpg", Some((100, 10)))
-            .unwrap();
-        // Normal: la pertenencia coincide con la firma, el reescaneo la reconstruye.
-        db.set_signature("/normal.jpg", 300, 30).unwrap();
-        db.set_owned_sidecar("/normal.jpg", Some((300, 30)))
-            .unwrap();
-
-        let conservadas = db.clear_unpinned().unwrap();
-
-        assert_eq!(conservadas, vec!["/insitu.jpg".to_string()]);
-        assert!(db.get_by_path("/insitu.jpg").unwrap().is_some());
-        assert_eq!(db.owned_sidecar("/insitu.jpg").unwrap(), Some((100, 10)));
-        assert!(db.get_by_path("/normal.jpg").unwrap().is_none());
-    }
-
-    #[test]
     fn limpiar_la_cache_conserva_las_fotos_que_estan_en_un_album() {
         let db = Database::in_memory().unwrap();
         let en_album = indexar(&db, "/en-album.jpg");
@@ -4088,81 +3985,5 @@ mod tests {
 
         assert!(db.paths_with_file_sizes(&[99]).unwrap().is_empty());
         assert!(db.paths_with_file_sizes(&[]).unwrap().is_empty());
-    }
-
-    #[test]
-    fn la_pertenencia_del_sidecar_arranca_vacia_se_graba_y_se_limpia() {
-        let db = Database::in_memory().unwrap();
-        db.insert_or_update_media(&item("/a/foto.jpg", "image", "2024-01-01 10:00:00"))
-            .unwrap();
-        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), None);
-
-        db.set_owned_sidecar("/a/foto.jpg", Some((123, 456)))
-            .unwrap();
-        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), Some((123, 456)));
-
-        db.set_owned_sidecar("/a/foto.jpg", None).unwrap();
-        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), None);
-    }
-
-    #[test]
-    fn la_pertenencia_de_una_ruta_no_indexada_es_ninguna_y_grabarla_no_falla() {
-        let db = Database::in_memory().unwrap();
-        assert_eq!(db.owned_sidecar("/no/esta.jpg").unwrap(), None);
-        db.set_owned_sidecar("/no/esta.jpg", Some((1, 2))).unwrap();
-        assert_eq!(db.owned_sidecar("/no/esta.jpg").unwrap(), None);
-    }
-
-    #[test]
-    fn la_pertenencia_sobrevive_a_reindexar_la_fila() {
-        let db = Database::in_memory().unwrap();
-        let foto = item("/a/foto.jpg", "image", "2024-01-01 10:00:00");
-        db.insert_or_update_media(&foto).unwrap();
-        db.set_owned_sidecar("/a/foto.jpg", Some((7, 8))).unwrap();
-
-        // El upsert del escaneo no nombra las columnas de pertenencia: no las pisa.
-        db.insert_or_update_media(&foto).unwrap();
-
-        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), Some((7, 8)));
-    }
-
-    #[test]
-    fn una_fila_borrada_y_vuelta_a_indexar_no_hereda_la_pertenencia() {
-        let db = Database::in_memory().unwrap();
-        let foto = item("/a/foto.jpg", "image", "2024-01-01 10:00:00");
-        db.insert_or_update_media(&foto).unwrap();
-        db.set_owned_sidecar("/a/foto.jpg", Some((7, 8))).unwrap();
-
-        db.remove_by_path("/a/foto.jpg").unwrap();
-        db.insert_or_update_media(&foto).unwrap();
-
-        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), None);
-    }
-
-    #[test]
-    fn una_base_sin_las_columnas_de_pertenencia_las_agrega_al_migrar() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute(
-            "CREATE TABLE media_items (id INTEGER PRIMARY KEY, original_path TEXT UNIQUE)",
-            [],
-        )
-        .unwrap();
-        Database::ensure_metadata_columns(&conn).unwrap();
-        // Idempotente: una segunda pasada no falla.
-        Database::ensure_metadata_columns(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO media_items (original_path) VALUES ('/a.jpg')",
-            [],
-        )
-        .unwrap();
-        Database::set_owned_sidecar_conn(&conn, "/a.jpg", Some((3, 4))).unwrap();
-        let fila: (Option<i64>, Option<i64>) = conn
-            .query_row(
-                "SELECT owned_sidecar_mtime, owned_sidecar_size FROM media_items",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(fila, (Some(3), Some(4)));
     }
 }

@@ -165,14 +165,7 @@ pub(crate) fn capture_datetime_for(path: &Path, media_type: &str) -> String {
 /// edición de puntaje/tags hecha desde otra app se refleja aunque la imagen en sí
 /// no se reindexe. Sin sidecar (o si no se lee) se conserva lo que haya en la
 /// cache; sólo se escribe si algo cambió. Los videos no llevan sidecar.
-pub(crate) fn refresh_sidecar(
-    db: &Database,
-    path: &Path,
-    media_type: &str,
-    existing: &MediaItem,
-    comparison: Option<crate::indexer::xmp::FileIdentity>,
-    file_id: Option<crate::indexer::xmp::FileIdentity>,
-) {
+pub(crate) fn refresh_sidecar(db: &Database, path: &Path, media_type: &str, existing: &MediaItem) {
     // Leer el sidecar y aplicarlo a la cache va bajo el candado por ruta, el mismo
     // que toma `commit_sidecar_edit`: así este refresco nunca copia al índice el
     // valor transitorio que una edición en curso dejó en el sidecar entre su
@@ -180,7 +173,7 @@ pub(crate) fn refresh_sidecar(
     // Un fallo de escritura acá sólo deja la cache sin refrescar hasta el próximo
     // escaneo —la fila ya estaba indexada—, así que se ignora como antes.
     let _ = with_path_lock(path, || {
-        apply_sidecar_to_cache(db, path, media_type, existing, comparison, file_id)
+        apply_sidecar_to_cache(db, path, media_type, existing)
     });
 }
 
@@ -196,64 +189,78 @@ fn apply_sidecar_to_cache(
     path: &Path,
     media_type: &str,
     existing: &MediaItem,
-    comparison: Option<crate::indexer::xmp::FileIdentity>,
-    file_id: Option<crate::indexer::xmp::FileIdentity>,
 ) -> rusqlite::Result<()> {
     if media_type != "image" {
         return Ok(());
     }
     use crate::indexer::xmp::SidecarRead;
-    // Sólo se aplica un sidecar que PERTENECE a la foto que está ahora en esta ruta.
-    // La pertenencia se decide contra `comparison` —la identidad del sidecar que la
-    // fila reconoce como propio, o la del archivo si la fila no tiene pertenencia
-    // conocida (#112)— y no contra el archivo directo: así una edición in situ (que
-    // cambia la identidad del archivo pero no la del sidecar) sigue siendo propia. Un
-    // sidecar ajeno (otra foto ocupó la ruta) se ignora, sin borrarlo, y la cache
-    // conserva lo suyo. Un error de lectura (`Err`) se trata como «sin metadata».
-    let Ok(read) = crate::indexer::xmp::read_sidecar_owned(path, comparison) else {
+    // Sólo se aplica un sidecar que PERTENECE a la foto que está ahora en esta ruta:
+    // su `vsk:FileId` coincide con la identidad actual del archivo (modelo convergente,
+    // #112). Para una foto YA rastreada que cambió in situ, el escaneo re-selló su
+    // sidecar a la identidad nueva (`process_candidate`), así que vuelve a coincidir y
+    // sus datos se conservan; un `.xmp` de otra foto que ocupó la ruta no coincide, se
+    // ignora sin borrarlo, y la cache conserva lo suyo. Un error de lectura (`Err`) o un
+    // sidecar ajeno/ausente se tratan como «sin metadata»: no se pisa la cache.
+    let Ok(SidecarRead::Owned(meta)) = crate::indexer::xmp::read_sidecar_owned_now(path) else {
         return Ok(());
     };
-    // Si el sidecar es LITERALMENTE de este archivo (su `vsk:FileId` coincide con la
-    // identidad actual), se graba como el sidecar propio de la fila: así una fila vieja
-    // (sin pertenencia) la rellena, y una edición in situ posterior —que cambiará la
-    // identidad del archivo pero no la del sidecar— seguirá comparándose contra esta
-    // identidad persistida y contando como propia. Es una escritura a la BASE, no al
-    // sidecar: el escaneo nunca muta el archivo del usuario.
     let key = path.to_str().unwrap_or("");
-    let recorded = match &read {
-        SidecarRead::Owned(meta) | SidecarRead::Foreign(meta) => meta.identity,
-        SidecarRead::Absent => None,
-    };
-    // El sidecar es literalmente de este archivo cuando su `vsk:FileId` coincide con la
-    // identidad actual, aunque la `comparison` (la pertenencia vieja de la fila) lo haya
-    // clasificado `Foreign`. Pasa cuando la fila quedó reconociendo una identidad vieja
-    // —una fila sin pertenencia, o la recuperación tras un `set_owned_sidecar` que falló
-    // en un guardado— y ahora archivo y sidecar comparten la identidad nueva.
-    let adopt = recorded.is_some() && recorded == file_id;
-    if adopt {
-        let _ = db.set_owned_sidecar(key, file_id.map(|f| (f.mtime, f.size)));
-    }
-    // Se aplica la metadata del sidecar propio de la fila (`Owned` según `comparison`) o
-    // de uno recién adoptado por coincidir con el archivo (`adopt`): en ese caso ya es el
-    // sidecar propio de esta foto, así que su metadata se aplica en la MISMA pasada en
-    // vez de esperar al próximo escaneo. Un sidecar que no coincide ni con la pertenencia
-    // ni con el archivo se sigue rechazando (se conserva lo que haya en la cache).
-    let to_apply = match read {
-        SidecarRead::Owned(meta) => Some(meta),
-        SidecarRead::Foreign(meta) if adopt => Some(meta),
-        _ => None,
-    };
-    if let Some(meta) = to_apply {
-        if meta.rating != existing.rating
-            || meta.tags != existing.tags
-            || meta.description != existing.description
-        {
-            db.set_rating(key, meta.rating)?;
-            db.set_tags(key, &meta.tags)?;
-            db.set_description(key, meta.description.as_deref())?;
-        }
+    if meta.rating != existing.rating
+        || meta.tags != existing.tags
+        || meta.description != existing.description
+    {
+        db.set_rating(key, meta.rating)?;
+        db.set_tags(key, &meta.tags)?;
+        db.set_description(key, meta.description.as_deref())?;
     }
     Ok(())
+}
+
+/// Re-sella el sidecar de una foto YA rastreada a la identidad actual del archivo, si
+/// hace falta (modelo convergente, #112). Cuando una foto que la galería ya seguía
+/// cambia in situ, su archivo pasa a una identidad nueva pero su `.xmp` sigue estampado
+/// con la vieja; re-sellarlo lo vuelve a hacer coincidir con el archivo, para que los
+/// lectores (visor, exportación, próximo guardado, escaneo) lo reconozcan como propio
+/// con la regla simple `id == id`. Sólo reescribe cuando hay sidecar y su `vsk:FileId`
+/// difiere: idempotente, sin thrashing, no reescribe en cada escaneo. Se llama con el
+/// candado por ruta YA tomado (desde `process_candidate`), que serializa el re-sellado
+/// contra un guardado de edición (#74) o un escaneo concurrente (#78) sobre la misma
+/// foto. Un fallo de lectura o escritura se ignora: el sidecar queda como estaba y el
+/// próximo escaneo lo reintenta; nunca se destruye nada.
+///
+/// `row_identity` es la identidad que la fila tiene REGISTRADA del archivo que indexó.
+/// Sólo se re-sella el sidecar que es de ESTA foto: su `vsk:FileId` coincide con lo que
+/// la fila registró (una edición in situ deja el sidecar con la identidad vieja, que es
+/// justo la que la fila todavía tiene). Un `.xmp` ajeno —de otra foto que reusó la ruta
+/// tras la papelera: la fila nueva quedó registrada con la identidad del archivo nuevo,
+/// que no coincide con el `vsk:FileId` del `.xmp` viejo— NO se toca, para no adoptarlo
+/// (sería reabrir #112). Un sidecar legacy sin identidad tampoco se re-sella acá: se deja
+/// como propio por compatibilidad y lo adopta el próximo guardado.
+fn restamp_tracked_sidecar(
+    path: &Path,
+    row_identity: Option<crate::indexer::xmp::FileIdentity>,
+    file_id: crate::indexer::xmp::FileIdentity,
+) {
+    use crate::indexer::xmp;
+    // Sin identidad registrada en la fila (fila vieja con `mtime` NULL) no se puede saber
+    // si el sidecar es de esta foto: no se re-sella (se cae al comportamiento previo a #112).
+    let Some(row_id) = row_identity else {
+        return;
+    };
+    let Ok(Some(raw)) = xmp::read_sidecar_raw(path) else {
+        return;
+    };
+    let sidecar_id = xmp::parse_xmp(&raw).identity;
+    // Si ya está estampado con la identidad actual, no se reescribe (idempotente).
+    if sidecar_id == Some(file_id) {
+        return;
+    }
+    // Sólo el sidecar cuya identidad coincide con la que la fila registró es de esta foto.
+    if sidecar_id != Some(row_id) {
+        return;
+    }
+    let restamped = xmp::restamp_identity(&raw, file_id);
+    let _ = xmp::write_sidecar_atomic(path, &restamped);
 }
 
 /// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
@@ -285,51 +292,32 @@ fn reconcile_entry(db: &Database, path: &Path, media_type: &str) -> bool {
         return true;
     };
     let Some((cur_mtime, cur_size)) = file_signature(path) else {
-        // No se pudo leer la firma: no decidir a ciegas, refrescar el sidecar. Sin
-        // identidad actual (`None`) el sidecar no se puede invalidar: se conserva.
-        refresh_sidecar(db, path, media_type, &existing, None, None);
+        // No se pudo leer la firma: no decidir a ciegas, refrescar el sidecar y
+        // reintentar luego.
+        refresh_sidecar(db, path, media_type, &existing);
         return false;
     };
-    // La identidad actual del archivo —el mismo par que la firma—.
-    let file_id = Some(crate::indexer::xmp::FileIdentity {
-        mtime: cur_mtime,
-        size: cur_size,
-    });
-    // La identidad contra la que se decide la pertenencia (#112): la del sidecar que
-    // la fila reconoce como propio si la hay, o la del archivo si no. Una edición in
-    // situ cambia `file_id` pero no la pertenencia persistida, así que el sidecar
-    // sigue siendo propio; una ruta reusada tiene fila sin pertenencia y cae al
-    // archivo, marcando el `.xmp` viejo como ajeno.
-    let owned = db.owned_sidecar(key).ok().flatten();
-    let comparison = owned
-        .map(crate::indexer::xmp::FileIdentity::from_pair)
-        .or(file_id);
     match stored_mtime {
         Some(mtime) if mtime == cur_mtime && existing.file_size == cur_size => {
-            // Sin cambios: sólo el refresco barato del sidecar.
-            refresh_sidecar(db, path, media_type, &existing, comparison, file_id);
+            // Sin cambios: sólo el refresco barato del sidecar. Como la foto no cambió,
+            // su `vsk:FileId` sigue coincidiendo con el archivo, así que una edición
+            // externa de puntaje/tags en el sidecar (digiKam) se aplica igual.
+            refresh_sidecar(db, path, media_type, &existing);
             false
         }
         None => {
             // Relleno de la firma de una fila vieja, sin reprocesar.
             let _ = db.set_signature(key, cur_mtime, cur_size);
-            refresh_sidecar(db, path, media_type, &existing, comparison, file_id);
+            refresh_sidecar(db, path, media_type, &existing);
             false
         }
         _ => {
-            // Firma distinta: edición in situ. Se refresca el sidecar acá mismo
-            // —un XMP legible y PROPIO de esta foto es autoritativo, incluso vaciando
-            // puntaje y tags— para que ese cambio se aplique aunque después el
-            // reproceso de contenido falle (EXIF o miniatura ilegibles) y
-            // `process_candidate` salga antes de leer el sidecar. Si la identidad del
-            // sidecar no coincide con el archivo actual (otra foto ocupó la ruta), se
-            // ignora y la cache conserva lo que tenía (el `COALESCE` del alta no la
-            // pisa). Después se reencola: la firma sigue pendiente hasta que el
-            // reproceso termine bien. `process_candidate` regenera la miniatura desde
-            // el original (no se reusa la cacheada) y la reemplaza de forma atómica.
-            // No se borra nada acá: si el reproceso falla, la miniatura vieja sigue
-            // mostrándose y se reintenta luego.
-            refresh_sidecar(db, path, media_type, &existing, comparison, file_id);
+            // Firma distinta: la foto se editó in situ. Se reencola para reprocesarla
+            // entera; `process_candidate` re-sella su sidecar a la identidad nueva bajo
+            // el candado (modelo convergente, #112) y aplica su metadata en esa pasada.
+            // La firma sigue pendiente hasta que el reproceso termine bien, y la
+            // miniatura se regenera desde el original y se reemplaza de forma atómica,
+            // así no hay ventana sin miniatura si algo falla.
             true
         }
     }
@@ -387,15 +375,12 @@ fn process_candidate(
     // el segundo en entrar ve la firma que ya dejó el primero y no rehace el trabajo.
     with_path_lock(path, || {
         let key = path.to_str().unwrap_or("");
-        // La identidad contra la que se decide la pertenencia (#112): la del sidecar que
-        // la fila reconoce como propio si la hay (edición in situ: se conserva aunque
-        // cambie `file_id`), o la del archivo si no (fila nueva de una ruta reusada: cae
-        // al archivo y el `.xmp` viejo queda ajeno). En un alta nueva no hay fila todavía
-        // y `owned_sidecar` es `None`, así que la comparación cae al archivo.
-        let owned = db.owned_sidecar(key).ok().flatten();
-        let comparison = owned
-            .map(crate::indexer::xmp::FileIdentity::from_pair)
-            .or(file_id);
+        // ¿Hay fila para esta ruta? Distingue una foto YA rastreada (edición in situ:
+        // hay fila con su historia y sus ediciones) de un alta (ruta nueva, o reusada
+        // tras la papelera, que limpió la fila). El modelo convergente (#112) sólo
+        // re-sella el sidecar de una foto rastreada; un alta no re-sella, así que un
+        // `.xmp` de otra foto que ocupó la ruta queda ajeno y no se hereda.
+        let existing_row = db.entry_with_mtime(key).ok().flatten();
 
         // Single-flight por ruta (#78): si otro escaneo ya reprocesó esta ruta a esta
         // misma firma mientras esperábamos el candado, la fila ya quedó al día. No se
@@ -406,16 +391,13 @@ fn process_candidate(
         // no es un error, la ruta quedó consistente. Se compara contra la firma
         // capturada arriba, no contra el disco, para que una edición in situ ocurrida
         // entretanto (firma distinta) sí dispare el reproceso en vez de saltearse.
-        if let Ok(Some((existing, Some(stored_mtime)))) = db.entry_with_mtime(key) {
-            if stored_mtime == mtime && existing.file_size == file_size {
+        if let Some((existing, Some(stored_mtime))) = &existing_row {
+            if *stored_mtime == mtime && existing.file_size == file_size {
                 // Si el refresco barato del sidecar falla al escribir en la base, se
                 // reporta como error del escaneo —igual que el camino completo cuando
                 // `index_entry_atomic` falla—, en vez de dar éxito con la cache sin
                 // actualizar.
-                return apply_sidecar_to_cache(
-                    db, path, media_type, &existing, comparison, file_id,
-                )
-                .is_ok();
+                return apply_sidecar_to_cache(db, path, media_type, existing).is_ok();
             }
         }
 
@@ -475,36 +457,42 @@ fn process_candidate(
             return false;
         }
 
-        // El sidecar XMP es la fuente de verdad del puntaje, los tags y la
-        // descripción. `Some` —aunque venga vacío, con el puntaje, los tags o la
-        // nota borrados— se aplica autoritativo (puede limpiar); `None` —sin
-        // sidecar, ilegible, o perteneciente a OTRA foto (identidad distinta: la
-        // ruta la reusó una foto nueva)— conserva lo que haya en la cache. Así una
-        // foto nueva en la ruta de una borrada no hereda el `.xmp` viejo. La
-        // pertenencia se decide contra `comparison` (#112).
-        let read = if media_type == "image" {
-            crate::indexer::xmp::read_sidecar_owned(path, comparison).ok()
+        // Modelo convergente (#112): si esta foto YA estaba rastreada (hay fila) y
+        // cambió in situ, su sidecar quedó estampado con la identidad vieja. Se re-sella
+        // su `vsk:FileId` a la identidad actual —bajo el candado que ya tenemos y recién
+        // tras confirmar, en la re-verificación de arriba, que el archivo no se movió—
+        // para que vuelva a coincidir con el archivo y se reconozca como propio con la
+        // regla simple `id == id`. Sólo se re-sella el sidecar de ESTA foto: su identidad
+        // coincide con la que la fila registró (`row_identity`). Un alta (sin fila), o una
+        // ruta reusada tras la papelera cuya fila nueva quedó registrada con la identidad
+        // del archivo nuevo, deja ajeno el `.xmp` de la otra foto y NO lo re-sella: no se
+        // hereda (el bug central de #112).
+        if media_type == "image" {
+            if let Some(id) = file_id {
+                let row_identity = existing_row.as_ref().and_then(|(item, stored_mtime)| {
+                    stored_mtime.map(|m| crate::indexer::xmp::FileIdentity {
+                        mtime: m,
+                        size: item.file_size,
+                    })
+                });
+                restamp_tracked_sidecar(path, row_identity, id);
+            }
+        }
+
+        // El sidecar XMP es la fuente de verdad del puntaje, los tags y la descripción.
+        // `Owned` —aunque venga vacío, con el puntaje, los tags o la nota borrados— se
+        // aplica autoritativo (puede limpiar); un sidecar ausente, ilegible o ajeno
+        // (otra foto ocupó la ruta: identidad distinta) conserva lo que haya en la cache,
+        // así una foto nueva en la ruta de una borrada no hereda el `.xmp` viejo. La
+        // pertenencia es la regla simple `sidecar.id == archivo.id`: para una foto
+        // rastreada el re-sellado de arriba ya la hizo coincidir.
+        let sidecar = if media_type == "image" {
+            match crate::indexer::xmp::read_sidecar_owned(path, file_id) {
+                Ok(crate::indexer::xmp::SidecarRead::Owned(meta)) => Some(meta),
+                _ => None,
+            }
         } else {
             None
-        };
-        // La identidad que el sidecar declara (su `vsk:FileId`), para grabar la
-        // pertenencia si resulta ser literalmente la de este archivo (más abajo).
-        let recorded = match &read {
-            Some(crate::indexer::xmp::SidecarRead::Owned(meta))
-            | Some(crate::indexer::xmp::SidecarRead::Foreign(meta)) => meta.identity,
-            _ => None,
-        };
-        // El sidecar es literalmente de este archivo cuando su `vsk:FileId` coincide con
-        // la identidad actual, aunque la `comparison` (la pertenencia vieja de la fila) lo
-        // haya clasificado `Foreign`: se lo adopta como propio (más abajo), así que su
-        // metadata se aplica en la MISMA pasada y no queda un escaneo con el puntaje, los
-        // tags y la descripción viejos. Un sidecar que no coincide ni con la pertenencia
-        // ni con el archivo se sigue tratando como ajeno (`None`): conserva lo de la cache.
-        let adopt = recorded.is_some() && recorded == file_id;
-        let sidecar = match read {
-            Some(crate::indexer::xmp::SidecarRead::Owned(meta)) => Some(meta),
-            Some(crate::indexer::xmp::SidecarRead::Foreign(meta)) if adopt => Some(meta),
-            _ => None,
         };
         let (rating, tags, description) = match &sidecar {
             Some(meta) => (meta.rating, meta.tags.clone(), meta.description.clone()),
@@ -545,16 +533,6 @@ fn process_candidate(
         if let Err(e) = db.index_entry_atomic(&entry) {
             info!("Error indexing media entry: {}", e);
             return false;
-        }
-        // Si el sidecar es LITERALMENTE de este archivo (su `vsk:FileId` coincide con la
-        // identidad actual), se graba como el sidecar propio de la fila: en un alta nueva
-        // la fija, y así una edición in situ posterior —que cambiará la identidad del
-        // archivo pero no la del sidecar— se seguirá comparando contra esta identidad y
-        // contará como propia (#112). Si es ajeno (ruta reusada) o viejo sin identidad,
-        // no se toca: la fila nueva queda sin pertenencia (NULL) y una fila reprocesada
-        // conserva la que tenía. Es una escritura a la BASE, no al sidecar.
-        if adopt {
-            let _ = db.set_owned_sidecar(key, file_id.map(|f| (f.mtime, f.size)));
         }
         true
     })
@@ -1441,21 +1419,34 @@ mod tests {
     }
 
     #[test]
-    fn una_firma_distinta_con_el_sidecar_vaciado_limpia_el_puntaje_al_reconciliar() {
-        let (_tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-vacio", None, &[]);
+    fn una_firma_distinta_con_el_sidecar_vaciado_limpia_el_puntaje_al_reprocesar() {
+        let (tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-vacio", None, &[]);
 
+        // La firma distinta reencola la foto; el reproceso aplica su sidecar.
         assert!(reconcile_entry(&db, &foto, "image"));
+        assert!(process_candidate(
+            &db,
+            &foto,
+            "image",
+            Some(&tmp.0.join("thumbs"))
+        ));
 
         assert_eq!(puntaje(&db, &foto), None);
-        // La firma sigue pendiente: la foto se reprocesa igual.
-        assert!(reconcile_entry(&db, &foto, "image"));
+        // Ya reprocesada, la firma quedó al día.
+        assert!(!reconcile_entry(&db, &foto, "image"));
     }
 
     #[test]
-    fn una_firma_distinta_con_un_sidecar_con_puntaje_lo_aplica_al_reconciliar() {
-        let (_tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-tres", Some(3), &[]);
+    fn una_firma_distinta_con_un_sidecar_con_puntaje_lo_aplica_al_reprocesar() {
+        let (tmp, db, foto) = foto_editada_con_sidecar("recon-sidecar-tres", Some(3), &[]);
 
         assert!(reconcile_entry(&db, &foto, "image"));
+        assert!(process_candidate(
+            &db,
+            &foto,
+            "image",
+            Some(&tmp.0.join("thumbs"))
+        ));
 
         assert_eq!(puntaje(&db, &foto), Some(3));
     }
@@ -1689,7 +1680,7 @@ mod tests {
         escribir_nota(&foto, Some("nueva"), None);
         let existing = fila(&db, &foto);
 
-        apply_sidecar_to_cache(&db, &foto, "image", &existing, None, None).unwrap();
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
 
         let despues = fila(&db, &foto);
         assert_eq!(despues.description.as_deref(), Some("nueva"));
@@ -1707,7 +1698,7 @@ mod tests {
         let existing = fila(&db, &foto);
         assert_eq!(existing.description, None);
 
-        apply_sidecar_to_cache(&db, &foto, "image", &existing, None, None).unwrap();
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
 
         assert_eq!(nota(&db, &foto).as_deref(), Some("agregada"));
     }
@@ -1724,7 +1715,7 @@ mod tests {
         escribir_nota(&foto, None, None);
         let existing = fila(&db, &foto);
 
-        apply_sidecar_to_cache(&db, &foto, "image", &existing, None, None).unwrap();
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
 
         assert_eq!(nota(&db, &foto), None);
     }
@@ -1739,7 +1730,7 @@ mod tests {
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
         let existing = fila(&db, &foto);
 
-        apply_sidecar_to_cache(&db, &foto, "image", &existing, None, None).unwrap();
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
 
         let despues = fila(&db, &foto);
         assert_eq!(despues.description, existing.description);
@@ -1757,7 +1748,7 @@ mod tests {
         escribir_nota(&foto, Some("no debería copiarse"), None);
         let existing = fila(&db, &foto);
 
-        apply_sidecar_to_cache(&db, &foto, "video", &existing, None, None).unwrap();
+        apply_sidecar_to_cache(&db, &foto, "video", &existing).unwrap();
 
         assert_eq!(nota(&db, &foto), None);
     }
@@ -1963,77 +1954,13 @@ mod tests {
         db.set_description(ruta, Some("mi nota")).unwrap();
         escribir_sidecar_con_identidad(&foto, Some(5), &["Vieja"], Some("ajena"), otra_identidad());
         let existing = fila(&db, &foto);
-        let actual = crate::indexer::xmp::FileIdentity::of(&foto);
 
-        apply_sidecar_to_cache(&db, &foto, "image", &existing, actual, None).unwrap();
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
 
         let f = fila(&db, &foto);
         assert_eq!(f.rating, Some(2));
         assert_eq!(f.tags, vec!["mia".to_string()]);
         assert_eq!(f.description.as_deref(), Some("mi nota"));
-    }
-
-    #[test]
-    fn apply_sidecar_to_cache_aplica_la_metadata_al_adoptar_la_pertenencia_del_archivo() {
-        let tmp = Temp::new("ident-apply-adopta");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        let ruta = foto.to_str().unwrap();
-        // La fila reconoce un sidecar viejo (A) y tiene metadata vieja.
-        let vieja = crate::indexer::xmp::FileIdentity { mtime: 1, size: 1 };
-        db.set_owned_sidecar(ruta, Some((vieja.mtime, vieja.size)))
-            .unwrap();
-        db.set_rating(ruta, Some(1)).unwrap();
-        db.set_tags(ruta, &["vieja".to_string()]).unwrap();
-        // El sidecar actual está estampado con la identidad del archivo (B).
-        let actual = crate::indexer::xmp::FileIdentity::of(&foto);
-        escribir_sidecar_con_identidad(&foto, Some(5), &["Nueva"], None, actual);
-        let existing = fila(&db, &foto);
-
-        apply_sidecar_to_cache(&db, &foto, "image", &existing, Some(vieja), actual).unwrap();
-
-        let a = actual.unwrap();
-        assert_eq!(db.owned_sidecar(ruta).unwrap(), Some((a.mtime, a.size)));
-        let f = fila(&db, &foto);
-        assert_eq!(
-            f.rating,
-            Some(5),
-            "la metadata se aplica en la misma pasada"
-        );
-        assert_eq!(f.tags, vec!["Nueva".to_string()]);
-    }
-
-    #[test]
-    fn process_candidate_aplica_la_metadata_al_adoptar_la_pertenencia_del_archivo() {
-        let tmp = Temp::new("ident-proc-adopta");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        let ruta = foto.to_str().unwrap();
-        // La fila reconoce un sidecar viejo (A) y tiene metadata vieja.
-        db.set_owned_sidecar(ruta, Some((1, 1))).unwrap();
-        db.set_rating(ruta, Some(1)).unwrap();
-        db.set_tags(ruta, &["vieja".to_string()]).unwrap();
-        // El sidecar actual está estampado con la identidad del archivo (B).
-        let actual = crate::indexer::xmp::FileIdentity::of(&foto);
-        escribir_sidecar_con_identidad(&foto, Some(5), &["Nueva"], None, actual);
-        // Fuerza el procesamiento completo (la firma guardada ya no coincide).
-        invalidar_firma_guardada(&db, &foto);
-
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-
-        let a = actual.unwrap();
-        assert_eq!(db.owned_sidecar(ruta).unwrap(), Some((a.mtime, a.size)));
-        let f = fila(&db, &foto);
-        assert_eq!(
-            f.rating,
-            Some(5),
-            "la metadata se aplica en la misma pasada"
-        );
-        assert_eq!(f.tags, vec!["Nueva".to_string()]);
     }
 
     #[test]
@@ -2047,7 +1974,7 @@ mod tests {
         escribir_sidecar_con_identidad(&foto, Some(5), &["Nueva"], Some("n"), actual);
         let existing = fila(&db, &foto);
 
-        apply_sidecar_to_cache(&db, &foto, "image", &existing, actual, None).unwrap();
+        apply_sidecar_to_cache(&db, &foto, "image", &existing).unwrap();
 
         let f = fila(&db, &foto);
         assert_eq!(f.rating, Some(5));
@@ -2137,63 +2064,68 @@ mod tests {
             db.get_by_path(foto.to_str().unwrap()).unwrap().is_none(),
             "no debe quedar una fila con la firma del contenido anterior"
         );
-        assert_eq!(db.owned_sidecar(foto.to_str().unwrap()).unwrap(), None);
     }
 
     #[test]
-    fn un_archivo_sin_cambios_durante_el_procesamiento_se_indexa_y_graba_la_pertenencia() {
-        let tmp = Temp::new("pertenencia-alta");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        let id = crate::indexer::xmp::FileIdentity::of(&foto).unwrap();
-        escribir_sidecar_con_identidad(&foto, Some(4), &["Mar"], None, Some(id));
-
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-
-        let key = foto.to_str().unwrap();
-        assert_eq!(db.owned_sidecar(key).unwrap(), Some((id.mtime, id.size)));
-        assert_eq!(fila(&db, &foto).rating, Some(4));
-    }
-
-    #[test]
-    fn el_escaneo_rellena_la_pertenencia_de_una_fila_vieja_cuyo_sidecar_coincide() {
-        let tmp = Temp::new("pertenencia-relleno");
-        // Las miniaturas fuera de la carpeta escaneada, para que el recorrido no las
-        // tome por fotos.
-        let tmp_minis = Temp::new("pertenencia-relleno-minis");
-        let thumbs = tmp_minis.0.clone();
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        let key = foto.to_str().unwrap();
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        assert_eq!(
-            db.owned_sidecar(key).unwrap(),
-            None,
-            "sin sidecar no hay pertenencia"
-        );
-
-        // Fila anterior a las columnas: indexada, con sidecar que coincide con el archivo.
-        let id = crate::indexer::xmp::FileIdentity::of(&foto).unwrap();
-        escribir_sidecar_con_identidad(&foto, Some(3), &[], None, Some(id));
-        scan_paths(&db, std::slice::from_ref(&tmp.0), Some(&thumbs), |_| {}).unwrap();
-
-        assert_eq!(db.owned_sidecar(key).unwrap(), Some((id.mtime, id.size)));
-        assert_eq!(fila(&db, &foto).rating, Some(3));
-    }
-
-    #[test]
-    fn el_escaneo_no_graba_pertenencia_de_un_sidecar_ajeno_ni_lo_aplica() {
+    fn el_escaneo_no_aplica_ni_toca_el_sidecar_de_otra_foto_en_un_alta() {
         let tmp = Temp::new("pertenencia-ajena");
         let thumbs = tmp.0.join("thumbs");
         let db = Database::in_memory().unwrap();
         let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        let key = foto.to_str().unwrap();
         escribir_sidecar_con_identidad(&foto, Some(5), &["Vieja"], None, otra_identidad());
+        let antes = crate::indexer::xmp::read_sidecar_raw(&foto).unwrap();
 
         assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
 
-        assert_eq!(db.owned_sidecar(key).unwrap(), None);
-        assert_eq!(fila(&db, &foto).rating, None);
+        assert_eq!(fila(&db, &foto).rating, None, "no hereda el puntaje ajeno");
+        assert_eq!(
+            crate::indexer::xmp::read_sidecar_raw(&foto).unwrap(),
+            antes,
+            "un alta nunca re-sella ni destruye el `.xmp` de otra foto"
+        );
+    }
+
+    #[test]
+    fn process_candidate_resella_el_sidecar_de_una_foto_rastreada_editada_in_situ_y_aplica_su_metadata(
+    ) {
+        let tmp = Temp::new("resellado");
+        let thumbs = tmp.0.join("thumbs");
+        let db = Database::in_memory().unwrap();
+        let foto = guardar(&tmp.0, "a.png", false, 0.0);
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+        // Sidecar de la galería, estampado con la identidad de ANTES de la edición, con
+        // metadata que la fila todavía no tiene.
+        escribir_sidecar_con_identidad(
+            &foto,
+            Some(5),
+            &["Nueva"],
+            None,
+            crate::indexer::xmp::FileIdentity::of(&foto),
+        );
+        // Otra app edita el archivo in situ: cambia tamaño y mtime.
+        std::fs::write(&foto, {
+            let mut b = std::fs::read(&foto).unwrap();
+            b.extend_from_slice(&[0u8; 16]);
+            b
+        })
+        .unwrap();
+
+        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
+
+        let id_actual = crate::indexer::xmp::FileIdentity::of(&foto);
+        let sellado = crate::indexer::xmp::parse_xmp(
+            &crate::indexer::xmp::read_sidecar_raw(&foto)
+                .unwrap()
+                .unwrap(),
+        )
+        .identity;
+        assert_eq!(sellado, id_actual, "el sidecar quedó re-sellado al archivo");
+        let f = fila(&db, &foto);
+        assert_eq!(
+            f.rating,
+            Some(5),
+            "la metadata se aplica en la misma pasada"
+        );
+        assert_eq!(f.tags, vec!["Nueva".to_string()]);
     }
 }
