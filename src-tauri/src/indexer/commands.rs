@@ -388,13 +388,17 @@ fn read_sidecar_owned_for(db: &Database, path: &Path) -> Result<xmp::SidecarRead
 /// interfaz. Para el front es transparente (toda invocación de Tauri ya es asíncrona).
 #[tauri::command]
 pub async fn get_edits(path: String) -> Result<EditSettings, String> {
-    tauri::async_runtime::spawn_blocking(move || get_edits_impl(&path))
+    let db = get_db();
+    tauri::async_runtime::spawn_blocking(move || get_edits_impl(db, &path))
         .await
         .map_err(|e| format!("No se pudo leer las ediciones: {e}"))?
 }
 
-/// El cuerpo de [`get_edits`], sincrónico, para probarlo sin el runtime de Tauri.
-fn get_edits_impl(path: &str) -> Result<EditSettings, String> {
+/// El cuerpo de [`get_edits`], sincrónico, con la base recibida para probarlo sin el
+/// runtime de Tauri ni la base global `get_db()` (mismo patrón que `set_edits_impl` y
+/// `render_edited_preview_impl`). La base entra para que la prueba sustituya una en
+/// memoria y ejercite el comando real, no una copia de su lógica.
+fn get_edits_impl(db: &Database, path: &str) -> Result<EditSettings, String> {
     // Un error de LECTURA del sidecar no es «sin ediciones». Si se tratara como
     // neutro, el editor tomaría ese neutro como su baseline guardada y, al
     // guardar, pisaría las ediciones reales que el sidecar sí tenía. Por eso se
@@ -402,7 +406,7 @@ fn get_edits_impl(path: &str) -> Result<EditSettings, String> {
     // Sólo se aplican las ediciones de un sidecar que PERTENECE a esta foto: si otra
     // foto ocupó esta ruta, su sidecar viejo no coincide en identidad y se ignora (se
     // muestra el original), para no heredar las ediciones de la foto anterior.
-    let develop = match read_sidecar_owned_for(get_db(), Path::new(path))? {
+    let develop = match read_sidecar_owned_for(db, Path::new(path))? {
         xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
         xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
     };
@@ -1230,16 +1234,6 @@ mod tests {
                 None => std::env::remove_var("XDG_DATA_HOME"),
             }
         }
-    }
-
-    /// Lo que `get_edits` devuelve, pero con la base recibida (el comando usa la base
-    /// global del usuario, que una prueba no debe tocar).
-    fn get_edits_con(db: &Database, ruta: &str) -> Result<EditSettings, String> {
-        let develop = match read_sidecar_owned_for(db, Path::new(ruta))? {
-            xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
-            xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
-        };
-        Ok(develop.normalize())
     }
 
     fn item(path: &str, created_at: &str) -> MediaItem {
@@ -2602,7 +2596,7 @@ mod tests {
         let dir = CarpetaDeEdicion::nueva("sin-sidecar");
         let ruta = dir.ruta("foto.jpg");
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(EditSettings::default())
         );
     }
@@ -2615,7 +2609,7 @@ mod tests {
         // es «no existe».
         std::fs::create_dir(xmp::sidecar_path(Path::new(&ruta))).unwrap();
 
-        let res = get_edits_con(&test_db(), &ruta);
+        let res = get_edits_impl(&test_db(), &ruta);
 
         assert!(
             res.is_err(),
@@ -2664,7 +2658,7 @@ mod tests {
         assert_eq!(devuelto.rotation, 90);
         assert_eq!(devuelto.brightness, 2.0);
         // Lo que quedó en el sidecar es lo normalizado, y get_edits lo lee igual.
-        assert_eq!(get_edits_con(&test_db(), &ruta), Ok(devuelto));
+        assert_eq!(get_edits_impl(&test_db(), &ruta), Ok(devuelto));
     }
 
     #[test]
@@ -2692,7 +2686,7 @@ mod tests {
         let crudo = xmp::read_sidecar_raw(Path::new(&ruta)).unwrap().unwrap();
         assert!(!crudo.contains("<vsk:Develop"), "{crudo}");
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(EditSettings::default())
         );
     }
@@ -2807,7 +2801,7 @@ mod tests {
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
         // El disco sigue con lo de la otra escritura, no con la edición nueva.
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(edicion_ajena().normalize())
         );
     }
@@ -2838,7 +2832,7 @@ mod tests {
 
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(edicion_ajena().normalize())
         );
     }
@@ -2878,7 +2872,7 @@ mod tests {
 
         assert_eq!(res, Ok(edicion_de_prueba().normalize()));
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(edicion_de_prueba().normalize())
         );
     }
@@ -3035,7 +3029,7 @@ mod tests {
         sembrar_sidecar_ajeno(&ruta);
 
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(EditSettings::default())
         );
     }
@@ -3052,7 +3046,7 @@ mod tests {
         xmp::write_sidecar(Path::new(&ruta), &propio).unwrap();
 
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(edicion_ajena().normalize())
         );
     }
@@ -3069,7 +3063,7 @@ mod tests {
         xmp::write_sidecar(Path::new(&ruta), &legacy).unwrap();
 
         assert_eq!(
-            get_edits_con(&test_db(), &ruta),
+            get_edits_impl(&test_db(), &ruta),
             Ok(edicion_ajena().normalize())
         );
     }
@@ -3364,7 +3358,7 @@ mod tests {
         assert_eq!(fila.rating, Some(5), "el puntaje sobrevive a la papelera");
         assert_eq!(fila.tags, vec!["Mar".to_string()]);
         assert_eq!(
-            get_edits_con(&db, &ruta).unwrap(),
+            get_edits_impl(&db, &ruta).unwrap(),
             edicion_de_prueba().normalize()
         );
     }
@@ -3398,7 +3392,7 @@ mod tests {
         );
         assert!(fila.tags.is_empty(), "no hereda sus etiquetas");
         assert_eq!(
-            get_edits_con(&db, &ruta).unwrap(),
+            get_edits_impl(&db, &ruta).unwrap(),
             EditSettings::default(),
             "el visor no muestra el revelado ajeno"
         );
@@ -3430,7 +3424,7 @@ mod tests {
         );
         assert_eq!(fila.tags, vec!["Mar".to_string()]);
         assert_eq!(
-            get_edits_con(&db, &ruta).unwrap(),
+            get_edits_impl(&db, &ruta).unwrap(),
             edicion_de_prueba().normalize()
         );
     }
