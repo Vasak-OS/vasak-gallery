@@ -357,6 +357,28 @@ pub(crate) mod test_support {
         out
     }
 
+    /// Guarda en `dir/name` un JPEG de 40×20 en el sensor (mitad izquierda roja,
+    /// mitad derecha azul) con `Orientation = 6`: al orientarlo es un retrato de
+    /// 20×40 con el rojo ARRIBA y el azul ABAJO. Distingue el original orientado
+    /// de la miniatura del sensor (apaisada: rojo a la izquierda).
+    pub fn original_con_mitades_orientado(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_fn(40, 20, |x, _| {
+            if x < 20 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        }));
+        img.save(&path).unwrap();
+        std::fs::write(
+            &path,
+            jpeg_con_orientacion(&std::fs::read(&path).unwrap(), 6),
+        )
+        .unwrap();
+        path
+    }
+
     /// Una fila del índice mínima para `path`.
     pub fn item(path: &Path, media_type: &str, created_at: &str, rating: Option<u8>) -> MediaItem {
         MediaItem {
