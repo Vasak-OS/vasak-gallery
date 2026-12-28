@@ -146,14 +146,28 @@ fn resolve_entry(db: &Database, path: &str, thumbnails_dir: &Path) -> Result<Res
             .map_err(|e| format!("No se pudo generar la miniatura: {e}"))?
     };
 
-    // Las ediciones no destructivas viven en el sidecar; se leen acá para
-    // aplicarlas a la salida. Un sidecar AUSENTE es «sin ediciones»; un error de
-    // LECTURA se propaga, y la foto se saltea con su motivo (en vez de exportarse
-    // sin las ediciones que sí tenía y darse por exportada bien).
-    let edits = xmp::read_sidecar_result(Path::new(path))
-        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
-        .and_then(|meta| meta.develop)
-        .unwrap_or_default();
+    // Las ediciones no destructivas viven en el sidecar; se leen acá para aplicarlas a la
+    // salida. Un sidecar AUSENTE es «sin ediciones»; un error de LECTURA se propaga, y la
+    // foto se saltea con su motivo (en vez de exportarse sin las ediciones que sí tenía y
+    // darse por exportada bien). La pertenencia usa la MISMA regla simple que el guardado y el
+    // visor (#112): se compara el `vsk:FileId` del sidecar contra la identidad del archivo que
+    // está ahora en la ruta. El de OTRA foto que reusó la ruta no coincide y se ignora. (Editar
+    // el original por fuera de la galería también lo deja ajeno: no está soportado, ver la nota
+    // en `xmp`.) Se lee bajo el MISMO candado por ruta que usa la escritura, para ver un estado
+    // coherente.
+    let edits = crate::indexer::path_locks::with_path_lock(
+        Path::new(path),
+        || -> Result<EditSettings, String> {
+            match xmp::read_sidecar_owned_now(Path::new(path))
+                .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
+            {
+                xmp::SidecarRead::Owned(meta) => Ok(meta.develop.unwrap_or_default()),
+                xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => {
+                    Ok(EditSettings::default())
+                }
+            }
+        },
+    )?;
 
     Ok(Resolved {
         item,
@@ -860,5 +874,41 @@ mod tests {
             .unwrap();
         let img = image::load_from_memory(&bytes).unwrap();
         assert!(img.height() > img.width(), "la miniatura no salió girada");
+    }
+
+    #[test]
+    fn resolve_entry_ignora_las_ediciones_de_un_sidecar_de_otra_foto() {
+        let fotos = Temp::new("resolve-ajeno");
+        let cache = Temp::new("resolve-ajeno-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        // El `.xmp` de la foto anterior que ocupó esta ruta: identidad distinta.
+        let ajeno = xmp::XmpMetadata {
+            develop: Some(girada_90()),
+            identity: Some(xmp::FileIdentity { mtime: 1, size: 1 }),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(&foto, &ajeno).unwrap();
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        assert_eq!(r.edits, EditSettings::default());
+        assert!(!r.has_edits());
+    }
+
+    #[test]
+    fn resolve_entry_aplica_las_ediciones_de_un_sidecar_con_la_identidad_que_coincide() {
+        let fotos = Temp::new("resolve-propio");
+        let cache = Temp::new("resolve-propio-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        let propio = xmp::XmpMetadata {
+            develop: Some(girada_90()),
+            identity: xmp::FileIdentity::of(&foto),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(&foto, &propio).unwrap();
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        assert_eq!(r.edits, girada_90());
     }
 }

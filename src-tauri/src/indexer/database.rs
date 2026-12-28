@@ -459,6 +459,11 @@ impl Database {
         if !existing.contains("description") {
             conn.execute("ALTER TABLE media_items ADD COLUMN description TEXT", [])?;
         }
+        // El fix de #112 no persiste pertenencia de sidecar en la base: la identidad vive
+        // en el `vsk:FileId` del sidecar y se compara contra el archivo que está en la ruta.
+        // Las columnas `owned_sidecar_*` de una iteración anterior quedan huérfanas en una
+        // base ya migrada —no se usan y no se quitan: SQLite no elimina una columna sin
+        // recrear la tabla—; una base nueva directamente no las tiene.
         Ok(())
     }
 
@@ -1248,17 +1253,23 @@ impl Database {
     }
 
     /// Borra del índice las filas sin fecha corregida (`date_precision` nulo) que
-    /// además no pertenezcan a ningún álbum, y devuelve las rutas de las que se
-    /// conservan (las fijadas y las que están en algún álbum). «Limpiar caché» la
-    /// usa para no perder las correcciones ni vaciar los álbumes: el reescaneo
-    /// reconstruye lo borrado y el upsert `ON CONFLICT` no vuelve a pisar la fecha
-    /// de las filas fijadas.
+    /// además no pertenezcan a ningún álbum ni tengan pertenencia de sidecar
+    /// irreconstruible, y devuelve las rutas de las que se conservan. «Limpiar
+    /// caché» la usa para no perder las correcciones, los álbumes ni las ediciones:
+    /// el reescaneo reconstruye lo borrado y el upsert `ON CONFLICT` no vuelve a
+    /// pisar la fecha de las filas fijadas.
     pub fn clear_unpinned(&self) -> SqliteResult<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        // También se conservan las filas que pertenecen a algún álbum: con el
-        // cascade de `album_items`, borrarlas se llevaría su membresía, y el
-        // reescaneo las re-indexa con un `id` nuevo que ya no la recupera. Un
-        // álbum es una colección manual: limpiar la caché no debe vaciarlo.
+        // Se conservan, además de las de fecha corregida, las filas de algún álbum: con
+        // el cascade de `album_items`, borrarlas se llevaría su membresía, y el reescaneo
+        // las re-indexa con un `id` nuevo que ya no la recupera. Un álbum es una colección
+        // manual: limpiar la caché no debe vaciarlo. El resto es caché reconstruible por el
+        // reescaneo: las ediciones de una foto viven en su `.xmp` (que queda en disco), y
+        // el reescaneo las re-aplica al reconstruir la fila porque el sidecar coincide con
+        // el archivo (regla simple de #112). (Limitación conocida: una foto editada por
+        // fuera de la galería tiene su `.xmp` con la identidad vieja; el reescaneo lo toma
+        // por ajeno y lo ignora —nunca lo borra—, y un guardado posterior lo sobreescribe.
+        // Editar el original por fuera no está soportado, ver la nota en `xmp`.)
         let kept = {
             let mut stmt = conn.prepare(
                 "SELECT original_path FROM media_items \

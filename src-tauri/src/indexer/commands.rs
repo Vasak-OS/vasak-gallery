@@ -169,11 +169,13 @@ pub async fn search_suggestions(
 /// `cache_update` se recibe como cierre para poder probar el camino de fallo sin
 /// una base que falle de verdad.
 fn commit_sidecar_edit(
+    db: &Database,
     image_path: &Path,
     edit: SidecarEdit,
     cache_update: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     commit_sidecar_change(
+        db,
         image_path,
         |_previous| Ok(Some((edit, ()))),
         |()| cache_update(),
@@ -189,41 +191,77 @@ fn commit_sidecar_edit(
 /// fuente de verdad— y no una foto vieja de la cache, que otra aplicación pudo
 /// haber dejado atrás. Devuelve si hubo cambios que escribir.
 fn commit_sidecar_change<T>(
+    db: &Database,
     image_path: &Path,
     plan: impl FnOnce(Option<&str>) -> Result<Option<(SidecarEdit, T)>, String>,
     cache_update: impl FnOnce(&T) -> Result<(), String>,
 ) -> Result<bool, String> {
+    // `db` se conserva en la firma para no cascadear el cambio por todos los llamadores
+    // (y por `commit_sidecar_edit`): con la regla simple (#112) la escritura ya no consulta
+    // el índice; decide y estampa contra el archivo vivo.
+    let _ = db;
     with_path_lock(image_path, || {
+        // La identidad del archivo que está AHORA en esta ruta: contra ella se decide la
+        // pertenencia del sidecar y con ella se estampa su `vsk:FileId` (regla simple, #112).
+        // Tras guardar, el sidecar coincide con el archivo y los lectores lo reconocen como
+        // propio con la regla `id == id`. `None` si el `stat` falla (archivo inaccesible un
+        // momento): se escribe sin estampar.
+        let current_id = xmp::FileIdentity::of(image_path);
+
         // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
         // lectura: un sidecar ilegible no se pisa, se propaga el error.
         let previous = xmp::read_sidecar_raw(image_path)
             .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
 
-        let Some((edit, data)) = plan(previous.as_deref())? else {
+        // ¿El sidecar que hay es de ESTA foto? Lo es si su `vsk:FileId` coincide con la
+        // identidad del archivo que está ahora en la ruta. Si coincide, se conserva su árbol y
+        // se edita preservando el resto. Si NO coincide —un `.xmp` ajeno de otra foto que ocupó
+        // antes esta ruta— su árbol se descarta: la foto nueva no hereda puntaje, etiquetas ni
+        // ediciones, y la escritura parte de cero estampando la identidad del archivo actual.
+        // (Editar el original por fuera de la galería también cambia su identidad y deja el
+        // `.xmp` propio como ajeno: no está soportado, ver la nota en `xmp`.)
+        let effective: Option<&str> = match &previous {
+            Some(xml) => {
+                let sidecar_id = xmp::parse_xmp(xml).identity;
+                if xmp::sidecar_belongs(sidecar_id, current_id) {
+                    previous.as_deref()
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let Some((edit, data)) = plan(effective)? else {
             return Ok(false);
         };
 
-        let new_xml = xmp::update_xmp(previous.as_deref().unwrap_or(""), &edit);
+        let base = effective.unwrap_or("");
+        // Estampa el `vsk:FileId` con la identidad del archivo vivo, para que tras guardar el
+        // sidecar coincida con el archivo y un lector —o un segundo guardado— lo reconozca como
+        // propio. Si el `stat` falló (`None`), se escribe sin estampar.
+        let new_xml = match current_id {
+            Some(id) => xmp::update_xmp_stamped(base, &edit, id),
+            None => xmp::update_xmp(base, &edit),
+        };
         xmp::write_sidecar_atomic(image_path, &new_xml)
             .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
 
+        // Revierte el sidecar a su contenido previo (o lo borra si no había) cuando la
+        // actualización de la cache falla, para no dejar el par sidecar/cache
+        // desincronizado. El candado por ruta mantiene toda la ventana (escribir → cache
+        // → revertir) cerrada al escaneo, que toma el mismo candado antes de leer el
+        // sidecar; por eso nunca copia al índice un valor transitorio.
         if let Err(cache_err) = cache_update(&data) {
-            // La cache falló: se restaura el sidecar para no dejar el par
-            // desincronizado. El candado por ruta mantiene toda esta ventana
-            // (escribir → cache → revertir) cerrada al escaneo, que toma el mismo
-            // candado antes de leer el sidecar para aplicarlo a la cache; por eso
-            // nunca copia al índice el valor transitorio que acá se revierte. (El
-            // próximo escaneo también reconcilia desde el sidecar, pero revertir
-            // cierra la ventana de inmediato.)
-            let rollback = match previous {
-                Some(xml) => xmp::write_sidecar_atomic(image_path, &xml),
+            let restore = match &previous {
+                Some(xml) => xmp::write_sidecar_atomic(image_path, xml),
                 None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
                     // Que ya no esté es el resultado buscado.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     other => other,
                 },
             };
-            return match rollback {
+            return match restore {
                 Ok(()) => Err(cache_err),
                 // Falló la cache y además la reversión: el sidecar quedó con el
                 // valor nuevo y la cache con el viejo. Se reporta junto, para que
@@ -248,11 +286,16 @@ pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
         }
     }
 
-    commit_sidecar_edit(Path::new(&path), SidecarEdit::Rating(rating), || {
-        get_db()
-            .set_rating(&path, rating)
-            .map_err(|e| format!("Database error: {e}"))
-    })
+    commit_sidecar_edit(
+        get_db(),
+        Path::new(&path),
+        SidecarEdit::Rating(rating),
+        || {
+            get_db()
+                .set_rating(&path, rating)
+                .map_err(|e| format!("Database error: {e}"))
+        },
+    )
 }
 
 /// Fija las etiquetas de una imagen. Normaliza por tramos y como lista (recorta
@@ -263,11 +306,16 @@ pub fn set_rating(path: String, rating: Option<u8>) -> Result<(), String> {
 pub fn set_tags(path: String, tags: Vec<String>) -> Result<(), String> {
     let tags = tag_tree::normalize_tag_list(tags);
 
-    commit_sidecar_edit(Path::new(&path), SidecarEdit::Tags(tags.clone()), || {
-        get_db()
-            .set_tags(&path, &tags)
-            .map_err(|e| format!("Database error: {e}"))
-    })
+    commit_sidecar_edit(
+        get_db(),
+        Path::new(&path),
+        SidecarEdit::Tags(tags.clone()),
+        || {
+            get_db()
+                .set_tags(&path, &tags)
+                .map_err(|e| format!("Database error: {e}"))
+        },
+    )
 }
 
 /// Fija la descripción o nota libre de una imagen. La normaliza (saca caracteres
@@ -298,6 +346,7 @@ fn set_description_impl(
     let description = xmp::normalize_description(description.as_deref());
 
     commit_sidecar_edit(
+        db,
         Path::new(path),
         SidecarEdit::Description(description.clone()),
         || {
@@ -314,18 +363,50 @@ fn set_description_impl(
 /// parámetros neutros, que el front interpreta como «sin editar»: muestra el
 /// original. Es una lectura tolerante: un sidecar ilegible se trata como sin
 /// ediciones (no rompe la apertura de la foto).
+/// Lee el sidecar de `path` con la MISMA regla de pertenencia que la escritura (#112): pertenece
+/// si su `vsk:FileId` coincide con la identidad del ARCHIVO que está ahora en la ruta. Un `.xmp`
+/// de otra foto que reusó la ruta tras la papelera no coincide y queda ajeno → no se aplica.
+/// Editar el original por fuera de la galería también cambia su identidad y deja el `.xmp` propio
+/// como ajeno: no está soportado (ver la nota en `xmp`). Lo usan los lectores de a una foto
+/// (visor, edición, export).
+///
+/// Se lee bajo el MISMO candado por ruta que usa la escritura, para ver un estado coherente: sin
+/// él, un lector podría leer el sidecar en medio de la reversión de una escritura. (`db` se
+/// conserva en la firma para no cascadear el cambio por todos los llamadores; esta regla simple
+/// no consulta el índice.)
+fn read_sidecar_owned_for(db: &Database, path: &Path) -> Result<xmp::SidecarRead, String> {
+    let _ = db;
+    with_path_lock(path, || {
+        xmp::read_sidecar_owned_now(path)
+            .map_err(|e| format!("No se pudo leer el sidecar de '{}': {e}", path.display()))
+    })
+}
+
+/// Lee las ediciones de una foto. Despacha la lectura fuera del hilo principal (como
+/// `render_edited_preview`): toma el candado por ruta, y si un escaneo está reprocesando
+/// esa misma foto tiene ese candado, así que esperarlo en el hilo principal trabaría la
+/// interfaz. Para el front es transparente (toda invocación de Tauri ya es asíncrona).
 #[tauri::command]
-pub fn get_edits(path: String) -> Result<EditSettings, String> {
+pub async fn get_edits(path: String) -> Result<EditSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || get_edits_impl(&path))
+        .await
+        .map_err(|e| format!("No se pudo leer las ediciones: {e}"))?
+}
+
+/// El cuerpo de [`get_edits`], sincrónico, para probarlo sin el runtime de Tauri.
+fn get_edits_impl(path: &str) -> Result<EditSettings, String> {
     // Un error de LECTURA del sidecar no es «sin ediciones». Si se tratara como
     // neutro, el editor tomaría ese neutro como su baseline guardada y, al
     // guardar, pisaría las ediciones reales que el sidecar sí tenía. Por eso se
     // propaga el error; un sidecar ausente (`Ok(None)`) sí es neutro.
-    let meta = xmp::read_sidecar_result(Path::new(&path))
-        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?;
-    Ok(meta
-        .and_then(|meta| meta.develop)
-        .unwrap_or_default()
-        .normalize())
+    // Sólo se aplican las ediciones de un sidecar que PERTENECE a esta foto: si otra
+    // foto ocupó esta ruta, su sidecar viejo no coincide en identidad y se ignora (se
+    // muestra el original), para no heredar las ediciones de la foto anterior.
+    let develop = match read_sidecar_owned_for(get_db(), Path::new(path))? {
+        xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
+        xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
+    };
+    Ok(develop.normalize())
 }
 
 /// Mensaje de conflicto de concurrencia optimista al guardar ediciones: el
@@ -379,6 +460,18 @@ pub fn set_edits(
     settings: EditSettings,
     base: EditSettings,
 ) -> Result<EditSettings, String> {
+    set_edits_impl(get_db(), path, settings, base)
+}
+
+/// El cuerpo de [`set_edits`] con la base recibida, para probarlo sin la base global
+/// (mismo patrón que `set_description_impl`). La base entra porque la pertenencia del
+/// sidecar se decide contra la fila (#112): `commit_sidecar_change` la necesita.
+fn set_edits_impl(
+    db: &Database,
+    path: String,
+    settings: EditSettings,
+    base: EditSettings,
+) -> Result<EditSettings, String> {
     let normalized = settings.normalize();
     let stored = if normalized.is_identity() {
         None
@@ -390,6 +483,7 @@ pub fn set_edits(
     let base = canonical_baseline(base);
 
     commit_sidecar_change(
+        db,
         Path::new(&path),
         move |previous| {
             // El `vsk:Develop` que el sidecar tiene AHORA, en la misma forma
@@ -410,6 +504,13 @@ pub fn set_edits(
     )?;
 
     Ok(normalized)
+}
+
+/// Sólo para pruebas: una base en memoria para los lectores que ahora la reciben
+/// (`set_edits_impl`, `render_edited_preview_impl`).
+#[cfg(test)]
+fn test_db() -> Database {
+    Database::in_memory().unwrap()
 }
 
 /// Renderiza la vista previa de una imagen **con sus ediciones aplicadas** y la
@@ -448,21 +549,29 @@ fn render_edited_preview_checked_impl(
     {
         return Err(format!("La ruta no está en el índice: {path}"));
     }
-    render_edited_preview_impl(path, max_edge)
+    render_edited_preview_impl(db, path, max_edge)
 }
 
 /// El cuerpo de [`render_edited_preview`], sincrónico, para poder probarlo sin el
-/// runtime de Tauri.
-fn render_edited_preview_impl(path: &str, max_edge: Option<u32>) -> Result<String, String> {
+/// runtime de Tauri. La pertenencia del sidecar usa la misma regla simple que el guardado y la
+/// exportación (`read_sidecar_owned_for`, contra el archivo vivo): así lo que se ve y lo que se
+/// exporta siguen coincidiendo. Un `.xmp` ajeno (ruta reusada) no se aplica.
+fn render_edited_preview_impl(
+    db: &Database,
+    path: &str,
+    max_edge: Option<u32>,
+) -> Result<String, String> {
     use base64::Engine;
 
     // Un error de lectura del sidecar se propaga (no se trata como «sin
     // ediciones»): mejor que falle la vista previa a mostrar el original como si
     // no tuviera ediciones.
-    let settings = xmp::read_sidecar_result(Path::new(path))
-        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
-        .and_then(|meta| meta.develop)
-        .unwrap_or_default();
+    // Igual que `get_edits`: un sidecar que pertenece a otra foto (ruta reusada) se
+    // ignora, así la vista previa muestra el original y no las ediciones ajenas.
+    let settings = match read_sidecar_owned_for(db, Path::new(path))? {
+        xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
+        xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
+    };
     let decoded = crate::indexer::thumbnail::decode_image_oriented(Path::new(path))?;
     let mut edited = settings.apply(&decoded);
 
@@ -559,6 +668,7 @@ fn rewrite_library(
         let path = item.original_path.clone();
         let cache_tags = item.tags.clone();
         let committed = commit_sidecar_change(
+            db,
             Path::new(&path),
             |previous| {
                 // La verdad es el sidecar; la cache sólo cubre el caso sin sidecar.
@@ -783,6 +893,7 @@ pub fn set_capture_date(
     let xmp_date = capture_date::xmp_datetime(&created_at, precision)
         .ok_or_else(|| "No se pudo formatear la fecha para el XMP".to_string())?;
     commit_sidecar_edit(
+        db,
         Path::new(&path),
         SidecarEdit::CaptureDate(Some(xmp_date)),
         write_cache,
@@ -852,28 +963,31 @@ pub fn shift_capture_dates_impl(
 /// entre la transacción y esta exportación, el sidecar queda con la fecha vigente
 /// y no se pisa con una más vieja. Si la ruta ya no está indexada, no hace nada.
 fn export_capture_date_to_sidecar(db: &Database, image_path: &Path) -> Result<(), String> {
-    with_path_lock(image_path, || {
-        let path = image_path.to_string_lossy();
-        let Some((created_at, precision)) = db
-            .capture_date_of(&path)
-            .map_err(|e| format!("Database error: {e}"))?
-        else {
-            return Ok(());
-        };
-        let precision =
-            capture_date::Precision::from_column(precision.as_deref().unwrap_or("full"));
-        let Some(xmp_date) = capture_date::xmp_datetime(&created_at, precision) else {
-            return Ok(());
-        };
-        let previous = xmp::read_sidecar_raw(image_path)
-            .map_err(|e| format!("No se pudo leer el sidecar XMP: {e}"))?;
-        let new_xml = xmp::update_xmp(
-            previous.as_deref().unwrap_or(""),
-            &SidecarEdit::CaptureDate(Some(xmp_date)),
-        );
-        xmp::write_sidecar_atomic(image_path, &new_xml)
-            .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))
-    })
+    // Pasa por `commit_sidecar_change` —en vez de leer/escribir a mano— para heredar
+    // su candado por ruta, el estampado de la identidad del archivo y el descarte de
+    // un sidecar ajeno: así exportar la fecha a una foto nueva que ocupó una ruta
+    // vieja no arrastra el árbol del sidecar anterior.
+    commit_sidecar_change(
+        db,
+        image_path,
+        |_previous| {
+            let path = image_path.to_string_lossy();
+            let Some((created_at, precision)) = db
+                .capture_date_of(&path)
+                .map_err(|e| format!("Database error: {e}"))?
+            else {
+                return Ok(None);
+            };
+            let precision =
+                capture_date::Precision::from_column(precision.as_deref().unwrap_or("full"));
+            let Some(xmp_date) = capture_date::xmp_datetime(&created_at, precision) else {
+                return Ok(None);
+            };
+            Ok(Some((SidecarEdit::CaptureDate(Some(xmp_date)), ())))
+        },
+        |()| Ok(()),
+    )
+    .map(|_changed| ())
 }
 
 /// Los grupos de candidatos a duplicado del índice: imágenes con hash
@@ -1116,6 +1230,16 @@ mod tests {
                 None => std::env::remove_var("XDG_DATA_HOME"),
             }
         }
+    }
+
+    /// Lo que `get_edits` devuelve, pero con la base recibida (el comando usa la base
+    /// global del usuario, que una prueba no debe tocar).
+    fn get_edits_con(db: &Database, ruta: &str) -> Result<EditSettings, String> {
+        let develop = match read_sidecar_owned_for(db, Path::new(ruta))? {
+            xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
+            xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
+        };
+        Ok(develop.normalize())
     }
 
     fn item(path: &str, created_at: &str) -> MediaItem {
@@ -1412,7 +1536,9 @@ mod tests {
         let img = dir.imagen();
         std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
 
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || Err("boom".into()));
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || {
+            Err("boom".into())
+        });
 
         assert_eq!(r, Err("boom".to_string()));
         let en_disco = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
@@ -1424,9 +1550,12 @@ mod tests {
         let dir = DirTemporal::nuevo("borra");
         let img = dir.imagen();
 
-        let r = commit_sidecar_edit(&img, SidecarEdit::Tags(vec!["Mar".into()]), || {
-            Err("boom".into())
-        });
+        let r = commit_sidecar_edit(
+            &test_db(),
+            &img,
+            SidecarEdit::Tags(vec!["Mar".into()]),
+            || Err("boom".into()),
+        );
 
         assert_eq!(r, Err("boom".to_string()));
         assert!(
@@ -1442,7 +1571,7 @@ mod tests {
         std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
 
         let mut llamado = false;
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || {
             llamado = true;
             Ok(())
         });
@@ -1457,7 +1586,13 @@ mod tests {
         let dir = DirTemporal::nuevo("crea");
         let img = dir.imagen();
 
-        commit_sidecar_edit(&img, SidecarEdit::Tags(vec!["Mar".into()]), || Ok(())).unwrap();
+        commit_sidecar_edit(
+            &test_db(),
+            &img,
+            SidecarEdit::Tags(vec!["Mar".into()]),
+            || Ok(()),
+        )
+        .unwrap();
 
         assert_eq!(
             xmp::read_sidecar(&img).unwrap().tags,
@@ -1472,7 +1607,7 @@ mod tests {
         let img_cierre = img.clone();
 
         let mut visto = None;
-        commit_sidecar_edit(&img, SidecarEdit::Rating(Some(4)), || {
+        commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(4)), || {
             visto = xmp::read_sidecar(&img_cierre).map(|m| m.rating);
             Ok(())
         })
@@ -1495,7 +1630,13 @@ mod tests {
         );
         std::fs::write(xmp::sidecar_path(&img), &con_ajeno).unwrap();
 
-        commit_sidecar_edit(&img, SidecarEdit::Tags(vec!["Mar".into()]), || Ok(())).unwrap();
+        commit_sidecar_edit(
+            &test_db(),
+            &img,
+            SidecarEdit::Tags(vec!["Mar".into()]),
+            || Ok(()),
+        )
+        .unwrap();
 
         let en_disco = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
         assert!(en_disco.contains("<o:Dato>cara</o:Dato>"), "{en_disco}");
@@ -1511,7 +1652,7 @@ mod tests {
         std::fs::create_dir(xmp::sidecar_path(&img)).unwrap();
 
         let mut llamado = false;
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(1)), || {
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(1)), || {
             llamado = true;
             Ok(())
         });
@@ -1526,7 +1667,7 @@ mod tests {
         let img = dir.0.join("no-existe").join("foto.jpg");
 
         let mut llamado = false;
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(1)), || {
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(1)), || {
             llamado = true;
             Ok(())
         });
@@ -1541,7 +1682,9 @@ mod tests {
         let img = dir.imagen();
         std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
 
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || Err("boom".into()));
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || {
+            Err("boom".into())
+        });
 
         assert_eq!(r, Err("boom".to_string()));
     }
@@ -1555,7 +1698,7 @@ mod tests {
 
         // El cierre deja un directorio donde estaba el sidecar: el `rename` de
         // la reversión sobre un directorio falla de forma determinista.
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || {
             std::fs::remove_file(&sidecar).unwrap();
             std::fs::create_dir(&sidecar).unwrap();
             Err("boom".into())
@@ -1574,7 +1717,7 @@ mod tests {
 
         // Sin sidecar previo: el cierre cambia el archivo recién creado por un
         // directorio, y `remove_file` sobre un directorio falla (no es NotFound).
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || {
             std::fs::remove_file(&sidecar).unwrap();
             std::fs::create_dir(&sidecar).unwrap();
             Err("boom".into())
@@ -1590,7 +1733,7 @@ mod tests {
         let img = dir.imagen();
         let sidecar = xmp::sidecar_path(&img);
 
-        let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+        let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || {
             std::fs::remove_file(&sidecar).unwrap();
             Err("boom".into())
         });
@@ -1624,7 +1767,7 @@ mod tests {
 
         let r = std::thread::scope(|s| {
             let mut escaneo = None;
-            let r = commit_sidecar_edit(&img, SidecarEdit::Rating(Some(5)), || {
+            let r = commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || {
                 let (arranco_tx, arranco_rx) = std::sync::mpsc::channel();
                 let (db, ruta, img) = (&db, &ruta, &img);
                 escaneo = Some(s.spawn(move || {
@@ -1812,6 +1955,7 @@ mod tests {
                 // A: edición individual con XMP a V2 (sidecar y índice bajo el candado).
                 let a = s.spawn(|| {
                     commit_sidecar_edit(
+                        &test_db(),
                         &imagen,
                         SidecarEdit::CaptureDate(Some("2025-07-20T08:30:00".to_string())),
                         || {
@@ -1862,7 +2006,13 @@ mod tests {
             .unwrap();
         db.set_tags(&texto, &lista(etiquetas)).unwrap();
         if !etiquetas.is_empty() {
-            commit_sidecar_edit(&ruta, SidecarEdit::Tags(lista(etiquetas)), || Ok(())).unwrap();
+            commit_sidecar_edit(
+                &test_db(),
+                &ruta,
+                SidecarEdit::Tags(lista(etiquetas)),
+                || Ok(()),
+            )
+            .unwrap();
         }
         ruta
     }
@@ -2256,6 +2406,7 @@ mod tests {
         let img = foto_indexada(&db, &dir);
 
         commit_sidecar_edit(
+            &test_db(),
             &img,
             SidecarEdit::Description(Some("Mi nota".into())),
             nota_en_cache(&db, &img, Some("Mi nota")),
@@ -2277,6 +2428,7 @@ mod tests {
         std::fs::write(xmp::sidecar_path(&img), PREVIO).unwrap();
 
         commit_sidecar_edit(
+            &test_db(),
             &img,
             SidecarEdit::Description(Some("Nota".into())),
             nota_en_cache(&db, &img, Some("Nota")),
@@ -2294,6 +2446,7 @@ mod tests {
         let dir = DirTemporal::nuevo("nota-limpia");
         let img = foto_indexada(&db, &dir);
         commit_sidecar_edit(
+            &test_db(),
             &img,
             SidecarEdit::Description(Some("x".into())),
             nota_en_cache(&db, &img, Some("x")),
@@ -2301,6 +2454,7 @@ mod tests {
         .unwrap();
 
         commit_sidecar_edit(
+            &test_db(),
             &img,
             SidecarEdit::Description(None),
             nota_en_cache(&db, &img, None),
@@ -2317,6 +2471,7 @@ mod tests {
         let dir = DirTemporal::nuevo("nota-rollback");
         let img = foto_indexada(&db, &dir);
         commit_sidecar_edit(
+            &test_db(),
             &img,
             SidecarEdit::Description(Some("previa".into())),
             nota_en_cache(&db, &img, Some("previa")),
@@ -2324,9 +2479,12 @@ mod tests {
         .unwrap();
         let antes = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
 
-        let r = commit_sidecar_edit(&img, SidecarEdit::Description(Some("nueva".into())), || {
-            Err("boom".into())
-        });
+        let r = commit_sidecar_edit(
+            &test_db(),
+            &img,
+            SidecarEdit::Description(Some("nueva".into())),
+            || Err("boom".into()),
+        );
 
         assert_eq!(r, Err("boom".to_string()));
         let despues = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
@@ -2343,9 +2501,12 @@ mod tests {
         let dir = DirTemporal::nuevo("nota-sin-sidecar");
         let img = dir.imagen();
 
-        let r = commit_sidecar_edit(&img, SidecarEdit::Description(Some("nota".into())), || {
-            Err("boom".into())
-        });
+        let r = commit_sidecar_edit(
+            &test_db(),
+            &img,
+            SidecarEdit::Description(Some("nota".into())),
+            || Err("boom".into()),
+        );
 
         assert_eq!(r, Err("boom".to_string()));
         assert!(!xmp::sidecar_path(&img).exists());
@@ -2440,7 +2601,10 @@ mod tests {
     fn get_edits_sin_sidecar_devuelve_lo_neutro() {
         let dir = CarpetaDeEdicion::nueva("sin-sidecar");
         let ruta = dir.ruta("foto.jpg");
-        assert_eq!(get_edits(ruta), Ok(EditSettings::default()));
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(EditSettings::default())
+        );
     }
 
     #[test]
@@ -2451,7 +2615,7 @@ mod tests {
         // es «no existe».
         std::fs::create_dir(xmp::sidecar_path(Path::new(&ruta))).unwrap();
 
-        let res = get_edits(ruta);
+        let res = get_edits_con(&test_db(), &ruta);
 
         assert!(
             res.is_err(),
@@ -2493,42 +2657,57 @@ mod tests {
             ..EditSettings::default()
         };
 
-        let devuelto = set_edits(ruta.clone(), cruda, EditSettings::default()).unwrap();
+        let devuelto =
+            set_edits_impl(&test_db(), ruta.clone(), cruda, EditSettings::default()).unwrap();
 
         assert_eq!(devuelto, cruda.normalize());
         assert_eq!(devuelto.rotation, 90);
         assert_eq!(devuelto.brightness, 2.0);
         // Lo que quedó en el sidecar es lo normalizado, y get_edits lo lee igual.
-        assert_eq!(get_edits(ruta), Ok(devuelto));
+        assert_eq!(get_edits_con(&test_db(), &ruta), Ok(devuelto));
     }
 
     #[test]
     fn set_edits_con_identidad_no_deja_develop_en_el_sidecar() {
         let dir = CarpetaDeEdicion::nueva("identidad");
         let ruta = dir.ruta("foto.jpg");
-        let guardada =
-            set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        let guardada = set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
         assert!(xmp::read_sidecar(Path::new(&ruta))
             .unwrap()
             .develop
             .is_some());
 
-        let devuelto = set_edits(ruta.clone(), EditSettings::default(), guardada).unwrap();
+        let devuelto =
+            set_edits_impl(&test_db(), ruta.clone(), EditSettings::default(), guardada).unwrap();
 
         assert_eq!(devuelto, EditSettings::default());
         let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
         assert_eq!(meta.develop, None);
         let crudo = xmp::read_sidecar_raw(Path::new(&ruta)).unwrap().unwrap();
         assert!(!crudo.contains("<vsk:Develop"), "{crudo}");
-        assert_eq!(get_edits(ruta), Ok(EditSettings::default()));
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(EditSettings::default())
+        );
     }
 
     #[test]
     fn set_edits_con_algo_que_normaliza_a_neutro_tambien_limpia() {
         let dir = CarpetaDeEdicion::nueva("neutro-normalizado");
         let ruta = dir.ruta("foto.jpg");
-        let guardada =
-            set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        let guardada = set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
 
         // 360° y un recorte de cuadro entero equivalen a no editar.
         let casi = EditSettings {
@@ -2536,7 +2715,7 @@ mod tests {
             crop: Some(crate::indexer::edits::CropRect::FULL),
             ..EditSettings::default()
         };
-        set_edits(ruta.clone(), casi, guardada).unwrap();
+        set_edits_impl(&test_db(), ruta.clone(), casi, guardada).unwrap();
 
         assert_eq!(xmp::read_sidecar(Path::new(&ruta)).unwrap().develop, None);
     }
@@ -2553,7 +2732,13 @@ mod tests {
         };
         xmp::write_sidecar(Path::new(&ruta), &previo).unwrap();
 
-        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
 
         let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
         assert_eq!(meta.rating, Some(4));
@@ -2568,7 +2753,13 @@ mod tests {
         let ruta = dir.png("foto.png", 4, 4, [10, 20, 30]);
         let antes = std::fs::read(&ruta).unwrap();
 
-        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
 
         assert_eq!(std::fs::read(&ruta).unwrap(), antes);
     }
@@ -2577,7 +2768,13 @@ mod tests {
     fn set_edits_en_un_directorio_inexistente_da_error() {
         let dir = CarpetaDeEdicion::nueva("inexistente");
         let ruta = dir.ruta("no-existe/foto.jpg");
-        assert!(set_edits(ruta, edicion_de_prueba(), EditSettings::default()).is_err());
+        assert!(set_edits_impl(
+            &test_db(),
+            ruta,
+            edicion_de_prueba(),
+            EditSettings::default()
+        )
+        .is_err());
     }
 
     // ── Concurrencia optimista (#113): set_edits no pisa un cambio que no vio ──
@@ -2597,24 +2794,40 @@ mod tests {
         // El editor cargó una baseline neutra...
         let base_vieja = EditSettings::default();
         // ...y otra escritura dejó ediciones en el sidecar antes del guardado.
-        set_edits(ruta.clone(), edicion_ajena(), EditSettings::default()).unwrap();
+        set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_ajena(),
+            EditSettings::default(),
+        )
+        .unwrap();
 
-        let res = set_edits(ruta.clone(), edicion_de_prueba(), base_vieja);
+        let res = set_edits_impl(&test_db(), ruta.clone(), edicion_de_prueba(), base_vieja);
 
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
         // El disco sigue con lo de la otra escritura, no con la edición nueva.
-        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(edicion_ajena().normalize())
+        );
     }
 
     #[test]
     fn set_edits_con_una_baseline_con_ediciones_tambien_detecta_el_conflicto() {
         let dir = CarpetaDeEdicion::nueva("conflicto-con-base");
         let ruta = dir.ruta("foto.jpg");
-        let base = set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        let base = set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
         // Otra escritura cambia las ediciones guardadas.
-        set_edits(ruta.clone(), edicion_ajena(), base).unwrap();
+        set_edits_impl(&test_db(), ruta.clone(), edicion_ajena(), base).unwrap();
 
-        let res = set_edits(
+        let res = set_edits_impl(
+            &test_db(),
             ruta.clone(),
             EditSettings {
                 rotation: 180,
@@ -2624,7 +2837,10 @@ mod tests {
         );
 
         assert_eq!(res, Err(EDITS_CONFLICT_MSG.to_string()));
-        assert_eq!(get_edits(ruta), Ok(edicion_ajena().normalize()));
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(edicion_ajena().normalize())
+        );
     }
 
     #[test]
@@ -2636,12 +2852,12 @@ mod tests {
             brightness: 1.00005,
             ..EditSettings::default()
         };
-        let base = set_edits(ruta.clone(), casi, EditSettings::default()).unwrap();
+        let base = set_edits_impl(&test_db(), ruta.clone(), casi, EditSettings::default()).unwrap();
         // No dejó `vsk:Develop`: en disco es lo neutro.
         assert_eq!(xmp::read_sidecar(Path::new(&ruta)).unwrap().develop, None);
 
         // El editor cargó lo que devolvió el guardado; guardar otra vez no choca.
-        let res = set_edits(ruta.clone(), edicion_de_prueba(), base);
+        let res = set_edits_impl(&test_db(), ruta.clone(), edicion_de_prueba(), base);
 
         assert_eq!(res, Ok(edicion_de_prueba().normalize()));
     }
@@ -2650,12 +2866,21 @@ mod tests {
     fn set_edits_con_la_baseline_al_dia_guarda() {
         let dir = CarpetaDeEdicion::nueva("base-al-dia");
         let ruta = dir.ruta("foto.jpg");
-        let base = set_edits(ruta.clone(), edicion_ajena(), EditSettings::default()).unwrap();
+        let base = set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_ajena(),
+            EditSettings::default(),
+        )
+        .unwrap();
 
-        let res = set_edits(ruta.clone(), edicion_de_prueba(), base);
+        let res = set_edits_impl(&test_db(), ruta.clone(), edicion_de_prueba(), base);
 
         assert_eq!(res, Ok(edicion_de_prueba().normalize()));
-        assert_eq!(get_edits(ruta), Ok(edicion_de_prueba().normalize()));
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(edicion_de_prueba().normalize())
+        );
     }
 
     #[test]
@@ -2670,7 +2895,12 @@ mod tests {
         };
         xmp::write_sidecar(Path::new(&ruta), &previo).unwrap();
 
-        let res = set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default());
+        let res = set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        );
 
         assert!(res.is_err());
         let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
@@ -2695,7 +2925,8 @@ mod tests {
     fn la_vista_previa_editada_es_un_data_uri_jpeg_con_la_edicion_aplicada() {
         let dir = CarpetaDeEdicion::nueva("preview");
         let ruta = dir.png("foto.png", 40, 20, [200, 200, 200]);
-        set_edits(
+        set_edits_impl(
+            &test_db(),
             ruta.clone(),
             EditSettings {
                 rotation: 90,
@@ -2706,7 +2937,7 @@ mod tests {
         )
         .unwrap();
 
-        let uri = render_edited_preview_impl(&ruta, None).unwrap();
+        let uri = render_edited_preview_impl(&test_db(), &ruta, None).unwrap();
         let img = imagen_del_data_uri(&uri);
 
         // Rotada 90°: 40×20 pasa a 20×40; brillo 0.5: 200 → ~100 (JPEG tolera ±3).
@@ -2719,9 +2950,16 @@ mod tests {
     fn la_vista_previa_limita_el_lado_largo_a_max_edge() {
         let dir = CarpetaDeEdicion::nueva("preview-max");
         let ruta = dir.png("foto.png", 80, 40, [90, 90, 90]);
-        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
 
-        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(20)).unwrap());
+        let img =
+            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, Some(20)).unwrap());
 
         assert_eq!(img.width().max(img.height()), 20);
         // Conserva la proporción: rotada 40×80 → 10×20.
@@ -2732,17 +2970,19 @@ mod tests {
     fn la_vista_previa_no_agranda_si_cabe_en_max_edge() {
         let dir = CarpetaDeEdicion::nueva("preview-chica");
         let ruta = dir.png("foto.png", 16, 8, [90, 90, 90]);
-        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(500)).unwrap());
+        let img =
+            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, Some(500)).unwrap());
         assert_eq!((img.width(), img.height()), (16, 8));
         // max_edge 0 se ignora.
-        let img = imagen_del_data_uri(&render_edited_preview_impl(&ruta, Some(0)).unwrap());
+        let img =
+            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, Some(0)).unwrap());
         assert_eq!((img.width(), img.height()), (16, 8));
     }
 
     #[test]
     fn la_vista_previa_de_un_archivo_inexistente_da_error() {
         let dir = CarpetaDeEdicion::nueva("preview-falta");
-        assert!(render_edited_preview_impl(&dir.ruta("falta.png"), None).is_err());
+        assert!(render_edited_preview_impl(&test_db(), &dir.ruta("falta.png"), None).is_err());
     }
 
     #[test]
@@ -2751,13 +2991,470 @@ mod tests {
         // tocar; se prueba la capa verificada con una base en memoria.
         let dir = CarpetaDeEdicion::nueva("preview-async");
         let ruta = dir.png("foto.png", 12, 12, [50, 60, 70]);
-        set_edits(ruta.clone(), edicion_de_prueba(), EditSettings::default()).unwrap();
+        set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
         let db = Database::in_memory().unwrap();
         sembrar(&db, &ruta, "2024-01-01 10:00:00", 0);
 
-        let esperado = render_edited_preview_impl(&ruta, Some(8)).unwrap();
+        let esperado = render_edited_preview_impl(&test_db(), &ruta, Some(8)).unwrap();
         let verificado = render_edited_preview_checked_impl(&db, &ruta, Some(8));
 
         assert_eq!(verificado, Ok(esperado));
+    }
+
+    // ── Identidad del archivo (#112): una foto nueva no hereda el sidecar de otra ──
+
+    /// La identidad de una foto que NO es la que está en disco: la de la foto
+    /// borrada cuyo `.xmp` quedó huérfano.
+    fn identidad_de_otra_foto() -> xmp::FileIdentity {
+        xmp::FileIdentity { mtime: 1, size: 1 }
+    }
+
+    /// Deja junto a `ruta` el sidecar de una foto anterior (identidad distinta) con
+    /// puntaje, etiquetas y la edición ajena.
+    fn sembrar_sidecar_ajeno(ruta: &str) {
+        let viejo = xmp::XmpMetadata {
+            rating: Some(5),
+            tags: vec!["Vieja".to_string()],
+            develop: Some(edicion_ajena()),
+            identity: Some(identidad_de_otra_foto()),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(Path::new(ruta), &viejo).unwrap();
+    }
+
+    #[test]
+    fn get_edits_ignora_las_ediciones_de_un_sidecar_de_otra_foto() {
+        let dir = CarpetaDeEdicion::nueva("get-ajeno");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        sembrar_sidecar_ajeno(&ruta);
+
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(EditSettings::default())
+        );
+    }
+
+    #[test]
+    fn get_edits_aplica_las_ediciones_de_un_sidecar_con_la_identidad_que_coincide() {
+        let dir = CarpetaDeEdicion::nueva("get-propio");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        let propio = xmp::XmpMetadata {
+            develop: Some(edicion_ajena()),
+            identity: xmp::FileIdentity::of(Path::new(&ruta)),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(Path::new(&ruta), &propio).unwrap();
+
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(edicion_ajena().normalize())
+        );
+    }
+
+    #[test]
+    fn get_edits_conserva_las_ediciones_de_un_sidecar_viejo_sin_identidad() {
+        let dir = CarpetaDeEdicion::nueva("get-legacy");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        let legacy = xmp::XmpMetadata {
+            develop: Some(edicion_ajena()),
+            identity: None,
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(Path::new(&ruta), &legacy).unwrap();
+
+        assert_eq!(
+            get_edits_con(&test_db(), &ruta),
+            Ok(edicion_ajena().normalize())
+        );
+    }
+
+    #[test]
+    fn la_vista_previa_editada_ignora_el_sidecar_de_otra_foto() {
+        let dir = CarpetaDeEdicion::nueva("preview-ajeno");
+        let ruta = dir.png("foto.png", 40, 20, [200, 200, 200]);
+        let girada = xmp::XmpMetadata {
+            develop: Some(EditSettings {
+                rotation: 90,
+                ..EditSettings::default()
+            }),
+            identity: Some(identidad_de_otra_foto()),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(Path::new(&ruta), &girada).unwrap();
+
+        let img =
+            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, None).unwrap());
+
+        // Sin la rotación ajena, 40×20 queda 40×20 (rotada sería 20×40).
+        assert_eq!((img.width(), img.height()), (40, 20));
+    }
+
+    #[test]
+    fn la_vista_previa_editada_aplica_el_sidecar_propio_con_identidad() {
+        let dir = CarpetaDeEdicion::nueva("preview-propio");
+        let ruta = dir.png("foto.png", 40, 20, [200, 200, 200]);
+        let girada = xmp::XmpMetadata {
+            develop: Some(EditSettings {
+                rotation: 90,
+                ..EditSettings::default()
+            }),
+            identity: xmp::FileIdentity::of(Path::new(&ruta)),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(Path::new(&ruta), &girada).unwrap();
+
+        let img =
+            imagen_del_data_uri(&render_edited_preview_impl(&test_db(), &ruta, None).unwrap());
+
+        assert_eq!((img.width(), img.height()), (20, 40));
+    }
+
+    #[test]
+    fn set_edits_estampa_la_identidad_del_archivo_y_la_relectura_es_propia() {
+        let dir = CarpetaDeEdicion::nueva("set-edits-estampa");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+
+        set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
+
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.identity, xmp::FileIdentity::of(Path::new(&ruta)));
+        assert!(meta.identity.is_some());
+        assert!(matches!(
+            xmp::read_sidecar_owned_now(Path::new(&ruta)).unwrap(),
+            xmp::SidecarRead::Owned(_)
+        ));
+    }
+
+    #[test]
+    fn el_commit_estampa_la_identidad_en_el_puntaje_y_en_las_etiquetas() {
+        let dir = DirTemporal::nuevo("estampa");
+        let img = dir.imagen();
+        std::fs::write(&img, b"pixeles").unwrap();
+
+        commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(3)), || Ok(())).unwrap();
+        let tras_puntaje = xmp::read_sidecar(&img).unwrap();
+        assert_eq!(tras_puntaje.identity, xmp::FileIdentity::of(&img));
+        assert!(tras_puntaje.identity.is_some());
+
+        commit_sidecar_edit(
+            &test_db(),
+            &img,
+            SidecarEdit::Tags(vec!["Mar".into()]),
+            || Ok(()),
+        )
+        .unwrap();
+        let tras_tags = xmp::read_sidecar(&img).unwrap();
+        assert_eq!(tras_tags.identity, xmp::FileIdentity::of(&img));
+        assert_eq!(
+            tras_tags.rating,
+            Some(3),
+            "la edición propia conserva lo propio"
+        );
+        assert!(matches!(
+            xmp::read_sidecar_owned_now(&img).unwrap(),
+            xmp::SidecarRead::Owned(_)
+        ));
+    }
+
+    #[test]
+    fn una_foto_nueva_en_la_ruta_de_una_borrada_no_arrastra_el_arbol_del_sidecar_viejo() {
+        let dir = DirTemporal::nuevo("ruta-reusada");
+        let img = dir.imagen();
+        std::fs::write(&img, b"la foto nueva").unwrap();
+        sembrar_sidecar_ajeno(&img.to_string_lossy());
+
+        commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(2)), || Ok(())).unwrap();
+
+        let meta = xmp::read_sidecar(&img).unwrap();
+        assert_eq!(meta.rating, Some(2));
+        assert!(
+            meta.tags.is_empty(),
+            "heredó etiquetas viejas: {:?}",
+            meta.tags
+        );
+        assert_eq!(meta.develop, None, "heredó ediciones viejas");
+        assert_eq!(meta.identity, xmp::FileIdentity::of(&img));
+        let crudo = std::fs::read_to_string(xmp::sidecar_path(&img)).unwrap();
+        assert!(
+            !crudo.contains("Vieja"),
+            "quedó la etiqueta vieja:\n{crudo}"
+        );
+    }
+
+    #[test]
+    fn un_sidecar_viejo_sin_identidad_se_edita_conservando_su_arbol_y_se_estampa() {
+        let dir = DirTemporal::nuevo("migracion");
+        let img = dir.imagen();
+        std::fs::write(&img, b"foto").unwrap();
+        let legacy = xmp::XmpMetadata {
+            rating: Some(1),
+            tags: vec!["Playa".to_string()],
+            identity: None,
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(&img, &legacy).unwrap();
+
+        commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(4)), || Ok(())).unwrap();
+
+        let meta = xmp::read_sidecar(&img).unwrap();
+        assert_eq!(meta.rating, Some(4));
+        assert_eq!(
+            meta.tags,
+            vec!["Playa".to_string()],
+            "se perdieron tags legacy"
+        );
+        assert_eq!(meta.identity, xmp::FileIdentity::of(&img));
+    }
+
+    #[test]
+    fn el_commit_conserva_el_arbol_cuando_la_identidad_coincide() {
+        let dir = DirTemporal::nuevo("misma-foto");
+        let img = dir.imagen();
+        std::fs::write(&img, b"foto").unwrap();
+        let propio = xmp::XmpMetadata {
+            rating: Some(1),
+            tags: vec!["Playa".to_string()],
+            identity: xmp::FileIdentity::of(&img),
+            ..xmp::XmpMetadata::default()
+        };
+        xmp::write_sidecar(&img, &propio).unwrap();
+
+        commit_sidecar_edit(&test_db(), &img, SidecarEdit::Rating(Some(5)), || Ok(())).unwrap();
+
+        let meta = xmp::read_sidecar(&img).unwrap();
+        assert_eq!(meta.rating, Some(5));
+        assert_eq!(meta.tags, vec!["Playa".to_string()]);
+    }
+
+    #[test]
+    fn set_edits_sobre_una_ruta_reusada_parte_de_cero_y_no_da_falso_conflicto() {
+        let dir = CarpetaDeEdicion::nueva("set-edits-reusada");
+        let ruta = dir.png("foto.png", 8, 6, [10, 20, 30]);
+        sembrar_sidecar_ajeno(&ruta);
+
+        // El editor de la foto nueva parte de lo neutro (get_edits ignoró lo ajeno):
+        // guardar no debe chocar contra las ediciones de la foto vieja.
+        let res = set_edits_impl(
+            &test_db(),
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        );
+
+        assert_eq!(res, Ok(edicion_de_prueba().normalize()));
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.develop, Some(edicion_de_prueba().normalize()));
+        assert_eq!(meta.rating, None);
+        assert!(meta.tags.is_empty());
+    }
+
+    #[test]
+    fn el_export_de_fecha_a_una_foto_nueva_no_arrastra_el_sidecar_viejo() {
+        let dir = carpeta_temporal("export-fecha-reusada");
+        let imagen = dir.join("a.jpg");
+        std::fs::write(&imagen, b"foto nueva").unwrap();
+        let ruta = imagen.to_string_lossy().to_string();
+        sembrar_sidecar_ajeno(&ruta);
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&foto_con_fecha(&ruta, "2024-03-15 10:00:00"))
+            .unwrap();
+
+        export_capture_date_to_sidecar(&db, &imagen).unwrap();
+
+        let meta = xmp::read_sidecar(&imagen).unwrap();
+        assert_eq!(meta.capture_date.as_deref(), Some("2024-03-15T10:00:00"));
+        assert_eq!(meta.rating, None);
+        assert!(meta.tags.is_empty());
+        assert_eq!(meta.identity, xmp::FileIdentity::of(&imagen));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Pertenencia del sidecar contra el archivo vivo (#112): escaneo ──
+
+    /// Indexa con el escaneo real las fotos de `fotos` (las miniaturas van aparte, para
+    /// que el recorrido no las tome por fotos).
+    fn escanear(db: &Database, fotos: &CarpetaDeEdicion, miniaturas: &CarpetaDeEdicion) {
+        let progreso = crate::indexer::scanner::scan_paths(
+            db,
+            std::slice::from_ref(&fotos.0),
+            Some(&miniaturas.0),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(progreso.errors, 0, "el escaneo no debe fallar");
+    }
+
+    // ── Pertenencia del sidecar contra el archivo vivo (#112) ──
+
+    /// Indexa una foto, le guarda puntaje, etiqueta, nota y revelado desde la galería
+    /// (sidecar estampado con la identidad del archivo) y devuelve las carpetas vivas.
+    fn foto_guardada_desde_la_galeria(
+        nombre: &str,
+    ) -> (Database, CarpetaDeEdicion, CarpetaDeEdicion, String) {
+        let fotos = CarpetaDeEdicion::nueva(&format!("{nombre}-fotos"));
+        let miniaturas = CarpetaDeEdicion::nueva(&format!("{nombre}-minis"));
+        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
+        let db = test_db();
+        escanear(&db, &fotos, &miniaturas);
+        let path = Path::new(&ruta);
+        commit_sidecar_edit(&db, path, SidecarEdit::Rating(Some(5)), || {
+            db.set_rating(&ruta, Some(5)).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        commit_sidecar_edit(&db, path, SidecarEdit::Tags(vec!["Mar".into()]), || {
+            db.set_tags(&ruta, &["Mar".to_string()])
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        set_edits_impl(
+            &db,
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
+        (db, fotos, miniaturas, ruta)
+    }
+
+    #[test]
+    fn una_foto_nueva_en_una_ruta_reusada_no_hereda_el_arbol_ajeno_al_guardar() {
+        let fotos = CarpetaDeEdicion::nueva("reusada-guardar-fotos");
+        let miniaturas = CarpetaDeEdicion::nueva("reusada-guardar-minis");
+        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
+        // Quedó el `.xmp` de la foto borrada (puntaje, etiqueta y revelado de otra).
+        sembrar_sidecar_ajeno(&ruta);
+        let db = test_db();
+        escanear(&db, &fotos, &miniaturas);
+        assert_eq!(db.get_by_path(&ruta).unwrap().unwrap().rating, None);
+
+        // Primer guardado de la foto nueva, ya con fila.
+        commit_sidecar_edit(&db, Path::new(&ruta), SidecarEdit::Rating(Some(2)), || {
+            db.set_rating(&ruta, Some(2)).map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        let meta = xmp::read_sidecar(Path::new(&ruta)).unwrap();
+        assert_eq!(meta.rating, Some(2));
+        assert!(meta.tags.is_empty(), "no hereda las etiquetas ajenas");
+        assert_eq!(meta.develop, None, "no hereda el revelado ajeno");
+        assert_eq!(meta.identity, xmp::FileIdentity::of(Path::new(&ruta)));
+    }
+
+    #[test]
+    fn la_papelera_y_restaurar_la_misma_foto_conserva_sus_ediciones() {
+        let (db, fotos, miniaturas, ruta) = foto_guardada_desde_la_galeria("papelera");
+        // La papelera sólo saca la fila del índice (el `.xmp` se queda junto a la foto);
+        // al restaurar vuelve el mismo archivo, que el escaneo da de alta con fila nueva.
+        db.remove_by_path(&ruta).unwrap();
+        escanear(&db, &fotos, &miniaturas);
+
+        let fila = db.get_by_path(&ruta).unwrap().unwrap();
+        assert_eq!(fila.rating, Some(5), "el puntaje sobrevive a la papelera");
+        assert_eq!(fila.tags, vec!["Mar".to_string()]);
+        assert_eq!(
+            get_edits_con(&db, &ruta).unwrap(),
+            edicion_de_prueba().normalize()
+        );
+    }
+
+    #[test]
+    fn una_foto_distinta_en_la_ruta_de_una_foto_de_la_papelera_no_hereda_su_xmp() {
+        let (db, fotos, miniaturas, ruta) = foto_guardada_desde_la_galeria("papelera-ajena");
+        // La papelera se lleva la foto y su fila; el `.xmp` queda junto a la ruta.
+        db.remove_by_path(&ruta).unwrap();
+        std::fs::remove_file(&ruta).unwrap();
+        // Otra foto, distinta, ocupa la misma ruta.
+        image::RgbImage::from_pixel(17, 13, image::Rgb([200, 40, 90]))
+            .save(&ruta)
+            .unwrap();
+        assert_ne!(
+            xmp::FileIdentity::of(Path::new(&ruta)),
+            xmp::read_sidecar_raw(Path::new(&ruta))
+                .unwrap()
+                .map(|x| xmp::parse_xmp(&x).identity)
+                .flatten(),
+            "la foto nueva tiene otra identidad que la del `.xmp` que quedó"
+        );
+        let antes = xmp::read_sidecar_raw(Path::new(&ruta)).unwrap();
+
+        escanear(&db, &fotos, &miniaturas);
+
+        let fila = db.get_by_path(&ruta).unwrap().unwrap();
+        assert_eq!(
+            fila.rating, None,
+            "no hereda el puntaje de la foto anterior"
+        );
+        assert!(fila.tags.is_empty(), "no hereda sus etiquetas");
+        assert_eq!(
+            get_edits_con(&db, &ruta).unwrap(),
+            EditSettings::default(),
+            "el visor no muestra el revelado ajeno"
+        );
+        let img = imagen_del_data_uri(&render_edited_preview_impl(&db, &ruta, None).unwrap());
+        assert_eq!(
+            (img.width(), img.height()),
+            (17, 13),
+            "la vista previa no aplica la rotación ajena"
+        );
+        assert_eq!(
+            xmp::read_sidecar_raw(Path::new(&ruta)).unwrap(),
+            antes,
+            "el escaneo no destruye ni re-sella el `.xmp` ajeno"
+        );
+    }
+
+    #[test]
+    fn limpiar_la_cache_no_pierde_lo_reconstruible_del_sidecar_propio() {
+        let (db, fotos, miniaturas, ruta) = foto_guardada_desde_la_galeria("limpiar-cache");
+
+        db.clear_unpinned().unwrap();
+        escanear(&db, &fotos, &miniaturas);
+
+        let fila = db.get_by_path(&ruta).unwrap().unwrap();
+        assert_eq!(
+            fila.rating,
+            Some(5),
+            "el reescaneo lo reconstruye del `.xmp`"
+        );
+        assert_eq!(fila.tags, vec!["Mar".to_string()]);
+        assert_eq!(
+            get_edits_con(&db, &ruta).unwrap(),
+            edicion_de_prueba().normalize()
+        );
+    }
+
+    #[test]
+    fn un_segundo_escaneo_no_adopta_el_xmp_ajeno_de_una_ruta_reusada() {
+        let fotos = CarpetaDeEdicion::nueva("reusada-escaneo-fotos");
+        let miniaturas = CarpetaDeEdicion::nueva("reusada-escaneo-minis");
+        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
+        sembrar_sidecar_ajeno(&ruta);
+        let antes = xmp::read_sidecar_raw(Path::new(&ruta)).unwrap();
+        let db = test_db();
+        escanear(&db, &fotos, &miniaturas);
+
+        // Un segundo escaneo, con la foto ya rastreada, tampoco lo adopta ni lo toca.
+        escanear(&db, &fotos, &miniaturas);
+
+        let fila = db.get_by_path(&ruta).unwrap().unwrap();
+        assert_eq!(fila.rating, None, "no adopta el puntaje ajeno");
+        assert!(fila.tags.is_empty());
+        assert_eq!(
+            xmp::read_sidecar_raw(Path::new(&ruta)).unwrap(),
+            antes,
+            "el escaneo no re-sella ni toca el `.xmp` de otra foto"
+        );
     }
 }
