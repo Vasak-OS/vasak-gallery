@@ -236,31 +236,42 @@ fn apply_sidecar_to_cache(
 /// que no coincide con el `vsk:FileId` del `.xmp` viejo— NO se toca, para no adoptarlo
 /// (sería reabrir #112). Un sidecar legacy sin identidad tampoco se re-sella acá: se deja
 /// como propio por compatibilidad y lo adopta el próximo guardado.
+///
+/// Devuelve `true` cuando no quedó pendiente nada (no había que re-sellar, o el re-sellado
+/// se escribió bien) y `false` cuando el re-sellado de una foto rastreada era necesario pero
+/// FALLÓ —no se pudo preservar el documento, o falló la escritura—: en ese caso el que llama
+/// NO debe avanzar la firma de la fila, para que el próximo escaneo lo reintente y no se
+/// pierda la pertenencia del sidecar (si la firma avanzara, el sidecar viejo dejaría de
+/// coincidir con la fila nueva y sus ediciones se tratarían como ajenas).
 fn restamp_tracked_sidecar(
     path: &Path,
     row_identity: Option<crate::indexer::xmp::FileIdentity>,
     file_id: crate::indexer::xmp::FileIdentity,
-) {
+) -> bool {
     use crate::indexer::xmp;
     // Sin identidad registrada en la fila (fila vieja con `mtime` NULL) no se puede saber
     // si el sidecar es de esta foto: no se re-sella (se cae al comportamiento previo a #112).
     let Some(row_id) = row_identity else {
-        return;
+        return true;
     };
+    // Sin sidecar legible no hay nada que re-sellar; un error de lectura no es el re-sellado
+    // fallando (el próximo escaneo lo reintenta por firma si el archivo vuelve a cambiar).
     let Ok(Some(raw)) = xmp::read_sidecar_raw(path) else {
-        return;
+        return true;
     };
     let sidecar_id = xmp::parse_xmp(&raw).identity;
-    // Si ya está estampado con la identidad actual, no se reescribe (idempotente).
-    if sidecar_id == Some(file_id) {
-        return;
+    // Ya al día (idempotente), o no es de esta foto (ajeno de una ruta reusada, o legacy sin
+    // identidad): no se toca.
+    if sidecar_id == Some(file_id) || sidecar_id != Some(row_id) {
+        return true;
     }
-    // Sólo el sidecar cuya identidad coincide con la que la fila registró es de esta foto.
-    if sidecar_id != Some(row_id) {
-        return;
+    // Es el sidecar de esta foto y hay que re-sellarlo. Si no se puede preservar el documento
+    // (`restamp_identity` devuelve `None`) o falla la escritura, se deja el original intacto y
+    // se reporta pendiente.
+    match xmp::restamp_identity(&raw, file_id) {
+        Some(restamped) => xmp::write_sidecar_atomic(path, &restamped).is_ok(),
+        None => false,
     }
-    let restamped = xmp::restamp_identity(&raw, file_id);
-    let _ = xmp::write_sidecar_atomic(path, &restamped);
 }
 
 /// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
@@ -475,7 +486,13 @@ fn process_candidate(
                         size: item.file_size,
                     })
                 });
-                restamp_tracked_sidecar(path, row_identity, id);
+                // Si el re-sellado de una foto rastreada era necesario pero falló, no se
+                // avanza la firma: se abandona el procesamiento (como el abandono por firma de
+                // arriba), la firma guardada no avanza y el próximo escaneo reintenta. Así el
+                // sidecar viejo sigue coincidiendo con la fila y no se pierde su pertenencia.
+                if !restamp_tracked_sidecar(path, row_identity, id) {
+                    return false;
+                }
             }
         }
 

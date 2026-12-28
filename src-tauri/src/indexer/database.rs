@@ -555,6 +555,22 @@ impl Database {
         .optional()
     }
 
+    /// La identidad `(mtime, file_size)` que la fila registró del archivo que indexó, o
+    /// `None` si la ruta no está indexada o la fila es vieja (`mtime` NULL). Es la base de
+    /// pertenencia del modelo convergente (#112): lectores y escritores comparan el
+    /// `vsk:FileId` del sidecar contra ella (ver [`crate::indexer::xmp::comparison_identity`]).
+    /// Una sola consulta, sin traer el `MediaItem` entero.
+    pub fn recorded_file_identity(&self, path: &str) -> SqliteResult<Option<(i64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT mtime, file_size FROM media_items WHERE original_path = ?1",
+            params![path],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map(|opt| opt.and_then(|(mtime, size)| mtime.map(|m| (m, size))))
+    }
+
     /// Fija el puntaje de una imagen ya indexada, sin tocar sus tags. No hace
     /// nada si la ruta no está en el índice.
     pub fn set_rating(&self, path: &str, rating: Option<u8>) -> SqliteResult<()> {
