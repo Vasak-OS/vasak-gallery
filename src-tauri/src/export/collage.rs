@@ -157,9 +157,14 @@ pub fn collage_file_name(now: &str) -> String {
 }
 
 /// Escribe el collage: abre la miniatura de cada foto, compone sobre la grilla y
-/// guarda el JPEG. Devuelve la ruta del archivo. Usa las **miniaturas** (no los
-/// originales) para no recalcular nada; la alta resolución desde el original es
-/// un follow-up.
+/// guarda el JPEG. Devuelve la ruta del archivo.
+///
+/// Cada foto sale del **original decodificado con su orientación EXIF**, no de la
+/// miniatura cacheada (200 px, en la orientación del sensor): así el collage usa
+/// la región, la orientación y la resolución correctas, iguales a las del visor y
+/// al original editado. La edición no destructiva se aplica sobre esa imagen
+/// orientada. Un video no se edita y no lo decodifica `image`, así que cae a su
+/// miniatura (póster) cacheada.
 pub fn write(
     destination: &Path,
     columns: Option<u32>,
@@ -167,11 +172,12 @@ pub fn write(
 ) -> Result<PathBuf, String> {
     let mut images: Vec<DynamicImage> = Vec::with_capacity(resolved.len());
     for entry in resolved {
-        let img = image::open(&entry.thumbnail)
-            .map_err(|e| format!("No se pudo abrir la miniatura: {e}"))?;
-        // La edición no destructiva se aplica a la miniatura: el recorte es en
-        // fracciones y el resto no depende de la resolución, así que el collage
-        // muestra la foto editada igual que el visor.
+        let img = if entry.is_video() {
+            image::open(&entry.thumbnail)
+                .map_err(|e| format!("No se pudo abrir la miniatura: {e}"))?
+        } else {
+            crate::indexer::thumbnail::decode_image_oriented(Path::new(&entry.item.original_path))?
+        };
         images.push(entry.apply_edits(img));
     }
 

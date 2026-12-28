@@ -7,8 +7,8 @@
 //!
 //! [`render_html`] es **pura**: recibe el título, las columnas y las entradas
 //! (con la fuente de la imagen ya resuelta, sea data URI o ruta) y devuelve el
-//! HTML. [`write`] hace el I/O: lee cada miniatura, la codifica en base64 y arma
-//! el documento.
+//! HTML. [`write`] hace el I/O: arma la imagen de cada foto (el original orientado
+//! y editado, reducido a miniatura), la codifica en base64 y arma el documento.
 
 use super::{escape_html, Resolved};
 use base64::Engine;
@@ -138,8 +138,15 @@ pub fn sheet_file_name(now: &str) -> String {
     format!("hoja-de-contacto-{now}.html")
 }
 
-/// Escribe la hoja: lee la miniatura de cada foto, la embebe como data URI,
-/// arma los datos y guarda el `.html`. Devuelve la ruta del archivo.
+/// Escribe la hoja: arma la imagen embebida de cada foto como data URI, junta los
+/// datos y guarda el `.html`. Devuelve la ruta del archivo.
+///
+/// Para una foto (no video) la imagen sale del **original decodificado con su
+/// orientación EXIF** y con las ediciones aplicadas, reducido al tamaño de
+/// miniatura: así la hoja usa la región y la orientación correctas, iguales a las
+/// del visor, en vez de la miniatura cacheada (200 px, en la orientación del
+/// sensor). Un video no se edita y no lo decodifica `image`, así que se embebe su
+/// miniatura (póster) cacheada tal cual.
 pub fn write(
     destination: &Path,
     title: Option<&str>,
@@ -148,24 +155,25 @@ pub fn write(
 ) -> Result<PathBuf, String> {
     let mut entries: Vec<SheetEntry> = Vec::with_capacity(resolved.len());
     for entry in resolved {
-        let raw = std::fs::read(&entry.thumbnail)
-            .map_err(|e| format!("No se pudo leer la miniatura: {e}"))?;
-        // Con ediciones, se decodifica la miniatura, se le aplican y se re-encodea
-        // a JPEG; sin ediciones se embebe tal cual (más rápido, sin re-encodear).
-        let bytes = if entry.has_edits() {
-            let decoded = image::load_from_memory(&raw)
-                .map_err(|e| format!("No se pudo decodificar la miniatura: {e}"))?;
-            let edited = entry.apply_edits(decoded);
+        let bytes = if entry.is_video() {
+            std::fs::read(&entry.thumbnail)
+                .map_err(|e| format!("No se pudo leer la miniatura: {e}"))?
+        } else {
+            let original = crate::indexer::thumbnail::decode_image_oriented(Path::new(
+                &entry.item.original_path,
+            ))?;
+            // La misma imagen orientada y editada, reducida al tamaño de miniatura
+            // para no inflar el `.html` con un original a resolución completa.
+            let size = crate::indexer::thumbnail::THUMBNAIL_SIZE;
+            let small = entry.apply_edits(original).thumbnail(size, size).to_rgb8();
             let mut buf: Vec<u8> = Vec::new();
-            edited
+            image::DynamicImage::ImageRgb8(small)
                 .write_to(
                     &mut std::io::Cursor::new(&mut buf),
                     image::ImageFormat::Jpeg,
                 )
-                .map_err(|e| format!("No se pudo re-encodear la miniatura editada: {e}"))?;
+                .map_err(|e| format!("No se pudo encodear la miniatura: {e}"))?;
             buf
-        } else {
-            raw
         };
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         entries.push(SheetEntry {
