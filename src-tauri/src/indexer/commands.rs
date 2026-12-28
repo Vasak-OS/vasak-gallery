@@ -207,7 +207,13 @@ fn commit_sidecar_change<T>(
         // situ cambia `current_id` pero no la pertenencia persistida, así que el sidecar
         // sigue siendo propio y se preserva su árbol; una ruta reusada tiene fila sin
         // pertenencia y cae al archivo, marcando el `.xmp` viejo como ajeno.
-        let owned = db.owned_sidecar(key).ok().flatten();
+        // Un error al leer la pertenencia NO es «sin pertenencia»: si se tratara como
+        // `None`, la comparación caería al archivo y, tras una edición in situ, el
+        // sidecar PROPIO quedaría ajeno y se descartaría su árbol. La incertidumbre
+        // sobre la pertenencia no puede autorizar un borrado destructivo: se propaga.
+        let owned = db
+            .owned_sidecar(key)
+            .map_err(|e| format!("No se pudo leer la pertenencia del sidecar: {e}"))?;
         let comparison = owned.map(xmp::FileIdentity::from_pair).or(current_id);
 
         // El texto crudo previo, distinguiendo «no hay sidecar» de un error de
@@ -238,23 +244,22 @@ fn commit_sidecar_change<T>(
         xmp::write_sidecar_atomic(image_path, &new_xml)
             .map_err(|e| format!("No se pudo escribir el sidecar XMP: {e}"))?;
 
+        // Revierte el sidecar a su contenido previo (o lo borra si no había) cuando un
+        // paso posterior del commit falla, para no dejar el par sidecar/cache/fila
+        // desincronizado. El candado por ruta mantiene toda la ventana (escribir →
+        // cache → pertenencia → revertir) cerrada al escaneo, que toma el mismo candado
+        // antes de leer el sidecar; por eso nunca copia al índice un valor transitorio.
+        let restore_sidecar = || match &previous {
+            Some(xml) => xmp::write_sidecar_atomic(image_path, xml),
+            None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
+                // Que ya no esté es el resultado buscado.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+
         if let Err(cache_err) = cache_update(&data) {
-            // La cache falló: se restaura el sidecar para no dejar el par
-            // desincronizado. El candado por ruta mantiene toda esta ventana
-            // (escribir → cache → revertir) cerrada al escaneo, que toma el mismo
-            // candado antes de leer el sidecar para aplicarlo a la cache; por eso
-            // nunca copia al índice el valor transitorio que acá se revierte. (El
-            // próximo escaneo también reconcilia desde el sidecar, pero revertir
-            // cierra la ventana de inmediato.)
-            let rollback = match previous {
-                Some(xml) => xmp::write_sidecar_atomic(image_path, &xml),
-                None => match std::fs::remove_file(xmp::sidecar_path(image_path)) {
-                    // Que ya no esté es el resultado buscado.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    other => other,
-                },
-            };
-            return match rollback {
+            return match restore_sidecar() {
                 Ok(()) => Err(cache_err),
                 // Falló la cache y además la reversión: el sidecar quedó con el
                 // valor nuevo y la cache con el viejo. Se reporta junto, para que
@@ -265,14 +270,25 @@ fn commit_sidecar_change<T>(
             };
         }
 
-        // El sidecar quedó estampado con la identidad actual: se graba como el sidecar
-        // propio de la fila para que una relectura inmediata (visor/export, que comparan
-        // contra la pertenencia) vea esta edición como propia y no deba esperar al
-        // próximo escaneo. Es una escritura a la base; su fallo no invalida la edición ya
-        // escrita —la rellena el próximo escaneo—, así que se ignora. Sin identidad
-        // actual (un `stat` que falló) no hay nada que grabar y se deja como estaba.
+        // La pertenencia es PARTE del commit: el sidecar ya quedó estampado con la
+        // identidad actual, y la fila tiene que reconocerla para que una relectura
+        // (visor/export) y el próximo guardado la vean como propia. Si grabarla falla, la
+        // fila seguiría reconociendo el sidecar viejo mientras el XML ya quedó estampado
+        // con la identidad nueva; el próximo guardado tomaría el sidecar propio como
+        // ajeno y descartaría su árbol. Para no dejar ese desacuerdo se revierte el
+        // sidecar y se reporta el error: la cache ya se actualizó, y el próximo escaneo
+        // la reconcilia desde el sidecar restaurado. Sin identidad actual (un `stat` que
+        // falló) no hay nada que grabar.
         if let Some(id) = current_id {
-            let _ = db.set_owned_sidecar(key, Some((id.mtime, id.size)));
+            if let Err(own_err) = db.set_owned_sidecar(key, Some((id.mtime, id.size))) {
+                let own_err = format!("No se pudo grabar la pertenencia del sidecar: {own_err}");
+                return match restore_sidecar() {
+                    Ok(()) => Err(own_err),
+                    Err(rollback_err) => Err(format!(
+                        "{own_err}; además no se pudo revertir el sidecar: {rollback_err}"
+                    )),
+                };
+            }
         }
         Ok(true)
     })
@@ -373,8 +389,21 @@ fn set_description_impl(
 /// siendo propia, y una ruta reusada por otra foto queda ajena. Lo usan los lectores
 /// de a una foto (visor y edición); el escaneo decide la pertenencia por su cuenta.
 fn read_sidecar_owned_for(db: &Database, path: &Path) -> std::io::Result<xmp::SidecarRead> {
-    let owned = db.owned_sidecar(path.to_str().unwrap_or("")).ok().flatten();
-    xmp::read_sidecar_owned(path, xmp::comparison_identity(owned, path))
+    // La pertenencia (fila) y el XML (disco) se leen bajo el MISMO candado por ruta que
+    // usa la escritura: un guardado concurrente estampa el sidecar con la identidad
+    // nueva y después actualiza la fila bajo ese candado, así que sin él un lector
+    // podría ver la pertenencia vieja junto al XML nuevo y tomar el sidecar propio como
+    // ajeno (visor/export sin ediciones). Con el candado cada lectura ve un estado
+    // coherente, de antes o de después del guardado.
+    with_path_lock(path, || {
+        // Un error al leer la pertenencia NO es «sin pertenencia» (ver
+        // `commit_sidecar_change`): se propaga en vez de caer al archivo, que marcaría
+        // el sidecar propio como ajeno y devolvería ediciones neutras.
+        let owned = db
+            .owned_sidecar(path.to_str().unwrap_or(""))
+            .map_err(|e| std::io::Error::other(format!("pertenencia del sidecar: {e}")))?;
+        xmp::read_sidecar_owned(path, xmp::comparison_identity(owned, path))
+    })
 }
 
 #[tauri::command]
@@ -3369,5 +3398,108 @@ mod tests {
 
         let id = xmp::FileIdentity::of(Path::new(&ruta)).unwrap();
         assert_eq!(db.owned_sidecar(&ruta).unwrap(), Some((id.mtime, id.size)));
+    }
+
+    // ── Ronda 3 (#112): la pertenencia es parte del commit y se lee bajo el candado ──
+
+    /// Prepara una foto indexada con un revelado propio guardado (sidecar estampado con
+    /// la identidad A y fila reconociéndolo). Devuelve las carpetas vivas, la ruta y el
+    /// texto del sidecar tal como quedó.
+    fn foto_con_revelado_propio(
+        nombre: &str,
+    ) -> (Database, CarpetaDeEdicion, CarpetaDeEdicion, String, String) {
+        let fotos = CarpetaDeEdicion::nueva(&format!("{nombre}-fotos"));
+        let miniaturas = CarpetaDeEdicion::nueva(&format!("{nombre}-minis"));
+        let ruta = fotos.png("foto.png", 8, 6, [10, 20, 30]);
+        let db = test_db();
+        escanear(&db, &fotos, &miniaturas);
+        set_edits_impl(
+            &db,
+            ruta.clone(),
+            edicion_de_prueba(),
+            EditSettings::default(),
+        )
+        .unwrap();
+        let xml = std::fs::read_to_string(xmp::sidecar_path(Path::new(&ruta))).unwrap();
+        (db, fotos, miniaturas, ruta, xml)
+    }
+
+    #[test]
+    fn un_fallo_al_leer_la_pertenencia_no_descarta_el_arbol_del_sidecar() {
+        let (db, fotos, _minis, ruta, xml_previo) = foto_con_revelado_propio("pert-lectura");
+        editar_in_situ(&fotos, "foto.png");
+        // La lectura de la pertenencia falla (un valor que no es entero en la columna);
+        // grabar sigue andando, así que el único camino que puede fallar es el de leer.
+        db.execute_raw_for_test("UPDATE media_items SET owned_sidecar_mtime = 'basura'");
+
+        // La baseline neutra es la que vería un editor que cree que el sidecar ya no
+        // es suyo: sin el fix, el guardado seguiría adelante y descartaría el árbol.
+        let res = set_edits_impl(&db, ruta.clone(), edicion_ajena(), EditSettings::default());
+
+        let err = res.expect_err("sin saber la pertenencia no se puede decidir: error");
+        assert!(err.contains("pertenencia"), "el error lo dice: {err}");
+        let en_disco = std::fs::read_to_string(xmp::sidecar_path(Path::new(&ruta))).unwrap();
+        assert_eq!(en_disco, xml_previo, "el sidecar propio no se reescribe");
+    }
+
+    #[test]
+    fn si_falla_grabar_la_pertenencia_se_revierte_el_sidecar_y_se_devuelve_error() {
+        let (db, fotos, _minis, ruta, xml_previo) = foto_con_revelado_propio("pert-escritura");
+        editar_in_situ(&fotos, "foto.png");
+        // Leer la pertenencia anda; grabarla falla.
+        db.execute_raw_for_test(
+            "CREATE TRIGGER pertenencia_rota BEFORE UPDATE OF owned_sidecar_mtime \
+             ON media_items BEGIN SELECT RAISE(ABORT, 'pertenencia rota'); END;",
+        );
+
+        let res = set_edits_impl(
+            &db,
+            ruta.clone(),
+            EditSettings::default(),
+            edicion_de_prueba(),
+        );
+
+        let err = res.expect_err("el guardado no puede darse por bueno");
+        assert!(err.contains("pertenencia"), "el error lo dice: {err}");
+        let en_disco = std::fs::read_to_string(xmp::sidecar_path(Path::new(&ruta))).unwrap();
+        assert_eq!(
+            en_disco, xml_previo,
+            "el sidecar quedó revertido: fila y XML siguen de acuerdo"
+        );
+        // Y el árbol sigue siendo propio: una relectura ve el revelado anterior.
+        assert_eq!(get_edits_con(&db, &ruta), edicion_de_prueba().normalize());
+    }
+
+    #[test]
+    fn un_lector_no_ve_ediciones_neutras_durante_un_guardado_concurrente() {
+        let (db, fotos, _minis, ruta, _xml) = foto_con_revelado_propio("pert-carrera");
+        let nueva = editar_in_situ(&fotos, "foto.png");
+        let path = Path::new(&ruta);
+        // Estado intermedio de un guardado en vuelo: el sidecar ya está estampado con la
+        // identidad nueva (B) pero la fila todavía reconoce la vieja (A).
+        xmp::write_sidecar(
+            path,
+            &xmp::XmpMetadata {
+                develop: Some(edicion_de_prueba().normalize()),
+                identity: Some(nueva),
+                ..xmp::XmpMetadata::default()
+            },
+        )
+        .unwrap();
+
+        let leido = crate::indexer::path_locks::leer_durante_un_guardado(
+            path,
+            || get_edits_con(&db, &ruta),
+            || {
+                db.set_owned_sidecar(&ruta, Some((nueva.mtime, nueva.size)))
+                    .unwrap()
+            },
+        );
+
+        assert_eq!(
+            leido,
+            edicion_de_prueba().normalize(),
+            "el lector espera al guardado y ve el revelado, no lo neutro"
+        );
     }
 }

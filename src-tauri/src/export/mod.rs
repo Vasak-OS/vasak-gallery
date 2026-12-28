@@ -153,16 +153,30 @@ fn resolve_entry(db: &Database, path: &str, thumbnails_dir: &Path) -> Result<Res
     // decide contra la fila (#112): el sidecar propio de la foto se aplica aunque la
     // haya editado in situ (su identidad de archivo cambió pero no su pertenencia); el
     // de OTRA foto que reusó la ruta se ignora, para no exportar con ediciones ajenas.
-    let owned = db.owned_sidecar(path).ok().flatten();
-    let edits = match xmp::read_sidecar_owned(
+    // La pertenencia (fila) y el XML (disco) se leen bajo el MISMO candado por ruta que
+    // usa la escritura: un guardado concurrente estampa el sidecar con la identidad nueva
+    // y después actualiza la fila bajo ese candado, así que sin él se podría ver la
+    // pertenencia vieja junto al XML nuevo y exportar la foto SIN sus ediciones propias.
+    // Un error al leer la pertenencia se propaga, no se trata como «sin pertenencia».
+    let edits = crate::indexer::path_locks::with_path_lock(
         Path::new(path),
-        xmp::comparison_identity(owned, Path::new(path)),
-    )
-    .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
-    {
-        xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
-        xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
-    };
+        || -> Result<EditSettings, String> {
+            let owned = db.owned_sidecar(path).map_err(|e| {
+                format!("No se pudo leer la pertenencia del sidecar de '{path}': {e}")
+            })?;
+            match xmp::read_sidecar_owned(
+                Path::new(path),
+                xmp::comparison_identity(owned, Path::new(path)),
+            )
+            .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
+            {
+                xmp::SidecarRead::Owned(meta) => Ok(meta.develop.unwrap_or_default()),
+                xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => {
+                    Ok(EditSettings::default())
+                }
+            }
+        },
+    )?;
 
     Ok(Resolved {
         item,
@@ -800,6 +814,56 @@ mod tests {
         // No se exporta el original sin recortar: el recorte guardado se aplica.
         assert_eq!(r.edits, recorte);
         assert!(r.has_edits());
+    }
+
+    #[test]
+    fn resolve_entry_no_exporta_sin_recorte_durante_un_guardado_concurrente() {
+        use crate::indexer::edits::CropRect;
+        let fotos = Temp::new("resolve-carrera");
+        let cache = Temp::new("resolve-carrera-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        let recorte = EditSettings {
+            crop: Some(CropRect {
+                left: 0.0,
+                top: 0.0,
+                right: 0.5,
+                bottom: 0.5,
+            }),
+            ..EditSettings::default()
+        }
+        .normalize();
+        let guardada = xmp::FileIdentity::of(&foto).unwrap();
+        db.set_owned_sidecar(&ruta, Some((guardada.mtime, guardada.size)))
+            .unwrap();
+        thumbnail::generate_image_thumbnail_in(&foto, cache.path()).unwrap();
+        // Edición in situ, y un guardado en vuelo que ya estampó el sidecar con la
+        // identidad nueva (B) pero todavía no actualizó la fila (que sigue en A).
+        guardar_solida(fotos.path(), "roja.png", 41, 31, [0, 0, 255]);
+        let nueva = xmp::FileIdentity::of(&foto).unwrap();
+        assert_ne!(nueva, guardada);
+        xmp::write_sidecar(
+            &foto,
+            &xmp::XmpMetadata {
+                develop: Some(recorte.clone()),
+                identity: Some(nueva),
+                ..xmp::XmpMetadata::default()
+            },
+        )
+        .unwrap();
+
+        let r = crate::indexer::path_locks::leer_durante_un_guardado(
+            &foto,
+            || resolve_entry(&db, &ruta, cache.path()).unwrap(),
+            || {
+                db.set_owned_sidecar(&ruta, Some((nueva.mtime, nueva.size)))
+                    .unwrap()
+            },
+        );
+
+        assert_eq!(
+            r.edits, recorte,
+            "se exporta con el recorte, no sin ediciones"
+        );
     }
 
     #[test]

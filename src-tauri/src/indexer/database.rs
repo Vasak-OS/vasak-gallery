@@ -316,6 +316,14 @@ impl Database {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
+    /// Sólo para pruebas: ejecuta SQL crudo contra la base. Permite provocar un fallo
+    /// de SQLite en un punto exacto (un trigger que aborta, una columna renombrada)
+    /// desde otros módulos, que no ven la conexión privada.
+    #[cfg(test)]
+    pub(crate) fn execute_raw_for_test(&self, sql: &str) {
+        self.conn.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
     fn from_connection(conn: Connection) -> SqliteResult<Self> {
         // `foreign_keys = ON` no persiste entre conexiones (SQLite lo arranca
         // apagado): se fija acá, al abrir, para que el `ON DELETE CASCADE` de la
@@ -1316,30 +1324,46 @@ impl Database {
     }
 
     /// Borra del índice las filas sin fecha corregida (`date_precision` nulo) que
-    /// además no pertenezcan a ningún álbum, y devuelve las rutas de las que se
-    /// conservan (las fijadas y las que están en algún álbum). «Limpiar caché» la
-    /// usa para no perder las correcciones ni vaciar los álbumes: el reescaneo
-    /// reconstruye lo borrado y el upsert `ON CONFLICT` no vuelve a pisar la fecha
-    /// de las filas fijadas.
+    /// además no pertenezcan a ningún álbum ni tengan pertenencia de sidecar
+    /// irreconstruible, y devuelve las rutas de las que se conservan. «Limpiar
+    /// caché» la usa para no perder las correcciones, los álbumes ni las ediciones:
+    /// el reescaneo reconstruye lo borrado y el upsert `ON CONFLICT` no vuelve a
+    /// pisar la fecha de las filas fijadas.
     pub fn clear_unpinned(&self) -> SqliteResult<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        // También se conservan las filas que pertenecen a algún álbum: con el
-        // cascade de `album_items`, borrarlas se llevaría su membresía, y el
-        // reescaneo las re-indexa con un `id` nuevo que ya no la recupera. Un
-        // álbum es una colección manual: limpiar la caché no debe vaciarlo.
+        // Se conservan, además de las de fecha corregida:
+        // - Las filas de algún álbum: con el cascade de `album_items`, borrarlas se
+        //   llevaría su membresía, y el reescaneo las re-indexa con un `id` nuevo que
+        //   ya no la recupera. Un álbum es una colección manual: limpiar la caché no
+        //   debe vaciarlo.
+        // - Las filas cuya pertenencia de sidecar (`owned_sidecar_*`) ya NO coincide
+        //   con la firma del archivo (`mtime`/`file_size`): son fotos editadas in situ
+        //   cuyo `.xmp` quedó estampado con una identidad vieja. El `owned_sidecar` es
+        //   el único vínculo que deja reconocer ese sidecar como propio; si se borra,
+        //   el reescaneo cae a la firma nueva, lo toma por ajeno y NO puede
+        //   reconstruirlo (el backfill exige que el sidecar coincida con el archivo).
+        //   Se perderían sus ediciones, puntaje, etiquetas y descripción. Las filas
+        //   cuya pertenencia coincide con la firma sí se borran: el reescaneo las
+        //   reconstruye tal cual.
+        const UNRECOVERABLE_OWNERSHIP: &str = "owned_sidecar_mtime IS NOT NULL \
+             AND (owned_sidecar_mtime IS NOT mtime OR owned_sidecar_size IS NOT file_size)";
         let kept = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT original_path FROM media_items \
                  WHERE date_precision IS NOT NULL \
-                    OR id IN (SELECT media_id FROM album_items)",
-            )?;
+                    OR id IN (SELECT media_id FROM album_items) \
+                    OR ({UNRECOVERABLE_OWNERSHIP})"
+            ))?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<SqliteResult<Vec<String>>>()?
         };
         conn.execute(
-            "DELETE FROM media_items \
-             WHERE date_precision IS NULL \
-               AND id NOT IN (SELECT media_id FROM album_items)",
+            &format!(
+                "DELETE FROM media_items \
+                 WHERE date_precision IS NULL \
+                   AND id NOT IN (SELECT media_id FROM album_items) \
+                   AND NOT ({UNRECOVERABLE_OWNERSHIP})"
+            ),
             [],
         )?;
         Ok(kept)
@@ -3415,6 +3439,28 @@ mod tests {
         }
 
         assert_eq!(rutas_del_album(&db, album), vec!["/a.jpg"]);
+    }
+
+    #[test]
+    fn limpiar_la_cache_conserva_la_foto_editada_in_situ_con_pertenencia_distinta_de_la_firma() {
+        let db = Database::in_memory().unwrap();
+        indexar(&db, "/insitu.jpg");
+        indexar(&db, "/normal.jpg");
+        // Editada in situ: la firma del archivo (B) ya no es la del sidecar propio (A).
+        db.set_signature("/insitu.jpg", 200, 20).unwrap();
+        db.set_owned_sidecar("/insitu.jpg", Some((100, 10)))
+            .unwrap();
+        // Normal: la pertenencia coincide con la firma, el reescaneo la reconstruye.
+        db.set_signature("/normal.jpg", 300, 30).unwrap();
+        db.set_owned_sidecar("/normal.jpg", Some((300, 30)))
+            .unwrap();
+
+        let conservadas = db.clear_unpinned().unwrap();
+
+        assert_eq!(conservadas, vec!["/insitu.jpg".to_string()]);
+        assert!(db.get_by_path("/insitu.jpg").unwrap().is_some());
+        assert_eq!(db.owned_sidecar("/insitu.jpg").unwrap(), Some((100, 10)));
+        assert!(db.get_by_path("/normal.jpg").unwrap().is_none());
     }
 
     #[test]
