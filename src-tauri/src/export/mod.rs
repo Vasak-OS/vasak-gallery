@@ -149,11 +149,16 @@ fn resolve_entry(db: &Database, path: &str, thumbnails_dir: &Path) -> Result<Res
     // Las ediciones no destructivas viven en el sidecar; se leen acá para
     // aplicarlas a la salida. Un sidecar AUSENTE es «sin ediciones»; un error de
     // LECTURA se propaga, y la foto se saltea con su motivo (en vez de exportarse
-    // sin las ediciones que sí tenía y darse por exportada bien). Un sidecar que
-    // pertenece a OTRA foto (ruta reusada: identidad distinta) se ignora, para no
-    // exportar con las ediciones de una foto anterior.
-    let edits = match xmp::read_sidecar_owned_now(Path::new(path))
-        .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
+    // sin las ediciones que sí tenía y darse por exportada bien). La pertenencia se
+    // decide contra la fila (#112): el sidecar propio de la foto se aplica aunque la
+    // haya editado in situ (su identidad de archivo cambió pero no su pertenencia); el
+    // de OTRA foto que reusó la ruta se ignora, para no exportar con ediciones ajenas.
+    let owned = db.owned_sidecar(path).ok().flatten();
+    let edits = match xmp::read_sidecar_owned(
+        Path::new(path),
+        xmp::comparison_identity(owned, Path::new(path)),
+    )
+    .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
     {
         xmp::SidecarRead::Owned(meta) => meta.develop.unwrap_or_default(),
         xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => EditSettings::default(),
@@ -749,6 +754,70 @@ mod tests {
         let fotos = Temp::new("resolve-sin-edits");
         let cache = Temp::new("resolve-sin-edits-cache");
         let (db, ruta, foto) = foto_indexada(&fotos, None);
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        assert_eq!(r.edits, EditSettings::default());
+    }
+
+    #[test]
+    fn resolve_entry_aplica_el_recorte_de_una_foto_editada_in_situ() {
+        use crate::indexer::edits::CropRect;
+        let fotos = Temp::new("resolve-insitu");
+        let cache = Temp::new("resolve-insitu-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        let recorte = EditSettings {
+            crop: Some(CropRect {
+                left: 0.0,
+                top: 0.0,
+                right: 0.5,
+                bottom: 0.5,
+            }),
+            ..EditSettings::default()
+        }
+        .normalize();
+        // La galería guardó el recorte: sidecar estampado con la identidad de entonces
+        // y la fila reconociéndolo como propio.
+        let guardada = xmp::FileIdentity::of(&foto).unwrap();
+        xmp::write_sidecar(
+            &foto,
+            &xmp::XmpMetadata {
+                develop: Some(recorte.clone()),
+                identity: Some(guardada),
+                ..xmp::XmpMetadata::default()
+            },
+        )
+        .unwrap();
+        db.set_owned_sidecar(&ruta, Some((guardada.mtime, guardada.size)))
+            .unwrap();
+
+        // Otra aplicación edita la foto in situ, sin pasar por la galería.
+        guardar_solida(fotos.path(), "roja.png", 41, 31, [0, 0, 255]);
+        assert_ne!(xmp::FileIdentity::of(&foto), Some(guardada));
+
+        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
+
+        // No se exporta el original sin recortar: el recorte guardado se aplica.
+        assert_eq!(r.edits, recorte);
+        assert!(r.has_edits());
+    }
+
+    #[test]
+    fn resolve_entry_ignora_el_sidecar_de_otra_foto_sin_pertenencia_en_la_fila() {
+        let fotos = Temp::new("resolve-ajeno");
+        let cache = Temp::new("resolve-ajeno-cache");
+        let (db, ruta, foto) = foto_indexada(&fotos, None);
+        // Un `.xmp` huérfano de una foto borrada; la fila nueva no tiene pertenencia.
+        xmp::write_sidecar(
+            &foto,
+            &xmp::XmpMetadata {
+                develop: Some(girada_90()),
+                identity: Some(xmp::FileIdentity { mtime: 1, size: 1 }),
+                ..xmp::XmpMetadata::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.owned_sidecar(&ruta).unwrap(), None);
 
         let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
 

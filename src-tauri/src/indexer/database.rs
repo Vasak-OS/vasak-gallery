@@ -459,6 +459,27 @@ impl Database {
         if !existing.contains("description") {
             conn.execute("ALTER TABLE media_items ADD COLUMN description TEXT", [])?;
         }
+        // Identidad (`mtime`, `size`) del sidecar que ESTA fila reconoce como propio
+        // (#112). Decide la pertenencia contra la fila y no contra el archivo: una
+        // edición in situ cambia la identidad del archivo pero el sidecar sigue siendo
+        // el mismo, así que comparar contra el archivo lo marcaría ajeno y se perdería
+        // su develop/puntaje/tags. Se graba cuando un sidecar con `vsk:FileId` coincide
+        // con el archivo (alta nueva propia, relleno de una fila vieja, o un guardado),
+        // y se conserva a través de las ediciones in situ. `NULL` en las filas sin
+        // pertenencia conocida —videos, fotos sin sidecar propio, y filas anteriores a
+        // estas columnas—: ahí la comparación cae al archivo, como antes de #112.
+        if !existing.contains("owned_sidecar_mtime") {
+            conn.execute(
+                "ALTER TABLE media_items ADD COLUMN owned_sidecar_mtime INTEGER",
+                [],
+            )?;
+        }
+        if !existing.contains("owned_sidecar_size") {
+            conn.execute(
+                "ALTER TABLE media_items ADD COLUMN owned_sidecar_size INTEGER",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -655,6 +676,53 @@ impl Database {
         conn.execute(
             "UPDATE media_items SET mtime = ?1, file_size = ?2 WHERE original_path = ?3",
             params![mtime, file_size, path],
+        )?;
+        Ok(())
+    }
+
+    /// La identidad `(mtime, size)` del sidecar que esta fila reconoce como propio
+    /// (#112), o `None` si la fila no tiene pertenencia conocida (ambas columnas
+    /// `NULL`: foto sin sidecar propio, video, o fila anterior a estas columnas).
+    /// Quien lee un sidecar compara su `vsk:FileId` contra esta identidad —no contra
+    /// el archivo— para que una edición in situ (que cambia la identidad del archivo
+    /// pero no la del sidecar) siga contando como propia. `None` hace que la
+    /// comparación caiga al archivo, el comportamiento previo a #112.
+    pub fn owned_sidecar(&self, path: &str) -> SqliteResult<Option<(i64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT owned_sidecar_mtime, owned_sidecar_size FROM media_items \
+             WHERE original_path = ?1",
+            params![path],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map(|pair| match pair {
+            Some((Some(mtime), Some(size))) => Some((mtime, size)),
+            _ => None,
+        })
+    }
+
+    /// Fija (o limpia, con `None`) la identidad del sidecar propio de una fila
+    /// indexada. `Some((mtime, size))` graba las dos columnas; `None` las deja en
+    /// `NULL`. No hace nada si la ruta no está en el índice.
+    pub fn set_owned_sidecar(&self, path: &str, identity: Option<(i64, i64)>) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+        Self::set_owned_sidecar_conn(&conn, path, identity)
+    }
+
+    fn set_owned_sidecar_conn(
+        conn: &Connection,
+        path: &str,
+        identity: Option<(i64, i64)>,
+    ) -> SqliteResult<()> {
+        let (mtime, size) = match identity {
+            Some((mtime, size)) => (Some(mtime), Some(size)),
+            None => (None, None),
+        };
+        conn.execute(
+            "UPDATE media_items SET owned_sidecar_mtime = ?1, owned_sidecar_size = ?2 \
+             WHERE original_path = ?3",
+            params![mtime, size, path],
         )?;
         Ok(())
     }
@@ -3974,5 +4042,81 @@ mod tests {
 
         assert!(db.paths_with_file_sizes(&[99]).unwrap().is_empty());
         assert!(db.paths_with_file_sizes(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn la_pertenencia_del_sidecar_arranca_vacia_se_graba_y_se_limpia() {
+        let db = Database::in_memory().unwrap();
+        db.insert_or_update_media(&item("/a/foto.jpg", "image", "2024-01-01 10:00:00"))
+            .unwrap();
+        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), None);
+
+        db.set_owned_sidecar("/a/foto.jpg", Some((123, 456)))
+            .unwrap();
+        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), Some((123, 456)));
+
+        db.set_owned_sidecar("/a/foto.jpg", None).unwrap();
+        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), None);
+    }
+
+    #[test]
+    fn la_pertenencia_de_una_ruta_no_indexada_es_ninguna_y_grabarla_no_falla() {
+        let db = Database::in_memory().unwrap();
+        assert_eq!(db.owned_sidecar("/no/esta.jpg").unwrap(), None);
+        db.set_owned_sidecar("/no/esta.jpg", Some((1, 2))).unwrap();
+        assert_eq!(db.owned_sidecar("/no/esta.jpg").unwrap(), None);
+    }
+
+    #[test]
+    fn la_pertenencia_sobrevive_a_reindexar_la_fila() {
+        let db = Database::in_memory().unwrap();
+        let foto = item("/a/foto.jpg", "image", "2024-01-01 10:00:00");
+        db.insert_or_update_media(&foto).unwrap();
+        db.set_owned_sidecar("/a/foto.jpg", Some((7, 8))).unwrap();
+
+        // El upsert del escaneo no nombra las columnas de pertenencia: no las pisa.
+        db.insert_or_update_media(&foto).unwrap();
+
+        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), Some((7, 8)));
+    }
+
+    #[test]
+    fn una_fila_borrada_y_vuelta_a_indexar_no_hereda_la_pertenencia() {
+        let db = Database::in_memory().unwrap();
+        let foto = item("/a/foto.jpg", "image", "2024-01-01 10:00:00");
+        db.insert_or_update_media(&foto).unwrap();
+        db.set_owned_sidecar("/a/foto.jpg", Some((7, 8))).unwrap();
+
+        db.remove_by_path("/a/foto.jpg").unwrap();
+        db.insert_or_update_media(&foto).unwrap();
+
+        assert_eq!(db.owned_sidecar("/a/foto.jpg").unwrap(), None);
+    }
+
+    #[test]
+    fn una_base_sin_las_columnas_de_pertenencia_las_agrega_al_migrar() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE media_items (id INTEGER PRIMARY KEY, original_path TEXT UNIQUE)",
+            [],
+        )
+        .unwrap();
+        Database::ensure_metadata_columns(&conn).unwrap();
+        // Idempotente: una segunda pasada no falla.
+        Database::ensure_metadata_columns(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO media_items (original_path) VALUES ('/a.jpg')",
+            [],
+        )
+        .unwrap();
+        Database::set_owned_sidecar_conn(&conn, "/a.jpg", Some((3, 4))).unwrap();
+        let fila: (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT owned_sidecar_mtime, owned_sidecar_size FROM media_items",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fila, (Some(3), Some(4)));
     }
 }

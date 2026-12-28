@@ -92,6 +92,18 @@ pub(crate) fn with_path_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Sólo para pruebas: cuántos hilos tienen el candado de `path` en la mano además de
+/// quien lo sostiene (el que llama desde dentro de [`with_path_lock`]), es decir,
+/// cuántos ya pasaron por `path_lock` y están esperando el guard. Permite sincronizar
+/// una prueba con «el otro hilo ya está bloqueado en el candado» sin dormir.
+#[cfg(test)]
+pub(crate) fn esperando(path: &Path) -> usize {
+    let registry = PATH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    registry
+        .get(&lock_key(path))
+        .map_or(0, |lock| Arc::strong_count(lock).saturating_sub(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

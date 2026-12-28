@@ -98,6 +98,25 @@ impl FileIdentity {
         };
         Some(Self { mtime, size })
     }
+
+    /// Reconstruye una identidad desde el par `(mtime, size)` que la base guarda en
+    /// las columnas `owned_sidecar_*`. El orden es el mismo que el de los campos.
+    pub fn from_pair((mtime, size): (i64, i64)) -> Self {
+        Self { mtime, size }
+    }
+}
+
+/// La identidad contra la que un lector debe comparar el `vsk:FileId` de un sidecar
+/// (#112): la del sidecar que la fila reconoce como propio (`owned`, de la base) si
+/// la hay, y si no, la del archivo que está ahora en la ruta. Así una edición in
+/// situ —que cambia la identidad del archivo pero no la del sidecar— sigue contando
+/// como propia (se compara contra la pertenencia persistida), mientras que una ruta
+/// reusada por otra foto, cuya fila es nueva y no tiene pertenencia (`owned` None),
+/// cae a comparar contra el archivo y marca el sidecar viejo como ajeno.
+pub fn comparison_identity(owned: Option<(i64, i64)>, path: &Path) -> Option<FileIdentity> {
+    owned
+        .map(FileIdentity::from_pair)
+        .or_else(|| FileIdentity::of(path))
 }
 
 /// ¿El sidecar con identidad `recorded` pertenece al archivo cuya identidad actual
@@ -3335,5 +3354,23 @@ mod tests {
             read_sidecar_owned(&img, actual).unwrap(),
             SidecarRead::Owned(m) if m.rating == Some(2) && m.identity.is_none()
         ));
+    }
+
+    #[test]
+    fn la_identidad_de_comparacion_prefiere_la_pertenencia_de_la_fila_al_archivo() {
+        let dir = Temporal::nuevo("comparacion");
+        let img = dir.imagen("a.jpg");
+        std::fs::write(&img, b"contenido").unwrap();
+
+        // Con pertenencia en la fila, manda ella aunque el archivo diga otra cosa.
+        assert_eq!(
+            comparison_identity(Some((11, 22)), &img),
+            Some(FileIdentity::from_pair((11, 22)))
+        );
+        assert_eq!(FileIdentity::from_pair((11, 22)), id(11, 22));
+        // Sin pertenencia, cae al archivo.
+        assert_eq!(comparison_identity(None, &img), FileIdentity::of(&img));
+        // Sin pertenencia y sin archivo, no hay identidad (el sidecar se conserva).
+        assert_eq!(comparison_identity(None, &dir.imagen("falta.jpg")), None);
     }
 }
