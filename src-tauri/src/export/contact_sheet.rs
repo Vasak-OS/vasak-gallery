@@ -7,8 +7,8 @@
 //!
 //! [`render_html`] es **pura**: recibe el título, las columnas y las entradas
 //! (con la fuente de la imagen ya resuelta, sea data URI o ruta) y devuelve el
-//! HTML. [`write`] hace el I/O: lee cada miniatura, la codifica en base64 y arma
-//! el documento.
+//! HTML. [`write`] hace el I/O: arma la imagen de cada foto (el original orientado
+//! y editado, reducido a miniatura), la codifica en base64 y arma el documento.
 
 use super::{escape_html, Resolved};
 use base64::Engine;
@@ -138,8 +138,15 @@ pub fn sheet_file_name(now: &str) -> String {
     format!("hoja-de-contacto-{now}.html")
 }
 
-/// Escribe la hoja: lee la miniatura de cada foto, la embebe como data URI,
-/// arma los datos y guarda el `.html`. Devuelve la ruta del archivo.
+/// Escribe la hoja: arma la imagen embebida de cada foto como data URI, junta los
+/// datos y guarda el `.html`. Devuelve la ruta del archivo.
+///
+/// Para una foto (no video) la imagen sale del **original decodificado con su
+/// orientación EXIF** y con las ediciones aplicadas, reducido al tamaño de
+/// miniatura: así la hoja usa la región y la orientación correctas, iguales a las
+/// del visor, en vez de la miniatura cacheada (200 px, en la orientación del
+/// sensor). Un video no se edita y no lo decodifica `image`, así que se embebe su
+/// miniatura (póster) cacheada tal cual.
 pub fn write(
     destination: &Path,
     title: Option<&str>,
@@ -148,24 +155,25 @@ pub fn write(
 ) -> Result<PathBuf, String> {
     let mut entries: Vec<SheetEntry> = Vec::with_capacity(resolved.len());
     for entry in resolved {
-        let raw = std::fs::read(&entry.thumbnail)
-            .map_err(|e| format!("No se pudo leer la miniatura: {e}"))?;
-        // Con ediciones, se decodifica la miniatura, se le aplican y se re-encodea
-        // a JPEG; sin ediciones se embebe tal cual (más rápido, sin re-encodear).
-        let bytes = if entry.has_edits() {
-            let decoded = image::load_from_memory(&raw)
-                .map_err(|e| format!("No se pudo decodificar la miniatura: {e}"))?;
-            let edited = entry.apply_edits(decoded);
+        let bytes = if entry.is_video() {
+            std::fs::read(&entry.thumbnail)
+                .map_err(|e| format!("No se pudo leer la miniatura: {e}"))?
+        } else {
+            let original = crate::indexer::thumbnail::decode_image_oriented(Path::new(
+                &entry.item.original_path,
+            ))?;
+            // La misma imagen orientada y editada, reducida al tamaño de miniatura
+            // para no inflar el `.html` con un original a resolución completa.
+            let size = crate::indexer::thumbnail::THUMBNAIL_SIZE;
+            let small = entry.apply_edits(original).thumbnail(size, size).to_rgb8();
             let mut buf: Vec<u8> = Vec::new();
-            edited
+            image::DynamicImage::ImageRgb8(small)
                 .write_to(
                     &mut std::io::Cursor::new(&mut buf),
                     image::ImageFormat::Jpeg,
                 )
-                .map_err(|e| format!("No se pudo re-encodear la miniatura editada: {e}"))?;
+                .map_err(|e| format!("No se pudo encodear la miniatura: {e}"))?;
             buf
-        } else {
-            raw
         };
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         entries.push(SheetEntry {
@@ -366,23 +374,39 @@ mod tests {
         );
     }
 
+    /// Extrae y decodifica el primer data URI JPEG de un HTML de la hoja.
+    fn primera_imagen_embebida(html: &str) -> image::RgbImage {
+        let prefijo = "data:image/jpeg;base64,";
+        let ini = html.find(prefijo).expect("falta el data URI") + prefijo.len();
+        let fin = ini + html[ini..].find('"').expect("data URI sin cerrar");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&html[ini..fin])
+            .expect("base64 inválido");
+        image::load_from_memory(&bytes).unwrap().to_rgb8()
+    }
+
     #[test]
-    fn write_embebe_las_miniaturas_como_data_uri_y_arma_los_datos() {
+    fn write_embebe_las_fotos_como_data_uri_y_arma_los_datos() {
         let fotos = Temp::new("hoja-fotos");
         let destino = Temp::new("hoja-destino");
-        let thumb = guardar_solida(fotos.path(), "t.jpg", 8, 8, [10, 20, 30]);
-        let bytes = std::fs::read(&thumb).unwrap();
-        let esperado = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let orig = fotos.path().join("Mi <foto>.jpg");
+        let orig = guardar_solida(fotos.path(), "Mi <foto>.jpg", 30, 20, [10, 20, 30]);
+        // La miniatura ya no se lee para una foto: sale del original.
+        let thumb = Path::new("/no/existe/t.jpg");
 
-        let resueltas = vec![resuelta(&orig, &thumb, "2024-05-01 12:30:00", Some(4))];
+        let resueltas = vec![resuelta(&orig, thumb, "2024-05-01 12:30:00", Some(4))];
         let salida = write(destino.path(), Some(" Viaje "), Some(3), &resueltas).unwrap();
 
         assert_eq!(salida.parent().unwrap(), destino.path());
         assert_eq!(salida.extension().unwrap(), "html");
         let html = std::fs::read_to_string(&salida).unwrap();
 
-        assert!(html.contains(&format!("data:image/jpeg;base64,{esperado}")));
+        let embebida = primera_imagen_embebida(&html);
+        // Apaisada 3:2 reducida al tamaño de miniatura.
+        assert!(embebida.width() > embebida.height());
+        assert_eq!(
+            embebida.width().max(embebida.height()),
+            crate::indexer::thumbnail::THUMBNAIL_SIZE
+        );
         assert!(html.contains("<title>Viaje</title>"));
         assert!(html.contains("grid-template-columns:repeat(3,1fr)"));
         assert!(html.contains("Mi &lt;foto&gt;.jpg"));
@@ -396,9 +420,9 @@ mod tests {
     fn write_sin_titulo_ni_columnas_usa_los_valores_de_omision() {
         let fotos = Temp::new("hoja-omision-fotos");
         let destino = Temp::new("hoja-omision-destino");
-        let thumb = guardar_solida(fotos.path(), "t.jpg", 8, 8, [1, 1, 1]);
-        let orig = fotos.path().join("a.jpg");
-        let resueltas = vec![resuelta(&orig, &thumb, "2024-05-01", None)];
+        let orig = guardar_solida(fotos.path(), "a.jpg", 8, 8, [1, 1, 1]);
+        let thumb = Path::new("/no/existe/t.jpg");
+        let resueltas = vec![resuelta(&orig, thumb, "2024-05-01", None)];
 
         let salida = write(destino.path(), Some("  "), None, &resueltas).unwrap();
         let html = std::fs::read_to_string(salida).unwrap();
@@ -407,15 +431,106 @@ mod tests {
     }
 
     #[test]
-    fn write_falla_con_mensaje_si_no_se_puede_leer_la_miniatura() {
+    fn write_falla_con_mensaje_si_no_se_puede_leer_el_original() {
         let destino = Temp::new("hoja-falla");
         let r = resuelta(
-            Path::new("/no/importa.jpg"),
-            Path::new("/no/existe/t.jpg"),
+            Path::new("/no/existe/original.jpg"),
+            Path::new("/no/importa/t.jpg"),
             "2024-05-01",
             None,
         );
         let err = write(destino.path(), None, None, &[r]).unwrap_err();
+        assert!(
+            err.contains("/no/existe/original.jpg"),
+            "mensaje inesperado: {err}"
+        );
+    }
+
+    #[test]
+    fn write_de_un_video_sin_miniatura_falla_con_mensaje() {
+        let destino = Temp::new("hoja-video-falla");
+        let mut r = resuelta(
+            Path::new("/no/importa/clip.mp4"),
+            Path::new("/no/existe/poster.jpg"),
+            "2024-05-01",
+            None,
+        );
+        r.item.media_type = "video".to_string();
+        let err = write(destino.path(), None, None, &[r]).unwrap_err();
         assert!(err.contains("miniatura"), "mensaje inesperado: {err}");
+    }
+
+    #[test]
+    fn write_de_un_video_embebe_su_miniatura_cacheada_tal_cual() {
+        let fotos = Temp::new("hoja-video-fotos");
+        let destino = Temp::new("hoja-video-destino");
+        let poster = guardar_solida(fotos.path(), "poster.jpg", 8, 8, [10, 20, 30]);
+        let esperado =
+            base64::engine::general_purpose::STANDARD.encode(std::fs::read(&poster).unwrap());
+        let mut r = resuelta(
+            Path::new("/no/importa/clip.mp4"),
+            &poster,
+            "2024-05-01",
+            None,
+        );
+        r.item.media_type = "video".to_string();
+
+        let salida = write(destino.path(), None, None, &[r]).unwrap();
+        let html = std::fs::read_to_string(salida).unwrap();
+        assert!(html.contains(&format!("data:image/jpeg;base64,{esperado}")));
+    }
+
+    #[test]
+    fn la_hoja_embebe_el_original_orientado_y_no_la_miniatura_del_sensor() {
+        let fotos = Temp::new("hoja-orient-fotos");
+        let destino = Temp::new("hoja-orient-destino");
+        let original = original_con_mitades_orientado(fotos.path(), "sensor.jpg");
+        // Miniatura cacheada: orientación del sensor (apaisada, sin EXIF).
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 40, 20, [255, 0, 0]);
+        let r = resuelta(&original, &thumb, "2024-05-01", None);
+
+        let salida = write(destino.path(), None, None, &[r]).unwrap();
+        let html = std::fs::read_to_string(salida).unwrap();
+        let img = primera_imagen_embebida(&html);
+
+        assert!(
+            img.height() > img.width(),
+            "la imagen embebida es apaisada: {}x{}",
+            img.width(),
+            img.height()
+        );
+        let (w, h) = img.dimensions();
+        let arriba = img.get_pixel(w / 2, h / 8).0;
+        let abajo = img.get_pixel(w / 2, h * 7 / 8).0;
+        assert!(
+            arriba[0] > 200 && arriba[2] < 60,
+            "arriba no es rojo: {arriba:?}"
+        );
+        assert!(
+            abajo[2] > 200 && abajo[0] < 60,
+            "abajo no es azul: {abajo:?}"
+        );
+    }
+
+    #[test]
+    fn la_hoja_recorta_la_region_del_original_orientado() {
+        use crate::indexer::edits::CropRect;
+        let fotos = Temp::new("hoja-crop-fotos");
+        let destino = Temp::new("hoja-crop-destino");
+        let original = original_con_mitades_orientado(fotos.path(), "sensor.jpg");
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 40, 20, [255, 0, 0]);
+        let mut r = resuelta(&original, &thumb, "2024-05-01", None);
+        // Mitad de abajo del retrato orientado: todo azul.
+        r.edits.crop = Some(CropRect {
+            left: 0.0,
+            top: 0.5,
+            right: 1.0,
+            bottom: 1.0,
+        });
+
+        let salida = write(destino.path(), None, None, &[r]).unwrap();
+        let img = primera_imagen_embebida(&std::fs::read_to_string(salida).unwrap());
+        let p = img.get_pixel(img.width() / 2, img.height() / 2).0;
+        assert!(p[2] > 200 && p[0] < 60, "el recorte no es azul: {p:?}");
     }
 }

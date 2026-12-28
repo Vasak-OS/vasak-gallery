@@ -157,9 +157,14 @@ pub fn collage_file_name(now: &str) -> String {
 }
 
 /// Escribe el collage: abre la miniatura de cada foto, compone sobre la grilla y
-/// guarda el JPEG. Devuelve la ruta del archivo. Usa las **miniaturas** (no los
-/// originales) para no recalcular nada; la alta resolución desde el original es
-/// un follow-up.
+/// guarda el JPEG. Devuelve la ruta del archivo.
+///
+/// Cada foto sale del **original decodificado con su orientación EXIF**, no de la
+/// miniatura cacheada (200 px, en la orientación del sensor): así el collage usa
+/// la región, la orientación y la resolución correctas, iguales a las del visor y
+/// al original editado. La edición no destructiva se aplica sobre esa imagen
+/// orientada. Un video no se edita y no lo decodifica `image`, así que cae a su
+/// miniatura (póster) cacheada.
 pub fn write(
     destination: &Path,
     columns: Option<u32>,
@@ -167,11 +172,12 @@ pub fn write(
 ) -> Result<PathBuf, String> {
     let mut images: Vec<DynamicImage> = Vec::with_capacity(resolved.len());
     for entry in resolved {
-        let img = image::open(&entry.thumbnail)
-            .map_err(|e| format!("No se pudo abrir la miniatura: {e}"))?;
-        // La edición no destructiva se aplica a la miniatura: el recorte es en
-        // fracciones y el resto no depende de la resolución, así que el collage
-        // muestra la foto editada igual que el visor.
+        let img = if entry.is_video() {
+            image::open(&entry.thumbnail)
+                .map_err(|e| format!("No se pudo abrir la miniatura: {e}"))?
+        } else {
+            crate::indexer::thumbnail::decode_image_oriented(Path::new(&entry.item.original_path))?
+        };
         images.push(entry.apply_edits(img));
     }
 
@@ -460,14 +466,15 @@ mod tests {
     fn write_guarda_un_jpeg_abrible_con_la_grilla_esperada() {
         let fotos = Temp::new("collage-fotos");
         let destino = Temp::new("collage-destino");
-        let t1 = guardar_solida(fotos.path(), "1.jpg", 60, 40, ROJO);
-        let t2 = guardar_solida(fotos.path(), "2.jpg", 40, 60, AZUL);
-        let t3 = guardar_solida(fotos.path(), "3.jpg", 50, 50, ROJO);
-        let o = Path::new("/no/importa.jpg");
+        let o1 = guardar_solida(fotos.path(), "1.jpg", 60, 40, ROJO);
+        let o2 = guardar_solida(fotos.path(), "2.jpg", 40, 60, AZUL);
+        let o3 = guardar_solida(fotos.path(), "3.jpg", 50, 50, ROJO);
+        // La miniatura ya no se lee para una foto: sale del original.
+        let t = Path::new("/no/existe/miniatura.jpg");
         let resueltas = vec![
-            resuelta(o, &t1, "2024-05-01", None),
-            resuelta(o, &t2, "2024-05-01", None),
-            resuelta(o, &t3, "2024-05-01", None),
+            resuelta(&o1, t, "2024-05-01", None),
+            resuelta(&o2, t, "2024-05-01", None),
+            resuelta(&o3, t, "2024-05-01", None),
         ];
 
         let salida = write(destino.path(), Some(2), &resueltas).unwrap();
@@ -488,15 +495,117 @@ mod tests {
     }
 
     #[test]
-    fn write_falla_con_mensaje_si_una_miniatura_no_se_puede_abrir() {
+    fn write_falla_con_mensaje_si_el_original_no_se_puede_abrir() {
         let destino = Temp::new("collage-falla");
         let r = resuelta(
-            Path::new("/no/importa.jpg"),
-            Path::new("/no/existe/miniatura.jpg"),
+            Path::new("/no/existe/original.jpg"),
+            Path::new("/no/importa/miniatura.jpg"),
             "2024-05-01",
             None,
         );
         let err = write(destino.path(), None, &[r]).unwrap_err();
+        assert!(
+            err.contains("/no/existe/original.jpg"),
+            "mensaje inesperado: {err}"
+        );
+    }
+
+    #[test]
+    fn write_de_un_video_sin_miniatura_falla_con_mensaje() {
+        let destino = Temp::new("collage-video-falla");
+        let mut r = resuelta(
+            Path::new("/no/importa/clip.mp4"),
+            Path::new("/no/existe/poster.jpg"),
+            "2024-05-01",
+            None,
+        );
+        r.item.media_type = "video".to_string();
+        let err = write(destino.path(), None, &[r]).unwrap_err();
         assert!(err.contains("miniatura"), "mensaje inesperado: {err}");
+    }
+
+    #[test]
+    fn write_de_un_video_usa_su_miniatura_cacheada() {
+        let fotos = Temp::new("collage-video-fotos");
+        let destino = Temp::new("collage-video-destino");
+        let poster = guardar_solida(fotos.path(), "poster.jpg", 64, 36, ROJO);
+        let mut r = resuelta(
+            Path::new("/no/importa/clip.mp4"),
+            &poster,
+            "2024-05-01",
+            None,
+        );
+        r.item.media_type = "video".to_string();
+
+        let salida = write(destino.path(), None, &[r]).unwrap();
+        let img = image::open(salida).unwrap().to_rgb8();
+        let c = plan_layout(1, &CollageParams::for_count(1, None)).cells[0];
+        let p = img.get_pixel(c.x + c.size / 2, c.y + c.size / 2).0;
+        assert!(
+            p[0] > 200 && p[1] < 60 && p[2] < 60,
+            "no es el póster: {p:?}"
+        );
+    }
+
+    #[test]
+    fn el_collage_compone_el_original_orientado_y_no_la_miniatura_del_sensor() {
+        let fotos = Temp::new("collage-orient-fotos");
+        let destino = Temp::new("collage-orient-destino");
+        let original = original_con_mitades_orientado(fotos.path(), "sensor.jpg");
+        // Miniatura cacheada: orientación del sensor (apaisada), rojo a la izquierda.
+        let thumb = fotos.path().join("t.jpg");
+        DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(40, 20, |x, _| {
+            if x < 20 {
+                Rgb(ROJO)
+            } else {
+                Rgb(AZUL)
+            }
+        }))
+        .save(&thumb)
+        .unwrap();
+        let r = resuelta(&original, &thumb, "2024-05-01", None);
+
+        let salida = write(destino.path(), None, &[r]).unwrap();
+        let img = image::open(salida).unwrap().to_rgb8();
+        let c = plan_layout(1, &CollageParams::for_count(1, None)).cells[0];
+
+        // Orientado (retrato): rojo arriba, azul abajo, a la misma columna. Con la
+        // miniatura del sensor sería rojo a la izquierda y azul a la derecha, y
+        // abajo-izquierda sería rojo.
+        let x = c.x + c.size / 4;
+        let arriba = img.get_pixel(x, c.y + c.size / 8).0;
+        let abajo = img.get_pixel(x, c.y + c.size * 7 / 8).0;
+        assert!(
+            arriba[0] > 200 && arriba[2] < 60,
+            "arriba no es rojo: {arriba:?}"
+        );
+        assert!(
+            abajo[2] > 200 && abajo[0] < 60,
+            "abajo no es azul: {abajo:?}"
+        );
+    }
+
+    #[test]
+    fn el_collage_recorta_la_region_del_original_orientado() {
+        use crate::indexer::edits::CropRect;
+        let fotos = Temp::new("collage-crop-fotos");
+        let destino = Temp::new("collage-crop-destino");
+        let original = original_con_mitades_orientado(fotos.path(), "sensor.jpg");
+        let thumb = guardar_solida(fotos.path(), "t.jpg", 40, 20, ROJO);
+        let mut r = resuelta(&original, &thumb, "2024-05-01", None);
+        // Mitad de abajo del retrato orientado: el azul. Sobre la miniatura del
+        // sensor, "abajo" sería la mitad inferior de una apaisada (roja).
+        r.edits.crop = Some(CropRect {
+            left: 0.0,
+            top: 0.5,
+            right: 1.0,
+            bottom: 1.0,
+        });
+
+        let salida = write(destino.path(), None, &[r]).unwrap();
+        let img = image::open(salida).unwrap().to_rgb8();
+        let c = plan_layout(1, &CollageParams::for_count(1, None)).cells[0];
+        let p = img.get_pixel(c.x + c.size / 2, c.y + c.size / 2).0;
+        assert!(p[2] > 200 && p[0] < 60, "el recorte no es azul: {p:?}");
     }
 }
