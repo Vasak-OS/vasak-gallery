@@ -1257,8 +1257,9 @@ fn write_injected(
         let ns = format!("xmlns:vsk=\"{NS_VSK}\"");
         out.extend_from_slice(fileid_block(&ns, &id).as_bytes());
     }
-    // Sin edición (re-sellado de sola identidad) no se inyecta ninguna propiedad: sólo
-    // el `vsk:FileId` de arriba, dejando el resto del árbol tal cual.
+    // Sin edición (`edit` es `None`) no se inyecta ninguna propiedad: sólo el `vsk:FileId`
+    // de arriba, dejando el resto del árbol tal cual. (Hoy todos los escritores pasan una
+    // edición; esta rama queda defensiva.)
     let Some(edit) = edit else {
         return;
     };

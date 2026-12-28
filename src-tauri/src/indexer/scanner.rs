@@ -263,11 +263,11 @@ fn reconcile_entry(db: &Database, path: &Path, media_type: &str) -> bool {
             false
         }
         _ => {
-            // Firma distinta: la foto se editó in situ. Se reencola para reprocesarla
-            // entera; `process_candidate` re-sella su sidecar a la identidad nueva bajo
-            // el candado (modelo convergente, #112) y aplica su metadata en esa pasada.
-            // La firma sigue pendiente hasta que el reproceso termine bien, y la
-            // miniatura se regenera desde el original y se reemplaza de forma atómica,
+            // Firma distinta: el archivo cambió. Se reencola para reprocesarlo entero;
+            // `process_candidate` relee el sidecar y aplica su metadata sólo si pertenece
+            // al archivo (regla simple, #112: su `vsk:FileId` coincide con la identidad del
+            // archivo vivo). La firma sigue pendiente hasta que el reproceso termine bien, y
+            // la miniatura se regenera desde el original y se reemplaza de forma atómica,
             // así no hay ventana sin miniatura si algo falla.
             true
         }
@@ -326,11 +326,11 @@ fn process_candidate(
     // el segundo en entrar ve la firma que ya dejó el primero y no rehace el trabajo.
     with_path_lock(path, || {
         let key = path.to_str().unwrap_or("");
-        // ¿Hay fila para esta ruta? Distingue una foto YA rastreada (edición in situ:
-        // hay fila con su historia y sus ediciones) de un alta (ruta nueva, o reusada
-        // tras la papelera, que limpió la fila). El modelo convergente (#112) sólo
-        // re-sella el sidecar de una foto rastreada; un alta no re-sella, así que un
-        // `.xmp` de otra foto que ocupó la ruta queda ajeno y no se hereda.
+        // ¿Hay fila para esta ruta? Distingue una foto YA rastreada (hay fila con su
+        // historia) de un alta (ruta nueva, o reusada tras la papelera, que limpió la
+        // fila). La pertenencia del sidecar no depende de esto: se decide con la regla
+        // simple (#112), el `vsk:FileId` del sidecar contra la identidad del archivo vivo,
+        // así que un `.xmp` de otra foto que ocupó la ruta queda ajeno y no se hereda.
         let existing_row = db.entry_with_mtime(key).ok().flatten();
 
         // Single-flight por ruta (#78): si otro escaneo ya reprocesó esta ruta a esta

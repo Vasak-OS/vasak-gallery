@@ -459,9 +459,9 @@ impl Database {
         if !existing.contains("description") {
             conn.execute("ALTER TABLE media_items ADD COLUMN description TEXT", [])?;
         }
-        // El modelo convergente de #112 no persiste pertenencia de sidecar en la base: la
-        // identidad vive en el `vsk:FileId` del sidecar y el escaneo la re-sella al archivo.
-        // Las columnas `owned_sidecar_*` de la opción B anterior quedan huérfanas en una
+        // El fix de #112 no persiste pertenencia de sidecar en la base: la identidad vive
+        // en el `vsk:FileId` del sidecar y se compara contra el archivo que está en la ruta.
+        // Las columnas `owned_sidecar_*` de una iteración anterior quedan huérfanas en una
         // base ya migrada —no se usan y no se quitan: SQLite no elimina una columna sin
         // recrear la tabla—; una base nueva directamente no las tiene.
         Ok(())
@@ -1265,11 +1265,11 @@ impl Database {
         // las re-indexa con un `id` nuevo que ya no la recupera. Un álbum es una colección
         // manual: limpiar la caché no debe vaciarlo. El resto es caché reconstruible por el
         // reescaneo: las ediciones de una foto viven en su `.xmp` (que queda en disco), y
-        // el modelo convergente (#112) las re-aplica al reconstruir la fila porque el
-        // sidecar coincide con el archivo. (Limitación conocida: una foto editada EN SITU
-        // por fuera y todavía no reescaneada tiene su `.xmp` con la identidad vieja; si se
-        // limpia la caché justo en esa ventana, el reescaneo lo toma por ajeno y lo ignora
-        // —nunca lo borra—, y re-aplicar cualquier edición re-sella el sidecar.)
+        // el reescaneo las re-aplica al reconstruir la fila porque el sidecar coincide con
+        // el archivo (regla simple de #112). (Limitación conocida: una foto editada por
+        // fuera de la galería tiene su `.xmp` con la identidad vieja; el reescaneo lo toma
+        // por ajeno y lo ignora —nunca lo borra—, y un guardado posterior lo sobreescribe.
+        // Editar el original por fuera no está soportado, ver la nota en `xmp`.)
         let kept = {
             let mut stmt = conn.prepare(
                 "SELECT original_path FROM media_items \
