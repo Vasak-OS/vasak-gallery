@@ -98,16 +98,17 @@ impl FileIdentity {
         };
         Some(Self { mtime, size })
     }
-
-    /// Reconstruye una identidad desde el par `(mtime, size)` —el orden de los campos—.
-    /// La fila del índice guarda esos dos valores (`mtime` y `file_size`): es la identidad
-    /// que la fila registró del archivo que indexó, con la que los lectores y escritores
-    /// deciden la pertenencia del sidecar en el modelo convergente (#112).
-    pub fn from_pair((mtime, size): (i64, i64)) -> Self {
-        Self { mtime, size }
-    }
 }
 
+/// **No se soporta editar el archivo original POR FUERA de la galería.** La pertenencia del
+/// sidecar se decide comparando su `vsk:FileId` con la identidad `(mtime, tamaño)` del archivo
+/// que está AHORA en la ruta (#112). Una edición externa del original cambia esa identidad, así
+/// que el `.xmp` propio (estampado con la identidad vieja) pasa a tratarse como ajeno: sus
+/// ediciones de la galería no se aplican, y un guardado posterior puede sobreescribirlo. Es por
+/// diseño —la superficie chica que arregla #112 sin heredar sidecars de rutas reusadas—, no un
+/// bug. La edición no destructiva de la galería (#111) NO toca el archivo original, así que no
+/// cambia su identidad y su sidecar siempre se reconoce como propio.
+///
 /// ¿El sidecar con identidad `recorded` pertenece al archivo cuya identidad actual
 /// es `current`? Un sidecar sin identidad (`recorded` None) se trata como que sí,
 /// por compatibilidad hacia atrás: los sidecars viejos no la tienen y no se
@@ -164,21 +165,6 @@ pub fn read_sidecar_owned(
 /// tiene.
 pub fn read_sidecar_owned_now(image_path: &Path) -> io::Result<SidecarRead> {
     read_sidecar_owned(image_path, FileIdentity::of(image_path))
-}
-
-/// La identidad contra la que lectores y escritores comparan el `vsk:FileId` de un sidecar
-/// para decidir la pertenencia (#112, modelo convergente): la que la FILA registró del
-/// archivo (`recorded`, su `(mtime, file_size)`) si la hay, y si no —no hay fila, o es una
-/// fila vieja sin `mtime`— la del archivo que está ahora en la ruta. Una política ÚNICA,
-/// usada igual en los dos lados: entre una edición in situ y el re-escaneo, el archivo tiene
-/// una identidad nueva pero la fila todavía registra la vieja —la misma con la que quedó
-/// estampado el sidecar propio—, así que se reconoce como propio y no se pierde nada; una
-/// ruta reusada por otra foto tiene una fila nueva registrada con la identidad del archivo
-/// nuevo, que no coincide con el `vsk:FileId` del `.xmp` viejo, que queda ajeno.
-pub fn comparison_identity(recorded: Option<(i64, i64)>, path: &Path) -> Option<FileIdentity> {
-    recorded
-        .map(FileIdentity::from_pair)
-        .or_else(|| FileIdentity::of(path))
 }
 
 /// Las propiedades XMP que el parser y el editor reconocen, identificadas por
@@ -1013,26 +999,6 @@ pub fn update_xmp(existing: &str, edit: &SidecarEdit) -> String {
 pub fn update_xmp_stamped(existing: &str, edit: &SidecarEdit, identity: FileIdentity) -> String {
     rewrite_preserving(existing, Some(edit), Some(identity))
         .unwrap_or_else(|| regenerate(existing, Some(edit), Some(identity)))
-}
-
-/// Re-sella SÓLO la identidad del archivo (`vsk:FileId`) del sidecar, preservando
-/// todo lo demás (puntaje, etiquetas, nota, ediciones y cualquier propiedad ajena).
-/// Es el núcleo del modelo convergente de #112: cuando el escaneo detecta que una
-/// foto YA rastreada cambió in situ —su archivo tiene una identidad nueva pero su
-/// sidecar sigue estampado con la vieja—, re-sella el `vsk:FileId` a la identidad
-/// actual, bajo el candado por ruta. Así el sidecar vuelve a coincidir con el archivo
-/// y todos los lectores (visor, exportación, próximo guardado, escaneo) lo reconocen
-/// como propio con la política de pertenencia de la fila, sin que haga falta persistir
-/// ninguna divergencia. Idempotente: el que llama sólo re-sella cuando la identidad difiere,
-/// así que no reescribe el sidecar en cada escaneo.
-///
-/// Devuelve `None` cuando el documento no se puede preservar (`rewrite_preserving` falla sobre
-/// un XML legible-pero-dañado): en ese caso NO se regenera —eso descartaría propiedades
-/// desconocidas (p. ej. regiones de caras) que una herramienta de reparación podría recuperar,
-/// y sin que el usuario haya editado nada—. El que llama deja el sidecar original intacto y
-/// trata el re-sellado como pendiente (no avanza la firma de la fila), para reintentarlo.
-pub fn restamp_identity(existing: &str, identity: FileIdentity) -> Option<String> {
-    rewrite_preserving(existing, None, Some(identity))
 }
 
 /// Regenera el sidecar desde cero, aplicando la edición sobre lo que `parse_xmp`

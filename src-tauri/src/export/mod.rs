@@ -149,25 +149,17 @@ fn resolve_entry(db: &Database, path: &str, thumbnails_dir: &Path) -> Result<Res
     // Las ediciones no destructivas viven en el sidecar; se leen acá para aplicarlas a la
     // salida. Un sidecar AUSENTE es «sin ediciones»; un error de LECTURA se propaga, y la
     // foto se saltea con su motivo (en vez de exportarse sin las ediciones que sí tenía y
-    // darse por exportada bien). La pertenencia usa la MISMA política que el guardado y el
-    // visor (#112, modelo convergente): se compara el `vsk:FileId` del sidecar contra la
-    // identidad que la fila registró (`xmp::comparison_identity`), y si no hay fila, contra
-    // el archivo. Comparar contra la fila —y no sólo contra el archivo vivo— cierra la
-    // ventana entre una edición in situ y el re-escaneo: en ella se exportaría el original
-    // SIN las ediciones si se comparara contra el archivo. El de OTRA foto que reusó la ruta
-    // no coincide con la fila nueva y se ignora. La fila y el sidecar se leen bajo el MISMO
-    // candado por ruta que usan la escritura y el re-sellado, para ver un estado coherente.
+    // darse por exportada bien). La pertenencia usa la MISMA regla simple que el guardado y el
+    // visor (#112): se compara el `vsk:FileId` del sidecar contra la identidad del archivo que
+    // está ahora en la ruta. El de OTRA foto que reusó la ruta no coincide y se ignora. (Editar
+    // el original por fuera de la galería también lo deja ajeno: no está soportado, ver la nota
+    // en `xmp`.) Se lee bajo el MISMO candado por ruta que usa la escritura, para ver un estado
+    // coherente.
     let edits = crate::indexer::path_locks::with_path_lock(
         Path::new(path),
         || -> Result<EditSettings, String> {
-            let recorded = db
-                .recorded_file_identity(path)
-                .map_err(|e| format!("No se pudo leer el índice de '{path}': {e}"))?;
-            match xmp::read_sidecar_owned(
-                Path::new(path),
-                xmp::comparison_identity(recorded, Path::new(path)),
-            )
-            .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
+            match xmp::read_sidecar_owned_now(Path::new(path))
+                .map_err(|e| format!("No se pudo leer el sidecar de '{path}': {e}"))?
             {
                 xmp::SidecarRead::Owned(meta) => Ok(meta.develop.unwrap_or_default()),
                 xmp::SidecarRead::Absent | xmp::SidecarRead::Foreign(_) => {
@@ -767,108 +759,6 @@ mod tests {
         let fotos = Temp::new("resolve-sin-edits");
         let cache = Temp::new("resolve-sin-edits-cache");
         let (db, ruta, foto) = foto_indexada(&fotos, None);
-
-        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
-
-        assert_eq!(r.edits, EditSettings::default());
-    }
-
-    #[test]
-    fn resolve_entry_aplica_el_recorte_de_una_foto_editada_in_situ_tras_el_resellado_del_escaneo() {
-        use crate::indexer::edits::CropRect;
-        let fotos = Temp::new("resolve-insitu");
-        let miniaturas = Temp::new("resolve-insitu-minis");
-        let cache = Temp::new("resolve-insitu-cache");
-        let (db, ruta, foto) = foto_indexada(&fotos, None);
-        let recorte = EditSettings {
-            crop: Some(CropRect {
-                left: 0.0,
-                top: 0.0,
-                right: 0.5,
-                bottom: 0.5,
-            }),
-            ..EditSettings::default()
-        }
-        .normalize();
-        // La galería guardó el recorte: sidecar estampado con la identidad de entonces.
-        let guardada = xmp::FileIdentity::of(&foto).unwrap();
-        xmp::write_sidecar(
-            &foto,
-            &xmp::XmpMetadata {
-                develop: Some(recorte.clone()),
-                identity: Some(guardada),
-                ..xmp::XmpMetadata::default()
-            },
-        )
-        .unwrap();
-
-        db.set_signature(&ruta, guardada.mtime, guardada.size)
-            .unwrap();
-        // Otra aplicación edita la foto in situ, sin pasar por la galería.
-        guardar_solida(fotos.path(), "roja.png", 41, 31, [0, 0, 255]);
-        assert_ne!(xmp::FileIdentity::of(&foto), Some(guardada));
-        // El escaneo reprocesa la foto rastreada y re-sella su sidecar (#112).
-        crate::indexer::scanner::scan_paths(
-            &db,
-            &[fotos.path().to_path_buf()],
-            Some(miniaturas.path()),
-            |_| {},
-        )
-        .unwrap();
-
-        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
-
-        // No se exporta el original sin recortar: el recorte guardado se aplica.
-        assert_eq!(r.edits, recorte);
-        assert!(r.has_edits());
-    }
-
-    #[test]
-    fn resolve_entry_aplica_las_ediciones_en_la_ventana_de_edicion_in_situ_antes_del_escaneo() {
-        let fotos = Temp::new("resolve-ventana");
-        let cache = Temp::new("resolve-ventana-cache");
-        let (db, ruta, foto) = foto_indexada(&fotos, None);
-        let guardada = xmp::FileIdentity::of(&foto).unwrap();
-        xmp::write_sidecar(
-            &foto,
-            &xmp::XmpMetadata {
-                develop: Some(girada_90()),
-                identity: Some(guardada),
-                ..xmp::XmpMetadata::default()
-            },
-        )
-        .unwrap();
-        db.set_signature(&ruta, guardada.mtime, guardada.size)
-            .unwrap();
-        // Otra aplicación edita la foto in situ y NO hay escaneo: la fila conserva la
-        // identidad vieja, igual que el sidecar.
-        guardar_solida(fotos.path(), "roja.png", 41, 31, [0, 0, 255]);
-        assert_ne!(xmp::FileIdentity::of(&foto), Some(guardada));
-
-        let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
-
-        assert_eq!(
-            r.edits,
-            girada_90(),
-            "no exporta el original sin las ediciones guardadas"
-        );
-    }
-
-    #[test]
-    fn resolve_entry_ignora_el_sidecar_de_otra_foto_sin_pertenencia_en_la_fila() {
-        let fotos = Temp::new("resolve-ajeno");
-        let cache = Temp::new("resolve-ajeno-cache");
-        let (db, ruta, foto) = foto_indexada(&fotos, None);
-        // Un `.xmp` huérfano de una foto borrada: su identidad no es la del archivo.
-        xmp::write_sidecar(
-            &foto,
-            &xmp::XmpMetadata {
-                develop: Some(girada_90()),
-                identity: Some(xmp::FileIdentity { mtime: 1, size: 1 }),
-                ..xmp::XmpMetadata::default()
-            },
-        )
-        .unwrap();
 
         let r = resolver_sin_entorno(&db, &ruta, &foto, cache.path());
 

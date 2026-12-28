@@ -195,12 +195,10 @@ fn apply_sidecar_to_cache(
     }
     use crate::indexer::xmp::SidecarRead;
     // Sólo se aplica un sidecar que PERTENECE a la foto que está ahora en esta ruta:
-    // su `vsk:FileId` coincide con la identidad actual del archivo (modelo convergente,
-    // #112). Para una foto YA rastreada que cambió in situ, el escaneo re-selló su
-    // sidecar a la identidad nueva (`process_candidate`), así que vuelve a coincidir y
-    // sus datos se conservan; un `.xmp` de otra foto que ocupó la ruta no coincide, se
-    // ignora sin borrarlo, y la cache conserva lo suyo. Un error de lectura (`Err`) o un
-    // sidecar ajeno/ausente se tratan como «sin metadata»: no se pisa la cache.
+    // su `vsk:FileId` coincide con la identidad actual del archivo (regla simple, #112).
+    // Un `.xmp` de otra foto que ocupó la ruta no coincide, se ignora sin borrarlo, y la
+    // cache conserva lo suyo. Un error de lectura (`Err`) o un sidecar ajeno/ausente se
+    // tratan como «sin metadata»: no se pisa la cache.
     let Ok(SidecarRead::Owned(meta)) = crate::indexer::xmp::read_sidecar_owned_now(path) else {
         return Ok(());
     };
@@ -214,94 +212,6 @@ fn apply_sidecar_to_cache(
         db.set_description(key, meta.description.as_deref())?;
     }
     Ok(())
-}
-
-/// Re-sella el sidecar de una foto YA rastreada a la identidad actual del archivo, si
-/// hace falta (modelo convergente, #112). Cuando una foto que la galería ya seguía
-/// cambia in situ, su archivo pasa a una identidad nueva pero su `.xmp` sigue estampado
-/// con la vieja; re-sellarlo lo vuelve a hacer coincidir con el archivo, para que los
-/// lectores (visor, exportación, próximo guardado, escaneo) lo reconozcan como propio
-/// con la regla simple `id == id`. Sólo reescribe cuando hay sidecar y su `vsk:FileId`
-/// difiere: idempotente, sin thrashing, no reescribe en cada escaneo. Se llama con el
-/// candado por ruta YA tomado (desde `process_candidate`), que serializa el re-sellado
-/// contra un guardado de edición (#74) o un escaneo concurrente (#78) sobre la misma
-/// foto. Ante un fallo —el `.xmp` ilegible, el documento no preservable, o la escritura
-/// fallando— el sidecar queda como estaba y se reporta pendiente: el que llama no avanza la
-/// firma de la fila y el próximo escaneo reintenta; nunca se destruye nada.
-///
-/// `row_identity` es la identidad que la fila tiene REGISTRADA del archivo que indexó.
-/// Sólo se re-sella el sidecar que es de ESTA foto: su `vsk:FileId` coincide con lo que
-/// la fila registró (una edición in situ deja el sidecar con la identidad vieja, que es
-/// justo la que la fila todavía tiene). Un `.xmp` ajeno —de otra foto que reusó la ruta
-/// tras la papelera: la fila nueva quedó registrada con la identidad del archivo nuevo,
-/// que no coincide con el `vsk:FileId` del `.xmp` viejo— NO se toca, para no adoptarlo
-/// (sería reabrir #112). Un sidecar legacy sin identidad tampoco se re-sella acá: se deja
-/// como propio por compatibilidad y lo adopta el próximo guardado.
-///
-/// Devuelve un [`RestampOutcome`]:
-/// - `Unchanged`: no había que re-sellar (la fila no registra identidad, no hay sidecar, ya
-///   estaba al día, o el `.xmp` es ajeno/legacy). No hay nada que deshacer.
-/// - `Restamped { original }`: se re-selló y se escribió bien; `original` es el contenido
-///   previo del `.xmp`, para restaurarlo si el commit de la fila falla después.
-/// - `Failed`: el re-sellado de una foto rastreada era necesario pero FALLÓ —el `.xmp` no se
-///   pudo leer, no se pudo preservar el documento, o falló la escritura—. El original quedó
-///   intacto. Ante `Failed` el que llama NO debe avanzar la firma de la fila, para que el
-///   próximo escaneo lo reintente y no se pierda la pertenencia del sidecar (si la firma
-///   avanzara, el sidecar viejo dejaría de coincidir con la fila nueva y sus ediciones se
-///   tratarían como ajenas).
-fn restamp_tracked_sidecar(
-    path: &Path,
-    row_identity: Option<crate::indexer::xmp::FileIdentity>,
-    file_id: crate::indexer::xmp::FileIdentity,
-) -> RestampOutcome {
-    use crate::indexer::xmp;
-    // Sin identidad registrada en la fila (fila vieja con `mtime` NULL) no se puede saber
-    // si el sidecar es de esta foto: no se re-sella (se cae al comportamiento previo a #112).
-    let Some(row_id) = row_identity else {
-        return RestampOutcome::Unchanged;
-    };
-    // Hay que distinguir "no hay sidecar" de "el sidecar no se pudo leer":
-    //   - `Ok(None)`: no existe el `.xmp`, no hay nada que re-sellar.
-    //   - `Err(_)`: el `.xmp` existe pero fue ilegible un momento. Puede ser el de ESTA foto;
-    //     si avanzáramos la firma, el próximo escaneo tomaría el atajo de archivo-sin-cambios
-    //     y no re-sellaría nunca, y el sidecar propio quedaría ajeno para siempre. Se reporta
-    //     pendiente (`Failed`) para que la firma NO avance y el próximo escaneo reintente.
-    let raw = match xmp::read_sidecar_raw(path) {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return RestampOutcome::Unchanged,
-        Err(_) => return RestampOutcome::Failed,
-    };
-    let sidecar_id = xmp::parse_xmp(&raw).identity;
-    // Ya al día (idempotente), o no es de esta foto (ajeno de una ruta reusada, o legacy sin
-    // identidad): no se toca.
-    if sidecar_id == Some(file_id) || sidecar_id != Some(row_id) {
-        return RestampOutcome::Unchanged;
-    }
-    // Es el sidecar de esta foto y hay que re-sellarlo. Si no se puede preservar el documento
-    // (`restamp_identity` devuelve `None`) o falla la escritura, se deja el original intacto y
-    // se reporta pendiente (`Failed`).
-    match xmp::restamp_identity(&raw, file_id) {
-        Some(restamped) => match xmp::write_sidecar_atomic(path, &restamped) {
-            Ok(()) => RestampOutcome::Restamped { original: raw },
-            Err(_) => RestampOutcome::Failed,
-        },
-        None => RestampOutcome::Failed,
-    }
-}
-
-/// Resultado de [`restamp_tracked_sidecar`]. Lo necesita `process_candidate` para saber, si
-/// el commit de la fila falla después, que tiene que devolver el sidecar a su contenido
-/// previo (variante `Restamped`), y para abandonar el procesamiento sin avanzar la firma
-/// (variante `Failed`).
-enum RestampOutcome {
-    /// No había nada que re-sellar; no hay nada que deshacer.
-    Unchanged,
-    /// Se re-selló el sidecar a la identidad actual. `original` guarda el contenido previo,
-    /// para restaurarlo si el commit de la fila falla.
-    Restamped { original: String },
-    /// El re-sellado era necesario pero falló; el original quedó intacto y la firma no debe
-    /// avanzar.
-    Failed,
 }
 
 /// Decide qué hacer con un archivo ya descubierto frente al índice, comparando
@@ -498,46 +408,15 @@ fn process_candidate(
             return false;
         }
 
-        // Modelo convergente (#112): si esta foto YA estaba rastreada (hay fila) y
-        // cambió in situ, su sidecar quedó estampado con la identidad vieja. Se re-sella
-        // su `vsk:FileId` a la identidad actual —bajo el candado que ya tenemos y recién
-        // tras confirmar, en la re-verificación de arriba, que el archivo no se movió—
-        // para que vuelva a coincidir con el archivo y se reconozca como propio con la
-        // regla simple `id == id`. Sólo se re-sella el sidecar de ESTA foto: su identidad
-        // coincide con la que la fila registró (`row_identity`). Un alta (sin fila), o una
-        // ruta reusada tras la papelera cuya fila nueva quedó registrada con la identidad
-        // del archivo nuevo, deja ajeno el `.xmp` de la otra foto y NO lo re-sella: no se
-        // hereda (el bug central de #112).
-        let restamp = if media_type == "image" {
-            if let Some(id) = file_id {
-                let row_identity = existing_row.as_ref().and_then(|(item, stored_mtime)| {
-                    stored_mtime.map(|m| crate::indexer::xmp::FileIdentity {
-                        mtime: m,
-                        size: item.file_size,
-                    })
-                });
-                restamp_tracked_sidecar(path, row_identity, id)
-            } else {
-                RestampOutcome::Unchanged
-            }
-        } else {
-            RestampOutcome::Unchanged
-        };
-        // Si el re-sellado de una foto rastreada era necesario pero falló, no se avanza la
-        // firma: se abandona el procesamiento (como el abandono por firma de arriba), la firma
-        // guardada no avanza y el próximo escaneo reintenta. Así el sidecar viejo sigue
-        // coincidiendo con la fila y no se pierde su pertenencia.
-        if matches!(restamp, RestampOutcome::Failed) {
-            return false;
-        }
-
         // El sidecar XMP es la fuente de verdad del puntaje, los tags y la descripción.
         // `Owned` —aunque venga vacío, con el puntaje, los tags o la nota borrados— se
         // aplica autoritativo (puede limpiar); un sidecar ausente, ilegible o ajeno
         // (otra foto ocupó la ruta: identidad distinta) conserva lo que haya en la cache,
         // así una foto nueva en la ruta de una borrada no hereda el `.xmp` viejo. La
-        // pertenencia es la regla simple `sidecar.id == archivo.id`: para una foto
-        // rastreada el re-sellado de arriba ya la hizo coincidir.
+        // pertenencia es la regla simple `sidecar.id == archivo.id` (#112): se compara el
+        // `vsk:FileId` del sidecar contra la identidad del archivo que está ahora en la ruta.
+        // (Editar el original por fuera de la galería también cambia su identidad y deja el
+        // `.xmp` propio como ajeno: no está soportado, ver la nota en `xmp`.)
         let sidecar = if media_type == "image" {
             match crate::indexer::xmp::read_sidecar_owned(path, file_id) {
                 Ok(crate::indexer::xmp::SidecarRead::Owned(meta)) => Some(meta),
@@ -584,22 +463,6 @@ fn process_candidate(
         };
         if let Err(e) = db.index_entry_atomic(&entry) {
             info!("Error indexing media entry: {}", e);
-            // El commit de la fila falló. Si recién re-sellamos el sidecar a la identidad
-            // nueva, hay que devolverlo a su contenido previo: si quedara estampado con la
-            // identidad nueva mientras la fila sigue en la vieja, un guardado en esa ventana lo
-            // trataría como ajeno y descartaría su árbol de ediciones. Como el candado por ruta
-            // sigue tomado, ningún guardado ni escaneo puede colarse hasta que restauremos. Es
-            // mejor esfuerzo: si la restauración también falla, la firma de la fila tampoco
-            // avanzó, así que el próximo escaneo reencuentra la firma distinta y reintenta
-            // (el re-sellado es idempotente si el sidecar ya quedó en la identidad nueva).
-            if let RestampOutcome::Restamped { original } = &restamp {
-                if let Err(re) = crate::indexer::xmp::write_sidecar_atomic(path, original) {
-                    info!(
-                        "No se pudo restaurar el sidecar tras fallar el commit de la fila: {}",
-                        re
-                    );
-                }
-            }
             return false;
         }
         true
@@ -2050,39 +1913,6 @@ mod tests {
     }
 
     #[test]
-    fn tras_una_edicion_in_situ_la_fila_conserva_puntaje_y_tags_aunque_el_sidecar_quede_ajeno() {
-        let tmp = Temp::new("ident-in-situ");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        let ruta = foto.to_str().unwrap();
-        db.set_rating(ruta, Some(3)).unwrap();
-        db.set_tags(ruta, &["Mar".to_string()]).unwrap();
-        // El sidecar se escribió con la identidad de antes de la edición...
-        escribir_sidecar_con_identidad(
-            &foto,
-            Some(3),
-            &["Mar"],
-            None,
-            crate::indexer::xmp::FileIdentity::of(&foto),
-        );
-        // ... y otra app edita el archivo in situ: cambia tamaño y mtime.
-        std::fs::write(&foto, {
-            let mut b = std::fs::read(&foto).unwrap();
-            b.extend_from_slice(&[0u8; 16]);
-            b
-        })
-        .unwrap();
-        invalidar_firma_guardada(&db, &foto);
-
-        let _ = process_candidate(&db, &foto, "image", Some(&thumbs));
-
-        let f = fila(&db, &foto);
-        assert_eq!(f.rating, Some(3), "se perdió el puntaje de la base");
-        assert_eq!(f.tags, vec!["Mar".to_string()], "se perdieron los tags");
-    }
-    #[test]
     fn un_reemplazo_del_archivo_antes_de_tomar_el_candado_no_indexa_con_la_identidad_vieja() {
         let tmp = Temp::new("reemplazo-durante");
         let thumbs = tmp.0.join("thumbs");
@@ -2151,205 +1981,5 @@ mod tests {
             antes,
             "un alta nunca re-sella ni destruye el `.xmp` de otra foto"
         );
-    }
-
-    #[test]
-    fn process_candidate_resella_el_sidecar_de_una_foto_rastreada_editada_in_situ_y_aplica_su_metadata(
-    ) {
-        let tmp = Temp::new("resellado");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        // Sidecar de la galería, estampado con la identidad de ANTES de la edición, con
-        // metadata que la fila todavía no tiene.
-        escribir_sidecar_con_identidad(
-            &foto,
-            Some(5),
-            &["Nueva"],
-            None,
-            crate::indexer::xmp::FileIdentity::of(&foto),
-        );
-        // Otra app edita el archivo in situ: cambia tamaño y mtime.
-        std::fs::write(&foto, {
-            let mut b = std::fs::read(&foto).unwrap();
-            b.extend_from_slice(&[0u8; 16]);
-            b
-        })
-        .unwrap();
-
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-
-        let id_actual = crate::indexer::xmp::FileIdentity::of(&foto);
-        let sellado = crate::indexer::xmp::parse_xmp(
-            &crate::indexer::xmp::read_sidecar_raw(&foto)
-                .unwrap()
-                .unwrap(),
-        )
-        .identity;
-        assert_eq!(sellado, id_actual, "el sidecar quedó re-sellado al archivo");
-        let f = fila(&db, &foto);
-        assert_eq!(
-            f.rating,
-            Some(5),
-            "la metadata se aplica en la misma pasada"
-        );
-        assert_eq!(f.tags, vec!["Nueva".to_string()]);
-    }
-
-    // ── Re-sellado: fallos que no deben perder la pertenencia del sidecar (#112) ──
-
-    /// Hace que el `.xmp` de la foto sea ilegible sin `chmod`: un directorio en su ruta
-    /// (`read_to_string` da un error que no es `NotFound`).
-    fn volver_ilegible_el_sidecar(foto: &Path) {
-        std::fs::create_dir(crate::indexer::xmp::sidecar_path(foto)).unwrap();
-    }
-
-    /// Edita el archivo in situ: cambia tamaño y mtime, o sea su identidad.
-    fn editar_in_situ(foto: &Path) {
-        let mut b = std::fs::read(foto).unwrap();
-        b.extend_from_slice(&[0u8; 16]);
-        std::fs::write(foto, b).unwrap();
-    }
-
-    #[test]
-    fn un_sidecar_ilegible_no_se_toma_por_no_hay_sidecar_al_resellar() {
-        let tmp = Temp::new("resello-ilegible-unit");
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        volver_ilegible_el_sidecar(&foto);
-        let fila_id = crate::indexer::xmp::FileIdentity { mtime: 1, size: 1 };
-        let actual = crate::indexer::xmp::FileIdentity { mtime: 2, size: 2 };
-
-        let resultado = restamp_tracked_sidecar(&foto, Some(fila_id), actual);
-
-        assert!(
-            matches!(resultado, RestampOutcome::Failed),
-            "un `.xmp` ilegible es un re-sellado pendiente, no un «no hay nada que hacer»"
-        );
-    }
-
-    #[test]
-    fn la_ausencia_de_sidecar_no_es_un_fallo_de_resellado() {
-        let tmp = Temp::new("resello-sin-sidecar-unit");
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        let fila_id = crate::indexer::xmp::FileIdentity { mtime: 1, size: 1 };
-        let actual = crate::indexer::xmp::FileIdentity { mtime: 2, size: 2 };
-
-        assert!(matches!(
-            restamp_tracked_sidecar(&foto, Some(fila_id), actual),
-            RestampOutcome::Unchanged
-        ));
-    }
-
-    #[test]
-    fn una_foto_rastreada_editada_in_situ_con_el_sidecar_ilegible_no_avanza_la_firma() {
-        let tmp = Temp::new("resello-ilegible-extremo");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        let (item_a, mtime_a) = db
-            .entry_with_mtime(foto.to_str().unwrap())
-            .unwrap()
-            .unwrap();
-        escribir_sidecar_con_identidad(
-            &foto,
-            Some(5),
-            &["Mia"],
-            None,
-            crate::indexer::xmp::FileIdentity::of(&foto),
-        );
-        // Otra app edita el archivo in situ y el `.xmp` queda ilegible un momento.
-        editar_in_situ(&foto);
-        let sidecar = crate::indexer::xmp::sidecar_path(&foto);
-        let propio = std::fs::read_to_string(&sidecar).unwrap();
-        std::fs::remove_file(&sidecar).unwrap();
-        volver_ilegible_el_sidecar(&foto);
-
-        assert!(
-            !process_candidate(&db, &foto, "image", Some(&thumbs)),
-            "un re-sellado pendiente abandona el procesamiento"
-        );
-
-        let (item, mtime) = db
-            .entry_with_mtime(foto.to_str().unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(mtime, mtime_a, "la firma guardada no avanza");
-        assert_eq!(item.file_size, item_a.file_size, "ni el tamaño guardado");
-
-        // Converge: vuelve a ser legible y el siguiente escaneo lo re-sella.
-        std::fs::remove_dir(&sidecar).unwrap();
-        std::fs::write(&sidecar, propio).unwrap();
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        let sellado = crate::indexer::xmp::parse_xmp(
-            &crate::indexer::xmp::read_sidecar_raw(&foto)
-                .unwrap()
-                .unwrap(),
-        )
-        .identity;
-        assert_eq!(sellado, crate::indexer::xmp::FileIdentity::of(&foto));
-        assert_eq!(fila(&db, &foto).rating, Some(5));
-    }
-
-    #[test]
-    fn si_falla_el_commit_de_la_fila_el_sidecar_vuelve_a_su_contenido_previo() {
-        use crate::indexer::edits::EditSettings;
-        let tmp = Temp::new("resello-rollback");
-        let thumbs = tmp.0.join("thumbs");
-        let db = Database::in_memory().unwrap();
-        let foto = guardar(&tmp.0, "a.png", false, 0.0);
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        let identidad_a = crate::indexer::xmp::FileIdentity::of(&foto);
-        let edicion = EditSettings {
-            rotation: 90,
-            brightness: 1.25,
-            ..EditSettings::default()
-        };
-        let meta = crate::indexer::xmp::XmpMetadata {
-            rating: Some(4),
-            develop: Some(edicion),
-            identity: identidad_a,
-            ..crate::indexer::xmp::XmpMetadata::default()
-        };
-        crate::indexer::xmp::write_sidecar(&foto, &meta).unwrap();
-        let previo = crate::indexer::xmp::read_sidecar_raw(&foto)
-            .unwrap()
-            .unwrap();
-        // Edición in situ: la identidad del archivo pasa a B. Y el commit de la fila falla.
-        editar_in_situ(&foto);
-        assert_ne!(crate::indexer::xmp::FileIdentity::of(&foto), identidad_a);
-        db.exec_for_test("PRAGMA query_only = ON;").unwrap();
-
-        assert!(!process_candidate(&db, &foto, "image", Some(&thumbs)));
-
-        let en_disco = crate::indexer::xmp::read_sidecar_raw(&foto)
-            .unwrap()
-            .unwrap();
-        let parseado = crate::indexer::xmp::parse_xmp(&en_disco);
-        assert_eq!(
-            parseado.identity, identidad_a,
-            "el sidecar no se queda estampado con la identidad nueva mientras la fila sigue en la vieja"
-        );
-        assert_eq!(
-            parseado.develop,
-            Some(edicion),
-            "conserva su árbol de edición"
-        );
-        assert_eq!(en_disco, previo, "contenido idéntico al previo");
-
-        // Converge: con la base escribible, el siguiente escaneo re-sella y commitea.
-        db.exec_for_test("PRAGMA query_only = OFF;").unwrap();
-        assert!(process_candidate(&db, &foto, "image", Some(&thumbs)));
-        let sellado = crate::indexer::xmp::parse_xmp(
-            &crate::indexer::xmp::read_sidecar_raw(&foto)
-                .unwrap()
-                .unwrap(),
-        );
-        assert_eq!(
-            sellado.identity,
-            crate::indexer::xmp::FileIdentity::of(&foto)
-        );
-        assert_eq!(sellado.develop, Some(edicion));
     }
 }
