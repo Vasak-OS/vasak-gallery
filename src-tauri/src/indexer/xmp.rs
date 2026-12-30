@@ -276,6 +276,13 @@ fn read_develop_attrs(resolver: &NamespaceResolver, start: &BytesStart) -> Optio
             "brightness" => settings.brightness = value.parse().unwrap_or(settings.brightness),
             "contrast" => settings.contrast = value.parse().unwrap_or(settings.contrast),
             "saturation" => settings.saturation = value.parse().unwrap_or(settings.saturation),
+            "autoExposure" => {
+                settings.auto_exposure = value.parse().unwrap_or(settings.auto_exposure)
+            }
+            "autoColor" => settings.auto_color = value.parse().unwrap_or(settings.auto_color),
+            "whiteBalance" => {
+                settings.white_balance = value.parse().unwrap_or(settings.white_balance)
+            }
             "cropLeft" => set_crop_edge(&mut crop.left, &mut saw_crop, value),
             "cropTop" => set_crop_edge(&mut crop.top, &mut saw_crop, value),
             "cropRight" => set_crop_edge(&mut crop.right, &mut saw_crop, value),
@@ -319,6 +326,15 @@ fn develop_block(ns_attrs: &str, dev: &EditSettings) -> String {
     }
     if dev.saturation != 1.0 {
         attrs.push_str(&format!(" vsk:saturation=\"{}\"", dev.saturation));
+    }
+    if dev.auto_exposure {
+        attrs.push_str(" vsk:autoExposure=\"true\"");
+    }
+    if dev.auto_color {
+        attrs.push_str(" vsk:autoColor=\"true\"");
+    }
+    if dev.white_balance {
+        attrs.push_str(" vsk:whiteBalance=\"true\"");
     }
     if let Some(c) = dev.crop {
         attrs.push_str(&format!(
@@ -2953,6 +2969,7 @@ mod tests {
             brightness: 1.25,
             contrast: 0.75,
             saturation: 1.5,
+            ..EditSettings::default()
         }
     }
 
@@ -2998,6 +3015,53 @@ mod tests {
             );
         }
         assert_eq!(parse_xmp(&xml).develop, Some(dev));
+    }
+
+    #[test]
+    fn los_ajustes_automaticos_hacen_ida_y_vuelta_por_build_y_parse() {
+        let dev = EditSettings {
+            auto_exposure: true,
+            auto_color: true,
+            white_balance: true,
+            ..EditSettings::default()
+        };
+        let xml = build_xmp(&con_edicion(Some(dev)));
+        assert!(xml.contains(r#"vsk:autoExposure="true""#), "{xml}");
+        assert!(xml.contains(r#"vsk:autoColor="true""#), "{xml}");
+        assert!(xml.contains(r#"vsk:whiteBalance="true""#), "{xml}");
+        assert_eq!(parse_xmp(&xml).develop, Some(dev));
+    }
+
+    #[test]
+    fn un_develop_con_solo_auto_color_se_lee_como_tal() {
+        let xml = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:vsk="{NS_VSK}"><vsk:Develop vsk:autoColor="true"/></rdf:Description></rdf:RDF></x:xmpmeta>"#
+        );
+        let dev = parse_xmp(&xml).develop.expect("hay edición");
+        assert!(dev.auto_color);
+        assert!(!dev.auto_exposure && !dev.white_balance);
+    }
+
+    #[test]
+    fn los_ajustes_automaticos_apagados_no_se_escriben() {
+        let dev = EditSettings {
+            rotation: 90,
+            ..EditSettings::default()
+        };
+        let xml = build_xmp(&con_edicion(Some(dev)));
+        for ausente in ["autoExposure", "autoColor", "whiteBalance"] {
+            assert!(!xml.contains(ausente), "{ausente}:\n{xml}");
+        }
+    }
+
+    #[test]
+    fn un_valor_ilegible_de_un_ajuste_automatico_lo_deja_apagado() {
+        let xml = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:vsk="{NS_VSK}"><vsk:Develop vsk:rotation="90" vsk:autoExposure="quizas" vsk:whiteBalance="true"/></rdf:Description></rdf:RDF></x:xmpmeta>"#
+        );
+        let dev = parse_xmp(&xml).develop.expect("hay edición");
+        assert!(!dev.auto_exposure);
+        assert!(dev.white_balance);
     }
 
     #[test]

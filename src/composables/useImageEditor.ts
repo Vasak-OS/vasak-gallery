@@ -25,6 +25,9 @@ export const DEFAULT_EDITS: EditSettings = {
 	brightness: 1,
 	contrast: 1,
 	saturation: 1,
+	autoExposure: false,
+	autoColor: false,
+	whiteBalance: false,
 };
 
 /** El recorte más chico permitido, en fracción del lado (evita un recorte de cero). */
@@ -115,6 +118,9 @@ export function normalizeEdits(edits: EditSettings): EditSettings {
 		brightness: clampFactor(edits.brightness),
 		contrast: clampFactor(edits.contrast),
 		saturation: clampFactor(edits.saturation),
+		autoExposure: !!edits.autoExposure,
+		autoColor: !!edits.autoColor,
+		whiteBalance: !!edits.whiteBalance,
 	};
 }
 
@@ -127,7 +133,10 @@ export function isIdentity(edits: EditSettings): boolean {
 		n.crop === null &&
 		Math.abs(n.brightness - 1) <= EPS &&
 		Math.abs(n.contrast - 1) <= EPS &&
-		Math.abs(n.saturation - 1) <= EPS
+		Math.abs(n.saturation - 1) <= EPS &&
+		!n.autoExposure &&
+		!n.autoColor &&
+		!n.whiteBalance
 	);
 }
 
@@ -474,6 +483,18 @@ export function useImageEditor() {
 	function setSaturationSlider(slider: number) {
 		patch({ saturation: sliderToFactor(slider) });
 	}
+	/** Alterna la auto-exposición (interruptor). */
+	function toggleAutoExposure() {
+		patch({ autoExposure: !current.value.autoExposure });
+	}
+	/** Alterna el auto-color / niveles automáticos (interruptor). */
+	function toggleAutoColor() {
+		patch({ autoColor: !current.value.autoColor });
+	}
+	/** Alterna el balance de blancos automático (interruptor). */
+	function toggleWhiteBalance() {
+		patch({ whiteBalance: !current.value.whiteBalance });
+	}
 	function setCrop(crop: CropRect | null) {
 		patch({ crop: normalizeCrop(crop) });
 	}
@@ -512,6 +533,9 @@ export function useImageEditor() {
 		setBrightnessSlider,
 		setContrastSlider,
 		setSaturationSlider,
+		toggleAutoExposure,
+		toggleAutoColor,
+		toggleWhiteBalance,
 		setCrop,
 		clearCrop,
 		reset,

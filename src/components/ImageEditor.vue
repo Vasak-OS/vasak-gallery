@@ -8,7 +8,11 @@
  *
  * La vista previa se hace por CSS (rotación, enderezado y filtros de color) con la
  * misma semántica que el render del backend, así lo que se ve acá es lo que queda
- * guardado y exportado. La lógica —normalizar, historial, matemática del recorte—
+ * guardado y exportado. Los ajustes **automáticos** (exposición, color y balance de
+ * blancos) son la excepción: dependen de las estadísticas de la imagen, no se
+ * pueden reproducir en CSS, y se ven al guardar —en el visor y en la exportación,
+ * que pasan por el render del backend—. El editor sólo marca cuáles están activos.
+ * La lógica —normalizar, historial, matemática del recorte—
  * vive en `useImageEditor` (probada aparte); este componente sólo la cablea a la
  * interfaz, siguiendo el sistema de diseño (forma de Once UI, color del esquema de
  * VasakOS por variables; decisión 8).
@@ -58,6 +62,9 @@ const {
 	setBrightnessSlider,
 	setContrastSlider,
 	setSaturationSlider,
+	toggleAutoExposure,
+	toggleAutoColor,
+	toggleWhiteBalance,
 	setCrop,
 	reset,
 	undo,
@@ -395,6 +402,35 @@ async function onSave() {
           :label="t('components.editor.crop')"
           :disabled="busy"
           @update:model-value="onAspect"
+        />
+      </div>
+
+      <!-- Ajustes automáticos: se calculan en el backend y se ven al guardar -->
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-sm text-tx-muted">{{ t('components.editor.auto') }}</span>
+        <ActionButton
+          variant="secondary"
+          :label="t('components.editor.autoExposure')"
+          :pressed="current.autoExposure"
+          :title="t('components.editor.autoHint')"
+          :disabled="busy"
+          @click="toggleAutoExposure"
+        />
+        <ActionButton
+          variant="secondary"
+          :label="t('components.editor.autoColor')"
+          :pressed="current.autoColor"
+          :title="t('components.editor.autoHint')"
+          :disabled="busy"
+          @click="toggleAutoColor"
+        />
+        <ActionButton
+          variant="secondary"
+          :label="t('components.editor.whiteBalance')"
+          :pressed="current.whiteBalance"
+          :title="t('components.editor.autoHint')"
+          :disabled="busy"
+          @click="toggleWhiteBalance"
         />
       </div>
 

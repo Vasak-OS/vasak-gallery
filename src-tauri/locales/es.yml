@@ -299,6 +299,11 @@ components:
     brightness: Brillo
     contrast: Contraste
     saturation: Saturación
+    auto: Automático
+    autoExposure: Auto exposición
+    autoColor: Auto color
+    whiteBalance: Balance de blancos
+    autoHint: Se calcula sobre la foto y se aplica al guardar
 
 months:
   long:
