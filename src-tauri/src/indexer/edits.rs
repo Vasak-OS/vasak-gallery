@@ -469,11 +469,13 @@ const AUTO_EXPOSURE_TARGET: f32 = 0.5;
 /// El techo al que puede llegar el percentil alto tras la auto-exposición: protege
 /// las altas luces de quemarse (no se aclara tanto como para pasar de acá).
 const AUTO_EXPOSURE_HIGHLIGHT: f32 = 0.95;
-/// El percentil alto que se usa como referencia de altas luces (0..1).
-const AUTO_HIGH_PERCENTILE: f32 = 0.99;
-/// Los percentiles bajo y alto que fijan los niveles del auto-color (0..1).
-const AUTO_LEVELS_LOW_PERCENTILE: f32 = 0.005;
-const AUTO_LEVELS_HIGH_PERCENTILE: f32 = 0.995;
+/// El percentil alto que se usa como referencia de altas luces, en diezmilésimos
+/// (99.00 % = 9900). Se expresa como entero a propósito: ver [`percentile`].
+const AUTO_HIGH_PERMYRIAD: u32 = 9900;
+/// Los percentiles bajo y alto que fijan los niveles del auto-color, en
+/// diezmilésimos (0.50 % y 99.50 %).
+const AUTO_LEVELS_LOW_PERMYRIAD: u32 = 50;
+const AUTO_LEVELS_HIGH_PERMYRIAD: u32 = 9950;
 /// El rango mínimo (blanco − negro, en `[0, 1]`) para que el auto-color estire: por
 /// debajo de esto la imagen es casi plana y estirarla sólo amplificaría ruido, así
 /// que se deja igual.
@@ -486,6 +488,13 @@ const AUTO_MIN_MEAN: f32 = 1.0 / 255.0;
 /// balance de blancos (mundo-gris) → exposición → color (niveles). Cada paso mide
 /// la imagen **tal como la dejó el anterior**, así se combinan sin interferirse.
 /// Si no hay ninguno activo no recorre los píxeles.
+///
+/// Limitación conocida (acotada): si se endereza **sin recortar**, las cuñas negras
+/// que rellena el enderezado entran en las estadísticas; el flujo normal recorta esas
+/// cuñas (se enderaza para nivelar y después se recorta), así que las medidas salen
+/// del contenido real. Excluir el relleno exige arrastrar una máscara de cobertura
+/// por el enderezado y el recorte hasta las estadísticas —desproporcionado para el
+/// alcance básico de este ajuste—; queda como follow-up.
 fn apply_auto(img: &mut RgbImage, settings: &EditSettings) {
     if settings.white_balance {
         let gains = gray_world_gains(channel_means(img));
@@ -532,17 +541,24 @@ fn channel_means(img: &RgbImage) -> [f32; 3] {
 }
 
 /// El nivel (0..255, normalizado a `[0, 1]`) por debajo del cual queda la fracción
-/// `p` (0..1) de los píxeles del histograma. Función pura sobre el histograma.
-fn percentile(hist: &[u32; 256], p: f32) -> f32 {
+/// `permyriad`/10000 de los píxeles del histograma. Función pura sobre el histograma.
+///
+/// La fracción se pasa como un entero en diezmilésimos (p. ej. 9900 = 99 %) y el
+/// rango se calcula con **división entera con techo** (`⌈total·permyriad/10000⌉`),
+/// sin flotantes: pasar un percentil `f32` como `0.99` a `f64` arrastra su error de
+/// representación (`0.99_f32` queda `0.990000009…`), que con 100 píxeles empuja el
+/// rango de 99 a 100 y elige el píxel de más —justo el outlier que el percentil
+/// quería dejar afuera—. Con enteros, 99 % de 100 es exactamente 99.
+fn percentile(hist: &[u32; 256], permyriad: u32) -> f32 {
     let total: u64 = hist.iter().map(|&c| c as u64).sum();
     if total == 0 {
         return 0.0;
     }
-    let target = (p.clamp(0.0, 1.0) as f64 * total as f64).ceil() as u64;
+    let target = ((total * permyriad as u64 + 9_999) / 10_000).max(1);
     let mut acc = 0u64;
     for (level, &count) in hist.iter().enumerate() {
         acc += count as u64;
-        if acc >= target.max(1) {
+        if acc >= target {
             return level as f32 / 255.0;
         }
     }
@@ -582,7 +598,7 @@ fn auto_exposure_gain(hist: &[u32; 256]) -> f32 {
     let target_gain = AUTO_EXPOSURE_TARGET / mean;
     // Techo por altas luces: no aclarar tanto que el percentil alto supere el
     // umbral. Si el percentil alto es ~0 (imagen casi negra) no limita.
-    let high = percentile(hist, AUTO_HIGH_PERCENTILE);
+    let high = percentile(hist, AUTO_HIGH_PERMYRIAD);
     let highlight_gain = if high > AUTO_MIN_MEAN {
         AUTO_EXPOSURE_HIGHLIGHT / high
     } else {
@@ -622,8 +638,8 @@ fn gray_world_gains(means: [f32; 3]) -> [f32; 3] {
 /// fuera a propósito (es la más propensa a sobre-corregir), con el deslizador de
 /// saturación manual para eso.
 fn auto_contrast_levels(hist: &[u32; 256]) -> (f32, f32) {
-    let black = percentile(hist, AUTO_LEVELS_LOW_PERCENTILE);
-    let white = percentile(hist, AUTO_LEVELS_HIGH_PERCENTILE);
+    let black = percentile(hist, AUTO_LEVELS_LOW_PERMYRIAD);
+    let white = percentile(hist, AUTO_LEVELS_HIGH_PERMYRIAD);
     if white - black < AUTO_LEVELS_MIN_RANGE {
         return (0.0, 1.0);
     }
@@ -1218,10 +1234,30 @@ mod tests {
     #[test]
     fn el_percentil_ubica_el_nivel_donde_se_acumula_la_fraccion() {
         let h = hist(&[(10, 50), (200, 50)]);
-        assert!((percentile(&h, 0.25) - 10.0 / 255.0).abs() < 1e-6);
-        assert!((percentile(&h, 0.75) - 200.0 / 255.0).abs() < 1e-6);
-        assert!((percentile(&h, 1.0) - 200.0 / 255.0).abs() < 1e-6);
-        assert_eq!(percentile(&[0u32; 256], 0.5), 0.0);
+        assert!((percentile(&h, 2500) - 10.0 / 255.0).abs() < 1e-6);
+        assert!((percentile(&h, 7500) - 200.0 / 255.0).abs() < 1e-6);
+        assert!((percentile(&h, 10_000) - 200.0 / 255.0).abs() < 1e-6);
+        assert_eq!(percentile(&[0u32; 256], 5000), 0.0);
+    }
+
+    #[test]
+    fn el_percentil_99_de_cien_pixeles_ignora_al_unico_outlier() {
+        // 99 píxeles en el nivel 20 y 1 en 255: el rango 99 cae en el nivel 20.
+        let h = hist(&[(20, 99), (255, 1)]);
+        assert!((percentile(&h, 9900) - 20.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn el_percentil_99_y_medio_de_doscientos_pixeles_ignora_al_unico_outlier() {
+        // 199 en el nivel 60 y 1 en 255: 0.995 × 200 = 199 exacto, no 200.
+        let h = hist(&[(60, 199), (255, 1)]);
+        assert!((percentile(&h, 9950) - 60.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn un_unico_pixel_blanco_no_hace_oscurecer_a_una_imagen_subexpuesta() {
+        let g = auto_exposure_gain(&hist(&[(40, 99), (255, 1)]));
+        assert!(g > 1.5, "{g}");
     }
 
     #[test]

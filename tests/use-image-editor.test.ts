@@ -436,25 +436,26 @@ describe('useImageEditor', () => {
 		expect(ed.current.value.rotation).toBe(180);
 	});
 
-	test('los interruptores automáticos marcan cambios pendientes y se apagan al repetir', async () => {
-		responderInvoke('get_edits', DEFAULT_EDITS);
-		const ed = useImageEditor();
-		await ed.load('/fotos/a.jpg');
+	test('cada interruptor automático cambia sólo su campo y una segunda llamada lo apaga', async () => {
+		const casos = [
+			['toggleAutoExposure', 'autoExposure'],
+			['toggleAutoColor', 'autoColor'],
+			['toggleWhiteBalance', 'whiteBalance'],
+		] as const;
+		for (const [toggle, campo] of casos) {
+			responderInvoke('get_edits', DEFAULT_EDITS);
+			const ed = useImageEditor();
+			await ed.load('/fotos/a.jpg');
 
-		ed.toggleAutoExposure();
-		ed.toggleAutoColor();
-		ed.toggleWhiteBalance();
-		expect(ed.current.value.autoExposure).toBe(true);
-		expect(ed.current.value.autoColor).toBe(true);
-		expect(ed.current.value.whiteBalance).toBe(true);
-		expect(ed.isDirty.value).toBe(true);
-		expect(ed.hasEdits.value).toBe(true);
+			ed[toggle]();
+			expect(ed.current.value).toEqual({ ...DEFAULT_EDITS, [campo]: true });
+			expect(ed.isDirty.value).toBe(true);
+			expect(ed.hasEdits.value).toBe(true);
 
-		ed.toggleAutoExposure();
-		ed.toggleAutoColor();
-		ed.toggleWhiteBalance();
-		expect(ed.current.value).toEqual(DEFAULT_EDITS);
-		expect(ed.isDirty.value).toBe(false);
+			ed[toggle]();
+			expect(ed.current.value).toEqual(DEFAULT_EDITS);
+			expect(ed.isDirty.value).toBe(false);
+		}
 	});
 
 	test('editar marca cambios pendientes y permite deshacer y rehacer', async () => {
