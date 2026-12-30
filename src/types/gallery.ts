@@ -67,6 +67,12 @@ export interface EditSettings {
 	brightness: number;
 	contrast: number;
 	saturation: number;
+	/** Auto-exposición (interruptor). La corrección la calcula el backend. */
+	autoExposure: boolean;
+	/** Auto-color / niveles automáticos (interruptor). */
+	autoColor: boolean;
+	/** Balance de blancos automático, mundo-gris (interruptor). */
+	whiteBalance: boolean;
 }
 
 export interface MediaItemWithLoading extends MediaItem {

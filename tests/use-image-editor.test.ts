@@ -164,6 +164,9 @@ describe('normalizeEdits e isIdentity', () => {
 		expect(isIdentity(edits({ brightness: 1.2 }))).toBe(false);
 		expect(isIdentity(edits({ contrast: 0.8 }))).toBe(false);
 		expect(isIdentity(edits({ saturation: 0 }))).toBe(false);
+		expect(isIdentity(edits({ autoExposure: true }))).toBe(false);
+		expect(isIdentity(edits({ autoColor: true }))).toBe(false);
+		expect(isIdentity(edits({ whiteBalance: true }))).toBe(false);
 		expect(isIdentity(edits({ crop: { left: 0.1, top: 0, right: 1, bottom: 1 } }))).toBe(false);
 	});
 
@@ -183,6 +186,9 @@ describe('normalizeEdits e isIdentity', () => {
 			brightness: 2,
 			contrast: 0,
 			saturation: 1,
+			autoExposure: false,
+			autoColor: false,
+			whiteBalance: false,
 		});
 	});
 });
@@ -430,6 +436,28 @@ describe('useImageEditor', () => {
 		expect(ed.current.value.rotation).toBe(180);
 	});
 
+	test('cada interruptor automático cambia sólo su campo y una segunda llamada lo apaga', async () => {
+		const casos = [
+			['toggleAutoExposure', 'autoExposure'],
+			['toggleAutoColor', 'autoColor'],
+			['toggleWhiteBalance', 'whiteBalance'],
+		] as const;
+		for (const [toggle, campo] of casos) {
+			responderInvoke('get_edits', DEFAULT_EDITS);
+			const ed = useImageEditor();
+			await ed.load('/fotos/a.jpg');
+
+			ed[toggle]();
+			expect(ed.current.value).toEqual({ ...DEFAULT_EDITS, [campo]: true });
+			expect(ed.isDirty.value).toBe(true);
+			expect(ed.hasEdits.value).toBe(true);
+
+			ed[toggle]();
+			expect(ed.current.value).toEqual(DEFAULT_EDITS);
+			expect(ed.isDirty.value).toBe(false);
+		}
+	});
+
 	test('editar marca cambios pendientes y permite deshacer y rehacer', async () => {
 		responderInvoke('get_edits', DEFAULT_EDITS);
 		const ed = useImageEditor();
@@ -467,6 +495,9 @@ describe('useImageEditor', () => {
 			brightness: 1.5,
 			contrast: 0,
 			saturation: 2,
+			autoExposure: false,
+			autoColor: false,
+			whiteBalance: false,
 		});
 	});
 

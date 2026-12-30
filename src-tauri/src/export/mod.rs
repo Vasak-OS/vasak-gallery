@@ -731,6 +731,18 @@ mod tests {
     }
 
     #[test]
+    fn un_ajuste_automatico_cuenta_como_edicion_y_se_aplica() {
+        let r = con_edits(EditSettings {
+            auto_exposure: true,
+            ..EditSettings::default()
+        });
+        assert!(r.has_edits());
+        let img = solida(6, 4, [40, 40, 40]);
+        let out = r.apply_edits(img.clone());
+        assert_ne!(out.to_rgb8(), img.to_rgb8());
+    }
+
+    #[test]
     fn unas_ediciones_que_normalizan_a_neutro_no_cuentan_como_ediciones() {
         let r = con_edits(EditSettings {
             rotation: 360,

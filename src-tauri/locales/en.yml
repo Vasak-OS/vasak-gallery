@@ -299,6 +299,11 @@ components:
     brightness: Brightness
     contrast: Contrast
     saturation: Saturation
+    auto: Automatic
+    autoExposure: Auto exposure
+    autoColor: Auto color
+    whiteBalance: White balance
+    autoHint: Computed from the photo and applied on save
 
 months:
   long:
