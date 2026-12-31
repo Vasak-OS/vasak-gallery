@@ -76,6 +76,9 @@ const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [
 const slideshow = ref<{ isOpen: boolean; items: MediaItem[] }>({ isOpen: false, items: [] });
 
 function startSlideshow() {
+	// Si la grilla está cargando (o falló), `currentItems()` sería la carpeta o el
+	// filtro anterior: no se captura esa secuencia vieja (igual que `openShift`).
+	if (gridRef.value?.isLoading || gridRef.value?.error) return;
 	const all = gridRef.value?.currentItems() ?? [];
 	const ids = selecting.value ? currentSelectionIds() : undefined;
 	const sequence = buildSlideshowSequence(all, ids);
@@ -819,7 +822,7 @@ async function runExport() {
         <ActionButton variant="secondary" icon="tag" :label="t('views.gallery.tags')" @click="router.push({ name: 'tags' })" />
         <ActionButton variant="secondary" icon="folder" :label="t('views.gallery.albums')" @click="router.push({ name: 'albums' })" />
         <ActionButton variant="secondary" icon="object-select" :label="t('views.gallery.select')" :pressed="selecting" @click="toggleSelecting" />
-        <ActionButton variant="secondary" icon="media-playback-start" :label="t('views.gallery.slideshow.start')" @click="startSlideshow" />
+        <ActionButton variant="secondary" icon="media-playback-start" :label="t('views.gallery.slideshow.start')" :disabled="Boolean(gridRef?.isLoading || gridRef?.error)" @click="startSlideshow" />
         <!-- Vaciar las rechazadas del culling a la papelera. Sólo aparece cuando
              hay alguna marcada; el conteo va en la etiqueta. -->
         <ActionButton

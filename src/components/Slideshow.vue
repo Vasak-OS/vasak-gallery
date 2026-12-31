@@ -79,8 +79,30 @@ watch(
 // ─── Teclado ───────────────────────────────────────────────────────────────────
 // Escape lo cierra `DialogContent`. Acá van las teclas de la presentación:
 // flechas para ir a mano y espacio para pausar o reanudar.
+
+/**
+ * `true` si la tecla es de un control enfocado y no de la presentación: un campo
+ * (el intervalo) o un botón (cerrar, siguiente, bucle…). Con el intervalo
+ * enfocado las flechas mueven el cursor, y con un botón enfocado el espacio lo
+ * activa; atender esas teclas acá les robaría su comportamiento nativo.
+ */
+function isControlTarget(target: EventTarget | null): boolean {
+	if (!(target instanceof HTMLElement)) return false;
+	const tag = target.tagName;
+	return (
+		tag === 'INPUT' ||
+		tag === 'TEXTAREA' ||
+		tag === 'SELECT' ||
+		target.isContentEditable ||
+		target.closest('button') !== null
+	);
+}
+
 function handleKeydown(e: KeyboardEvent) {
 	if (!props.isOpen) return;
+	// Si otro control ya atendió la tecla, o el foco está en un campo o un botón,
+	// la tecla es de él: no se navega ni se pausa por encima.
+	if (e.defaultPrevented || isControlTarget(e.target)) return;
 	switch (e.key) {
 		case 'ArrowLeft':
 			e.preventDefault();

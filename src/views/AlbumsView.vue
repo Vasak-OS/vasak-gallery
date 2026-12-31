@@ -225,6 +225,9 @@ function openLightbox(item: MediaItem) {
 const slideshow = ref<{ isOpen: boolean; items: MediaItem[] }>({ isOpen: false, items: [] });
 
 function startSlideshow() {
+	// Mientras el álbum elegido todavía carga (o falló), `items` puede ser el del
+	// álbum anterior: no se arranca con esa secuencia vieja.
+	if (itemsLoading.value || itemsError.value) return;
 	const sequence = buildSlideshowSequence(items.value);
 	if (sequence.length === 0) {
 		notify(t('views.albums.slideshow.empty'), 'warning');
@@ -345,7 +348,7 @@ function handleContextMenu(event: MouseEvent) {
               variant="secondary"
               icon="media-playback-start"
               :label="t('views.albums.slideshow.start')"
-              :disabled="items.length === 0"
+              :disabled="items.length === 0 || itemsLoading || Boolean(itemsError)"
               @click="startSlideshow"
             />
             <ActionButton
