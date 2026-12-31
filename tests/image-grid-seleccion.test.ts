@@ -144,3 +144,36 @@ describe('la grilla en modo selección', () => {
 	});
 });
 
+
+describe('los ítems para la presentación', () => {
+	/** Dos meses, entregados como los entrega la base: lo más nuevo primero. */
+	const dated = (id: number, createdAt: string): MediaItem => ({ ...photo(id), created_at: createdAt });
+	const delBackend = [
+		dated(1, '2026-09-20T12:00:00Z'),
+		dated(2, '2026-09-10T12:00:00Z'),
+		dated(3, '2026-08-20T12:00:00Z'),
+		dated(4, '2026-08-10T12:00:00Z'),
+	];
+	const idsVisibles = (wrapper: VueWrapper) =>
+		wrapper
+			.findAll('button[data-media-id]')
+			.map((card) => Number(card.attributes('data-media-id')));
+
+	test('con el orden «más nuevas primero» siguen el orden de la grilla', async () => {
+		const wrapper = await mountGrid(delBackend);
+
+		expect(idsVisibles(wrapper)).toEqual([1, 2, 3, 4]);
+		expect(wrapper.vm.currentItems().map((i: MediaItem) => i.id)).toEqual([1, 2, 3, 4]);
+	});
+
+	test('con «más viejas primero» siguen el orden en que se ven, no el de respaldo', async () => {
+		const wrapper = await mountGrid(delBackend);
+
+		wrapper.vm.sortBy('oldest');
+		await flushPromises();
+
+		// Se invierten los meses y las fotos de cada mes: lo que se ve.
+		expect(idsVisibles(wrapper)).toEqual([4, 3, 2, 1]);
+		expect(wrapper.vm.currentItems().map((i: MediaItem) => i.id)).toEqual([4, 3, 2, 1]);
+	});
+});
