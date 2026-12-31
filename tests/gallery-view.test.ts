@@ -20,6 +20,7 @@ import { ActionButton, Chip, PageHeader, SearchField } from '@vasakgroup/vue-lib
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import Lightbox from '@/components/Lightbox.vue';
+import Slideshow from '@/components/Slideshow.vue';
 import ImageGrid from '@/components/ImageGrid.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import type { MediaItem } from '@/types/gallery';
@@ -104,6 +105,7 @@ describe('la cabecera', () => {
 			'tag',
 			'folder',
 			'object-select',
+			'media-playback-start',
 			'x-office-calendar',
 		]);
 		expect(wrapper.findComponent(PageHeader).text()).not.toMatch(/[🔄📋🖼🎬]/u);
@@ -603,3 +605,60 @@ describe('álbumes: selección y agregar al álbum', () => {
 	});
 });
 
+
+describe('la presentación con la grilla a medio cargar', () => {
+	const slideshowButton = (view: VueWrapper) =>
+		view.findAllComponents(ActionButton).find((b) => b.props('icon') === 'media-playback-start');
+	const isOpen = (view: VueWrapper) => view.findComponent(Slideshow).props('isOpen');
+
+	/** Monta la vista con la grilla ya cargada y después deja la siguiente carga colgada o fallida. */
+	async function conLaSiguienteCarga(respuesta: unknown) {
+		const view = await mountView();
+		responderInvoke('search_media', respuesta);
+		view.findComponent(ImageGrid).vm.setSearch('otra cosa');
+		await flushPromises();
+		return view;
+	}
+
+	test('con la grilla cargada el botón está habilitado y abre la presentación', async () => {
+		wrapper = await mountView();
+
+		expect(slideshowButton(wrapper)?.props('disabled')).toBeFalsy();
+		slideshowButton(wrapper)?.vm.$emit('click');
+		await flushPromises();
+
+		expect(isOpen(wrapper)).toBe(true);
+	});
+
+	test('mientras la grilla carga, el botón de presentación queda deshabilitado', async () => {
+		wrapper = await conLaSiguienteCarga(new Promise(() => {}));
+
+		expect(wrapper.findComponent(ImageGrid).vm.isLoading).toBe(true);
+		expect(slideshowButton(wrapper)?.props('disabled')).toBe(true);
+	});
+
+	test('mientras la grilla carga, pedir la presentación no la abre con la secuencia vieja', async () => {
+		wrapper = await conLaSiguienteCarga(new Promise(() => {}));
+
+		slideshowButton(wrapper)?.vm.$emit('click');
+		await flushPromises();
+
+		expect(isOpen(wrapper)).toBe(false);
+	});
+
+	test('si la carga de la grilla falló, el botón queda deshabilitado', async () => {
+		wrapper = await conLaSiguienteCarga(new Error('sin base'));
+
+		expect(wrapper.findComponent(ImageGrid).vm.error).toBe('sin base');
+		expect(slideshowButton(wrapper)?.props('disabled')).toBe(true);
+	});
+
+	test('si la carga de la grilla falló, pedir la presentación no la abre', async () => {
+		wrapper = await conLaSiguienteCarga(new Error('sin base'));
+
+		slideshowButton(wrapper)?.vm.$emit('click');
+		await flushPromises();
+
+		expect(isOpen(wrapper)).toBe(false);
+	});
+});

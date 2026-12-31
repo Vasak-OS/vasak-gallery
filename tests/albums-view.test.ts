@@ -11,10 +11,12 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import type { Album, MediaItem } from '@/types/gallery';
 import Lightbox from '@/components/Lightbox.vue';
+import Slideshow from '@/components/Slideshow.vue';
 import MediaCard from '@/components/ui/MediaCard.vue';
 import AlbumsView from '@/views/AlbumsView.vue';
 import {
 	argumentosDe,
+	diferirInvoke,
 	elegirEnElMenu,
 	invocaciones,
 	menusMostrados,
@@ -365,5 +367,57 @@ describe('editar desde el visor de un álbum', () => {
 		await flushPromises();
 
 		expect(wrapper.findComponent(Lightbox).props('currentItem')?.rating).toBe(5);
+	});
+});
+
+describe('la presentación con el álbum a medio cargar', () => {
+	const slideshowButton = (view: VueWrapper) => actionButton(view, 'views.albums.slideshow.start');
+	const isOpen = (view: VueWrapper) => view.findComponent(Slideshow).props('isOpen');
+
+	/** «Playa» abierto y cargado; después se elige «Viaje» y su carga queda pendiente. */
+	async function cargandoOtroAlbum() {
+		const mounted = await withPlayaOpen();
+		const carga = diferirInvoke('album_items');
+		await sideButton(mounted.view, 'Viaje')?.trigger('click');
+		await flushPromises();
+		expect(carga.llamadas).toBe(1);
+		return { view: mounted.view, carga };
+	}
+
+	test('con el álbum cargado el botón está habilitado y abre la presentación', async () => {
+		({ view: wrapper } = await withPlayaOpen());
+
+		expect(slideshowButton(wrapper)?.props('disabled')).toBe(false);
+		slideshowButton(wrapper)?.vm.$emit('click');
+		await flushPromises();
+
+		expect(isOpen(wrapper)).toBe(true);
+	});
+
+	test('mientras el álbum carga, el botón queda deshabilitado', async () => {
+		({ view: wrapper } = await cargandoOtroAlbum());
+
+		expect(slideshowButton(wrapper)?.props('disabled')).toBe(true);
+	});
+
+	test('mientras el álbum carga, pedir la presentación no la abre con las fotos del álbum anterior', async () => {
+		({ view: wrapper } = await cargandoOtroAlbum());
+
+		slideshowButton(wrapper)?.vm.$emit('click');
+		await flushPromises();
+
+		expect(isOpen(wrapper)).toBe(false);
+	});
+
+	test('si el álbum falló al cargar, el botón queda deshabilitado y no abre', async () => {
+		({ view: wrapper } = await withPlayaOpen());
+		responderInvoke('album_items', new Error('sin base'));
+		await sideButton(wrapper, 'Viaje')?.trigger('click');
+		await flushPromises();
+
+		expect(slideshowButton(wrapper)?.props('disabled')).toBe(true);
+		slideshowButton(wrapper)?.vm.$emit('click');
+		await flushPromises();
+		expect(isOpen(wrapper)).toBe(false);
 	});
 });

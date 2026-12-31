@@ -34,6 +34,9 @@ views:
     tags: Tags
     albums: Albums
     select: Select
+    slideshow:
+      start: Slideshow
+      empty: No images to present.
     tagFilter: Tag
     clearTagFilter: Remove the tag filter
     shiftDates: Shift dates
@@ -159,6 +162,9 @@ views:
     itemsError: 'Could not load the album''s photos: {0}'
     rename: Rename
     delete: Delete
+    slideshow:
+      start: Slideshow
+      empty: The album has no images to present.
     removed: The photo was removed from the album
     removeError: 'Could not remove from the album: {0}'
     newTitle: New album
@@ -221,6 +227,16 @@ components:
     loadError: The image could not be shown
     loadErrorNote: The format cannot be viewed here, but you can open it with another app.
     openWithSystem: Open with the system
+  slideshow:
+    title: Slideshow
+    close: Exit
+    prev: Previous
+    next: Next
+    play: Play
+    pause: Pause
+    loop: Loop at the end
+    interval: Interval
+    seconds: s
   lightbox:
     label: Viewing {0}
     close: Close

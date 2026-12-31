@@ -25,11 +25,13 @@ import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ImageGrid from '@/components/ImageGrid.vue';
 import Lightbox from '@/components/Lightbox.vue';
+import Slideshow from '@/components/Slideshow.vue';
 import TimelineSidebar from '@/components/TimelineSidebar.vue';
 import { normalizeAlbumName, useAlbums } from '@/composables/useAlbums';
 import { offsetToSeconds, useCaptureDate } from '@/composables/useCaptureDate';
 import { useCulling } from '@/composables/useCulling';
 import { useNotification } from '@/composables/useNotification';
+import { buildSlideshowSequence } from '@/composables/useSlideshow';
 import {
 	mergeSuggestions,
 	type SearchSuggestion,
@@ -67,6 +69,26 @@ function clearTag() {
 }
 
 const lightbox = ref<LightboxState>({ isOpen: false, currentItem: null, items: [] });
+
+// ─── Presentación (slideshow) ─────────────────────────────────────────────────
+// La secuencia la arma `buildSlideshowSequence` desde la fuente de la vista: lo
+// seleccionado si hay selección, o todo lo que se ve; sólo imágenes.
+const slideshow = ref<{ isOpen: boolean; items: MediaItem[] }>({ isOpen: false, items: [] });
+
+function startSlideshow() {
+	// Si la grilla está cargando (o falló), `currentItems()` sería la carpeta o el
+	// filtro anterior: no se captura esa secuencia vieja (igual que `openShift`).
+	if (gridRef.value?.isLoading || gridRef.value?.error) return;
+	const all = gridRef.value?.currentItems() ?? [];
+	const ids = selecting.value ? currentSelectionIds() : undefined;
+	const sequence = buildSlideshowSequence(all, ids);
+	if (sequence.length === 0) {
+		notify(t('views.gallery.slideshow.empty'), 'warning');
+		return;
+	}
+	slideshow.value = { isOpen: true, items: sequence };
+}
+
 /** Compara dos listas de etiquetas por contenido y orden. */
 function sameTags(a: string[] | undefined, b: string[] | undefined): boolean {
 	const left = a ?? [];
@@ -800,6 +822,7 @@ async function runExport() {
         <ActionButton variant="secondary" icon="tag" :label="t('views.gallery.tags')" @click="router.push({ name: 'tags' })" />
         <ActionButton variant="secondary" icon="folder" :label="t('views.gallery.albums')" @click="router.push({ name: 'albums' })" />
         <ActionButton variant="secondary" icon="object-select" :label="t('views.gallery.select')" :pressed="selecting" @click="toggleSelecting" />
+        <ActionButton variant="secondary" icon="media-playback-start" :label="t('views.gallery.slideshow.start')" :disabled="Boolean(gridRef?.isLoading || gridRef?.error)" @click="startSlideshow" />
         <!-- Vaciar las rechazadas del culling a la papelera. Sólo aparece cuando
              hay alguna marcada; el conteo va en la etiqueta. -->
         <ActionButton
@@ -1020,6 +1043,13 @@ async function runExport() {
       @navigate="lightbox.currentItem = $event"
       @metadata-updated="onMetadataUpdated"
       @capture-date-updated="onCaptureDateUpdated"
+    />
+
+    <!-- Presentación a pantalla completa sobre la fuente actual. -->
+    <Slideshow
+      :is-open="slideshow.isOpen"
+      :items="slideshow.items"
+      @close="slideshow.isOpen = false"
     />
 
     <!-- Desplazar fechas en lote: el mismo offset con signo sobre cada foto de la

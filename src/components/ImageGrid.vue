@@ -118,6 +118,17 @@ function selectedItems(): MediaItem[] {
 	return images.value.filter((item) => selectedIds.has(item.id));
 }
 
+/**
+ * Todos los ítems que la grilla muestra ahora, **en el orden en que se ven**,
+ * para la presentación. Es `flatItems` (la grilla aplanada), no `images`: con el
+ * orden «más viejas primero» la vista invierte los meses y cada mes, y la
+ * presentación tiene que seguir ese mismo orden. También acierta para una
+ * selección filtrada.
+ */
+function currentItems(): MediaItem[] {
+	return flatItems.value;
+}
+
 /** Un clic en una tarjeta: en modo selección marca; si no, abre el visor. */
 function onCardActivate(item: MediaItem) {
 	// La tarjeta activada pasa a ser la enfocada, así el teclado sigue desde ella
@@ -621,6 +632,7 @@ defineExpose({
 	clearSelection,
 	toggleSelection,
 	selectedItems,
+	currentItems,
 });
 </script>
 
