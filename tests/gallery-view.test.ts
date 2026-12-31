@@ -104,6 +104,7 @@ describe('la cabecera', () => {
 			'tag',
 			'folder',
 			'object-select',
+			'media-playback-start',
 			'x-office-calendar',
 		]);
 		expect(wrapper.findComponent(PageHeader).text()).not.toMatch(/[🔄📋🖼🎬]/u);

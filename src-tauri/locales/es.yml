@@ -34,6 +34,9 @@ views:
     tags: Etiquetas
     albums: Álbumes
     select: Seleccionar
+    slideshow:
+      start: Presentación
+      empty: No hay imágenes para presentar.
     tagFilter: Etiqueta
     clearTagFilter: Quitar el filtro de etiqueta
     shiftDates: Desplazar fechas
@@ -159,6 +162,9 @@ views:
     itemsError: 'No se pudieron cargar las fotos del álbum: {0}'
     rename: Renombrar
     delete: Borrar
+    slideshow:
+      start: Presentación
+      empty: El álbum no tiene imágenes para presentar.
     removed: La foto se quitó del álbum
     removeError: 'No se pudo quitar del álbum: {0}'
     newTitle: Nuevo álbum
@@ -221,6 +227,16 @@ components:
     loadError: No se pudo mostrar la imagen
     loadErrorNote: El formato no se puede ver acá, pero podés abrirla con otra aplicación.
     openWithSystem: Abrir con el sistema
+  slideshow:
+    title: Presentación
+    close: Salir
+    prev: Anterior
+    next: Siguiente
+    play: Reproducir
+    pause: Pausar
+    loop: Repetir al final
+    interval: Intervalo
+    seconds: s
   lightbox:
     label: Viendo {0}
     close: Cerrar

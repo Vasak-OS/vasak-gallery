@@ -18,10 +18,12 @@ import {
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import Lightbox from '@/components/Lightbox.vue';
+import Slideshow from '@/components/Slideshow.vue';
 import MediaCard from '@/components/ui/MediaCard.vue';
 import { normalizeAlbumName, useAlbums } from '@/composables/useAlbums';
 import { useGalleryContextMenu } from '@/composables/useGalleryContextMenu';
 import { useNotification } from '@/composables/useNotification';
+import { buildSlideshowSequence } from '@/composables/useSlideshow';
 import type { Album, LightboxState, MediaItem } from '@/types/gallery';
 
 const { t } = useI18n();
@@ -218,6 +220,19 @@ function openLightbox(item: MediaItem) {
 	lightbox.value = { isOpen: true, currentItem: item, items: items.value };
 }
 
+// ─── Presentación (slideshow) ─────────────────────────────────────────────────
+// La secuencia es el álbum abierto (sólo imágenes). Si no tiene ninguna, avisa.
+const slideshow = ref<{ isOpen: boolean; items: MediaItem[] }>({ isOpen: false, items: [] });
+
+function startSlideshow() {
+	const sequence = buildSlideshowSequence(items.value);
+	if (sequence.length === 0) {
+		notify(t('views.albums.slideshow.empty'), 'warning');
+		return;
+	}
+	slideshow.value = { isOpen: true, items: sequence };
+}
+
 /**
  * Refleja en la grilla del álbum y en el visor el puntaje, las etiquetas o la
  * fecha que se acaban de guardar desde el visor. Sin esto, el visor seguiría
@@ -326,6 +341,13 @@ function handleContextMenu(event: MouseEvent) {
             <h2 class="min-w-0 flex-1 truncate text-heading-s text-tx-main">
               {{ selectedAlbum?.name }}
             </h2>
+            <ActionButton
+              variant="secondary"
+              icon="media-playback-start"
+              :label="t('views.albums.slideshow.start')"
+              :disabled="items.length === 0"
+              @click="startSlideshow"
+            />
             <ActionButton
               variant="secondary"
               icon="document-edit"
@@ -442,6 +464,13 @@ function handleContextMenu(event: MouseEvent) {
       @navigate="lightbox.currentItem = $event"
       @metadata-updated="applyItemUpdate"
       @capture-date-updated="applyItemUpdate"
+    />
+
+    <!-- Presentación a pantalla completa del álbum abierto. -->
+    <Slideshow
+      :is-open="slideshow.isOpen"
+      :items="slideshow.items"
+      @close="slideshow.isOpen = false"
     />
   </div>
 </template>

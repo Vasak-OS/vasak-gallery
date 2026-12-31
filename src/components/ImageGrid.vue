@@ -118,6 +118,11 @@ function selectedItems(): MediaItem[] {
 	return images.value.filter((item) => selectedIds.has(item.id));
 }
 
+/** Todos los ítems que la grilla muestra ahora, en orden, para la presentación. */
+function currentItems(): MediaItem[] {
+	return images.value;
+}
+
 /** Un clic en una tarjeta: en modo selección marca; si no, abre el visor. */
 function onCardActivate(item: MediaItem) {
 	// La tarjeta activada pasa a ser la enfocada, así el teclado sigue desde ella
@@ -621,6 +626,7 @@ defineExpose({
 	clearSelection,
 	toggleSelection,
 	selectedItems,
+	currentItems,
 });
 </script>
 
