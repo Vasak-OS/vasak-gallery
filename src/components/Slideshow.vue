@@ -129,10 +129,10 @@ onUnmounted(() => {
 <template>
   <Dialog :open="isOpen && show.length.value > 0" @update:open="emit('close')">
     <DialogContent size="full" :ariaLabel="t('components.slideshow.title')" class="bg-ui-bg">
+      <!-- Se sale con Escape (lo atiende `DialogContent`) y con el botón de
+           cerrar. A propósito NO se cierra al hacer clic en el fondo: en una
+           presentación un clic perdido no debe cortarla. -->
       <div class="relative flex h-full w-full items-center justify-center overflow-hidden">
-        <!-- ── Fondo: un clic afuera de la imagen cierra ── -->
-        <div class="absolute inset-0" @click.self="emit('close')" />
-
         <!-- ── La imagen, con fundido entre una y otra ──
              El fundido es de contenido (opacidad), 300 ms, el máximo de la forma
              Once UI; a quien pide menos movimiento se lo neutraliza el bloque
